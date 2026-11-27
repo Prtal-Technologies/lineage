@@ -53,5 +53,7 @@ relationships appear as warnings in the status bar. Files with ancestry cycles o
 are ancestor and descendant are rejected; a child listed in families with more than two
 parents keeps the first two. **Export GEDCOM…** writes a UTF-8 GEDCOM 5.5.1 copy (`.ged`)
 without changing the current file or its saved state (it refuses to overwrite the open
-`.lineage` file). Each set of parents becomes one `FAM`; two co-parents who are not partners are
-marked with the `_NOPARTNER` extension tag so re-importing does not make them partners.
+`.lineage` file). Children of the same two parents share one `FAM`; a child with only one known
+parent gets a `FAM` of their own (so half-siblings are not shown as full siblings); two co-parents
+who are not partners are marked with the `_NOPARTNER` extension tag so re-importing does not make
+them partners.

@@ -951,26 +951,31 @@ pub fn export_gedcom(doc: &TreeDocument) -> String {
 /// Serialises `doc` as UTF-8 GEDCOM of the given version. Output is
 /// deterministic.
 pub fn export_gedcom_as(doc: &TreeDocument, version: GedcomVersion) -> String {
-    // One family per complete parent set: (lower id, other parent). Every
-    // partner pair has a family, even without children. A two-parent set
-    // whose parents are not partners is marked with NOT_PARTNERS_TAG so
-    // importing it does not invent a partnership.
-    let mut fams: BTreeMap<(PersonId, Option<PersonId>), Vec<PersonId>> = BTreeMap::new();
+    // Family key: (lower parent id, other parent, sole child).
+    // * Two known parents: one family per parent pair holding all their
+    //   joint children. Every partner pair has a family, even without
+    //   children; a pair who are not partners is marked with
+    //   NOT_PARTNERS_TAG so importing it does not invent a partnership.
+    // * One known parent: a separate family per child, since sharing one
+    //   family would claim the children are full siblings when the other
+    //   parent is unknown.
+    type FamilyKey = (PersonId, Option<PersonId>, Option<PersonId>);
+    let mut fams: BTreeMap<FamilyKey, Vec<PersonId>> = BTreeMap::new();
     for (a, b) in doc.partner_links() {
-        fams.entry((a, Some(b))).or_default();
+        fams.entry((a, Some(b), None)).or_default();
     }
     for child in doc.person_ids() {
         let key = match doc.parents_of(child).as_slice() {
             [] => continue,
-            [a] => (*a, None),
+            [a] => (*a, None, Some(child)),
             // At most MAX_PARENTS (2) parents, ascending by id.
-            [a, b, ..] => (*a, Some(*b)),
+            [a, b, ..] => (*a, Some(*b), None),
         };
         fams.entry(key).or_default().push(child);
     }
     let mut famc: BTreeMap<PersonId, Vec<usize>> = BTreeMap::new();
     let mut fams_of: BTreeMap<PersonId, Vec<usize>> = BTreeMap::new();
-    for (n, ((a, b), children)) in fams.iter().enumerate() {
+    for (n, ((a, b, _), children)) in fams.iter().enumerate() {
         let n = n + 1;
         fams_of.entry(*a).or_default().push(n);
         if let Some(b) = b {
@@ -1022,7 +1027,7 @@ pub fn export_gedcom_as(doc: &TreeDocument, version: GedcomVersion) -> String {
         }
     }
 
-    for (n, ((a, b), children)) in fams.iter().enumerate() {
+    for (n, ((a, b, _), children)) in fams.iter().enumerate() {
         w.line(0, Some(&format!("@F{}@", n + 1)), "FAM", "");
         w.line(1, None, "HUSB", &format!("@I{}@", a.0));
         if let Some(b) = b {
@@ -1419,6 +1424,10 @@ mod tests {
         assert_eq!(d.add_person(PersonData::named("next")), Ok(PersonId(3)));
     }
 
+    fn back_parents(ged: &str, child: PersonId) -> Vec<PersonId> {
+        import(ged).document.parents_of(child)
+    }
+
     #[test]
     fn export_groups_families_by_complete_parent_set() {
         let mut d = TreeDocument::new();
@@ -1437,17 +1446,39 @@ mod tests {
         let ac2 = d
             .add_child_with(c, Some(a), PersonData::named("AC2"))
             .unwrap();
+        let a_only2 = d
+            .add_child_with(a, None, PersonData::named("A only 2"))
+            .unwrap();
+        let ab2 = d
+            .add_child_with(b, Some(a), PersonData::named("AB2"))
+            .unwrap();
         let ged = export_gedcom(&d);
-        assert!(ged.contains("0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I6@\n"));
+        // Children with one known parent: a separate family each, so they
+        // are not presented as full siblings.
         assert!(ged.contains(&format!(
-            "0 @F2@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n1 CHIL @I{}@\n0 @F3@",
-            ab.0
+            "0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I{}@\n0 @F2@",
+            a_only.0
         )));
         assert!(ged.contains(&format!(
-            "0 @F3@ FAM\n1 HUSB @I1@\n1 WIFE @I3@\n1 _NOPARTNER Y\n1 CHIL @I{}@\n1 CHIL @I{}@\n",
+            "0 @F2@ FAM\n1 HUSB @I1@\n1 CHIL @I{}@\n0 @F3@",
+            a_only2.0
+        )));
+        // Children with the same two known parents share one family.
+        assert!(ged.contains(&format!(
+            "0 @F3@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n1 CHIL @I{}@\n1 CHIL @I{}@\n0 @F4@",
+            ab.0, ab2.0
+        )));
+        assert!(ged.contains(&format!(
+            "0 @F4@ FAM\n1 HUSB @I1@\n1 WIFE @I3@\n1 _NOPARTNER Y\n1 CHIL @I{}@\n1 CHIL @I{}@\n",
             ac.0, ac2.0
         )));
-        assert_eq!(ged.matches(" FAM\n").count(), 3);
+        assert_eq!(ged.matches(" FAM\n").count(), 4);
+        assert!(ged.contains(&format!(
+            "0 @I{}@ INDI\n1 NAME A only /2/\n1 FAMC @F2@\n",
+            a_only2.0
+        )));
+        assert!(ged.contains("1 FAMS @F1@\n1 FAMS @F2@\n1 FAMS @F3@\n1 FAMS @F4@\n"));
+        assert_eq!(back_parents(&ged, a_only2), vec![a]);
         let back = import(&ged);
         assert_eq!(back.warnings, vec![]);
         assert_eq!(back.document, d);

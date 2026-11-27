@@ -84,8 +84,11 @@ jobs:
       - name: Package binary
         shell: bash
         env:
-          ARCHIVE: lineage-${{ github.ref_type == 'tag' && github.ref_name || github.sha }}-${{ matrix.name }}.${{ matrix.archive }}
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
         run: |
+          # Sanitize the ref name so tags such as "release/v1" cannot create path separators.
+          SAFE_VERSION="$(printf '%s' "$VERSION" | tr -c 'A-Za-z0-9._-' '-')"
+          ARCHIVE="lineage-${SAFE_VERSION}-${{ matrix.name }}.${{ matrix.archive }}"
           mkdir -p dist
           cd target/${{ matrix.target }}/release
           if [ "${{ matrix.archive }}" = "zip" ]; then

@@ -22,7 +22,9 @@ cargo run --release -p lineage-app -- path/to/tree.lineage
 `.github/workflows/ci.yml` runs `cargo test --locked` and `cargo clippy --all-targets -- -D warnings` on Ubuntu, Windows, and macOS for every push and pull request. Pushing a `v*` tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) or running the workflow manually (`workflow_dispatch`) also builds release binaries and uploads them as workflow artifacts: `lineage-linux-x64`, `lineage-macos-arm64` and `lineage-macos-x64` each contain a `.tar.gz` with `lineage` (executable bit preserved); `lineage-windows-x64` contains a `.zip` with `lineage.exe`. GitHub wraps every artifact download in an outer `.zip`, so unzip that first, then:
 
 ```sh
-tar -xzf lineage-<version>-linux-x64.tar.gz && ./lineage           # Linux / macOS
+tar -xzf lineage-<version>-linux-x64.tar.gz && ./lineage           # Linux (x86_64)
+tar -xzf lineage-<version>-macos-arm64.tar.gz && ./lineage         # macOS Apple Silicon
+tar -xzf lineage-<version>-macos-x64.tar.gz && ./lineage           # macOS Intel
 xattr -d com.apple.quarantine lineage                               # macOS, if Gatekeeper blocks the unsigned binary
 ```
 

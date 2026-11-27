@@ -474,7 +474,7 @@ mod tests {
     fn random_tree(seed: u64, ops: usize) -> TreeDocument {
         let mut rng = Lcg(seed);
         let mut d = TreeDocument::new();
-        d.add_person(p("root"));
+        d.add_person(p("root")).unwrap();
         for i in 0..ops {
             let ids: Vec<_> = d.person_ids().collect();
             let target = ids[rng.below(ids.len() as u64) as usize];
@@ -484,7 +484,7 @@ mod tests {
                 1 => d.add_partner(target, name).map(|_| ()),
                 2 | 3 => d.add_child(target, name).map(|_| ()),
                 4 => {
-                    d.add_person(name);
+                    d.add_person(name).unwrap();
                     Ok(())
                 }
                 _ => {
@@ -514,7 +514,7 @@ mod tests {
     #[test]
     fn single_person_at_origin() {
         let mut d = TreeDocument::new();
-        let a = d.add_person(p("A"));
+        let a = d.add_person(p("A")).unwrap();
         let l = TreeLayoutEngine::default().layout(&d);
         let r = l.rect(a).unwrap();
         assert_eq!((r.x, r.y), (0.0, 0.0));
@@ -524,7 +524,7 @@ mod tests {
     #[test]
     fn nuclear_family_layout() {
         let mut d = TreeDocument::new();
-        let mom = d.add_person(p("Mom"));
+        let mom = d.add_person(p("Mom")).unwrap();
         let dad = d.add_partner(mom, p("Dad")).unwrap();
         let k1 = d.add_child(mom, p("K1")).unwrap();
         let k2 = d.add_child(mom, p("K2")).unwrap();
@@ -551,7 +551,7 @@ mod tests {
     #[test]
     fn married_in_spouse_and_their_parents_align() {
         let mut d = TreeDocument::new();
-        let g = d.add_person(p("G"));
+        let g = d.add_person(p("G")).unwrap();
         let child = d.add_child(g, p("Child")).unwrap();
         let grandkid = d.add_child(child, p("Grandkid")).unwrap();
         let spouse = d.add_partner(grandkid, p("Spouse")).unwrap();
@@ -569,9 +569,9 @@ mod tests {
     #[test]
     fn disconnected_families_are_side_by_side() {
         let mut d = TreeDocument::new();
-        let a = d.add_person(p("A"));
+        let a = d.add_person(p("A")).unwrap();
         d.add_child(a, p("A1")).unwrap();
-        let b = d.add_person(p("B"));
+        let b = d.add_person(p("B")).unwrap();
         d.add_child(b, p("B1")).unwrap();
         let comps = connected_components(&d);
         assert_eq!(comps.len(), 2);
@@ -590,7 +590,7 @@ mod tests {
     #[test]
     fn multiple_partners_unit_keeps_hub_in_middle() {
         let mut d = TreeDocument::new();
-        let hub = d.add_person(p("Hub"));
+        let hub = d.add_person(p("Hub")).unwrap();
         let x = d.add_partner(hub, p("X")).unwrap();
         let y = d.add_partner(hub, p("Y")).unwrap();
         let l = TreeLayoutEngine::default().layout(&d);
@@ -615,7 +615,7 @@ mod tests {
     #[test]
     fn hit_test_finds_node() {
         let mut d = TreeDocument::new();
-        let a = d.add_person(p("A"));
+        let a = d.add_person(p("A")).unwrap();
         let b = d.add_partner(a, p("B")).unwrap();
         let l = TreeLayoutEngine::default().layout(&d);
         let (cx, cy) = l.rect(b).unwrap().center();

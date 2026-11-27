@@ -21,6 +21,27 @@ enum PendingAction {
     Quit,
 }
 
+/// Relationship kind for linking an existing person to the selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkKind {
+    Parent,
+    Partner,
+    Child,
+}
+
+impl LinkKind {
+    fn label(self) -> &'static str {
+        match self {
+            LinkKind::Parent => "Parent",
+            LinkKind::Partner => "Partner",
+            LinkKind::Child => "Child",
+        }
+    }
+}
+
+/// How many link candidates the inspector lists at once.
+const MAX_LINK_CANDIDATES: usize = 8;
+
 pub struct LineageApp {
     doc: TreeDocument,
     layout: TreeLayout,
@@ -46,6 +67,9 @@ pub struct LineageApp {
     confirm_delete: Option<PersonId>,
     confirm_discard: Option<PendingAction>,
     allow_close: bool,
+
+    link_kind: LinkKind,
+    link_query: String,
 }
 
 impl LineageApp {
@@ -71,6 +95,8 @@ impl LineageApp {
             confirm_delete: None,
             confirm_discard: None,
             allow_close: false,
+            link_kind: LinkKind::Parent,
+            link_query: String::new(),
         };
         if let Some(path) = initial {
             app.open_path(&path);
@@ -198,8 +224,8 @@ impl LineageApp {
     }
 
     fn add_unconnected(&mut self) {
-        let id = self.doc.add_person(PersonData::named("New person"));
-        self.select_new(id);
+        let r = self.doc.add_person(PersonData::named("New person"));
+        self.apply_add(r);
     }
 
     fn apply_add(&mut self, result: Result<PersonId, lineage_core::TreeError>) {
@@ -207,6 +233,66 @@ impl LineageApp {
             Ok(id) => self.select_new(id),
             Err(e) => self.status = format!("Cannot add: {e}"),
         }
+    }
+
+    /// Checks whether `other` can be linked to `id` as `kind`.
+    fn can_link(&self, id: PersonId, other: PersonId, kind: LinkKind) -> bool {
+        match kind {
+            LinkKind::Parent => self.doc.can_link_parent(other, id).is_ok(),
+            LinkKind::Child => self.doc.can_link_parent(id, other).is_ok(),
+            LinkKind::Partner => self.doc.can_link_partners(id, other).is_ok(),
+        }
+    }
+
+    fn link_existing(&mut self, id: PersonId, other: PersonId, kind: LinkKind) {
+        let r = match kind {
+            LinkKind::Parent => self.doc.link_parent(other, id),
+            LinkKind::Child => self.doc.link_parent(id, other),
+            LinkKind::Partner => self.doc.link_partners(id, other),
+        };
+        match r {
+            Ok(()) => {
+                self.status = format!(
+                    "Linked {} as {}",
+                    self.name_of(other),
+                    kind.label().to_lowercase()
+                );
+                self.mark_structure_changed();
+            }
+            Err(e) => self.status = format!("Cannot link: {e}"),
+        }
+    }
+
+    fn unlink(&mut self, id: PersonId, other: PersonId, kind: LinkKind) {
+        let removed = match kind {
+            LinkKind::Parent => self.doc.unlink_parent(other, id),
+            LinkKind::Child => self.doc.unlink_parent(id, other),
+            LinkKind::Partner => self.doc.unlink_partners(id, other),
+        };
+        if removed {
+            self.status = format!("Unlinked {}", self.name_of(other));
+            self.mark_structure_changed();
+        }
+    }
+
+    fn name_of(&self, id: PersonId) -> String {
+        self.doc
+            .person(id)
+            .map(|p| p.display_name().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// Up to [`MAX_LINK_CANDIDATES`] people that can validly be linked.
+    fn link_candidates(&self, id: PersonId) -> Vec<PersonId> {
+        let pool: Vec<PersonId> = if self.link_query.trim().is_empty() {
+            self.doc.person_ids().collect()
+        } else {
+            self.doc.search_people(&self.link_query)
+        };
+        pool.into_iter()
+            .filter(|&o| o != id && self.can_link(id, o, self.link_kind))
+            .take(MAX_LINK_CANDIDATES)
+            .collect()
     }
 
     fn delete(&mut self, id: PersonId) {
@@ -463,27 +549,77 @@ impl LineageApp {
         ui.add_space(12.0);
         ui.separator();
         let groups = [
-            ("Parents", self.doc.parents_of(id)),
-            ("Partners", self.doc.partners_of(id)),
-            ("Children", self.doc.children_of(id)),
+            ("Parents", LinkKind::Parent, self.doc.parents_of(id)),
+            ("Partners", LinkKind::Partner, self.doc.partners_of(id)),
+            ("Children", LinkKind::Child, self.doc.children_of(id)),
         ];
-        for (label, ids) in groups {
+        let mut unlink = None;
+        for (label, kind, ids) in groups {
             ui.strong(label);
             if ids.is_empty() {
                 ui.weak("none");
             }
             for rid in ids {
-                let name = self
-                    .doc
-                    .person(rid)
-                    .map(|p| p.display_name().to_owned())
-                    .unwrap_or_default();
-                if ui.link(name).clicked() {
-                    self.selected = Some(rid);
-                    self.center_requested = Some(rid);
-                }
+                let name = self.name_of(rid);
+                ui.horizontal(|ui| {
+                    if ui
+                        .small_button("✕")
+                        .on_hover_text(format!(
+                            "Remove {} link (keeps the person)",
+                            kind.label().to_lowercase()
+                        ))
+                        .clicked()
+                    {
+                        unlink = Some((rid, kind));
+                    }
+                    if ui.link(name).clicked() {
+                        self.selected = Some(rid);
+                        self.center_requested = Some(rid);
+                    }
+                });
             }
             ui.add_space(4.0);
+        }
+        if let Some((rid, kind)) = unlink {
+            self.unlink(id, rid, kind);
+        }
+
+        ui.separator();
+        ui.strong("Link existing person");
+        ui.horizontal(|ui| {
+            ui.label("as");
+            egui::ComboBox::from_id_salt("link_kind")
+                .selected_text(self.link_kind.label())
+                .show_ui(ui, |ui| {
+                    for k in [LinkKind::Parent, LinkKind::Partner, LinkKind::Child] {
+                        ui.selectable_value(&mut self.link_kind, k, k.label());
+                    }
+                });
+        });
+        ui.add(
+            egui::TextEdit::singleline(&mut self.link_query)
+                .hint_text("Filter by name…")
+                .desired_width(f32::INFINITY),
+        );
+        let candidates = self.link_candidates(id);
+        if candidates.is_empty() {
+            ui.weak("No one can be linked this way.");
+        }
+        let mut chosen = None;
+        for cand in candidates {
+            let label = match self.doc.person(cand) {
+                Some(p) if !p.lifespan().is_empty() => {
+                    format!("{} ({})", p.display_name(), p.lifespan())
+                }
+                Some(p) => p.display_name().to_owned(),
+                None => continue,
+            };
+            if ui.button(format!("Link {label}")).clicked() {
+                chosen = Some(cand);
+            }
+        }
+        if let Some(other) = chosen {
+            self.link_existing(id, other, self.link_kind);
         }
     }
 
@@ -748,7 +884,9 @@ impl LineageApp {
                     None => false,
                 };
                 if proceed {
-                    self.modified = false;
+                    // `modified` is cleared only by an actual save or by the
+                    // document being replaced (New / successful Open), so a
+                    // cancelled Open dialog keeps the unsaved-changes guard.
                     self.perform(action);
                     if action == PendingAction::Quit {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);

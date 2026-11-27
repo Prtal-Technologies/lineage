@@ -131,16 +131,18 @@ mod tests {
 
     fn sample() -> TreeDocument {
         let mut d = TreeDocument::new();
-        let a = d.add_person(PersonData {
-            name: "Ada \"Quoted\" Lovelace".into(),
-            birth: "1815-12-10".into(),
-            death: "1852".into(),
-            notes: "Line one\nLine two — ünïcödé".into(),
-        });
+        let a = d
+            .add_person(PersonData {
+                name: "Ada \"Quoted\" Lovelace".into(),
+                birth: "1815-12-10".into(),
+                death: "1852".into(),
+                notes: "Line one\nLine two — ünïcödé".into(),
+            })
+            .unwrap();
         let b = d.add_partner(a, PersonData::named("William")).unwrap();
         let c = d.add_child(a, PersonData::named("Byron")).unwrap();
         d.add_parent(a, PersonData::named("Annabella")).unwrap();
-        let gone = d.add_person(PersonData::named("Temp"));
+        let gone = d.add_person(PersonData::named("Temp")).unwrap();
         d.delete_person(gone).unwrap();
         let _ = (b, c);
         d
@@ -159,7 +161,7 @@ mod tests {
     fn next_id_survives_round_trip_so_deleted_ids_are_not_reused() {
         let d = sample();
         let mut back = from_json(&to_json(&d)).unwrap();
-        let new = back.add_person(PersonData::named("New"));
+        let new = back.add_person(PersonData::named("New")).unwrap();
         assert_eq!(new, PersonId(6));
     }
 
@@ -173,7 +175,7 @@ mod tests {
 
         // Overwrite with a different document.
         let mut d2 = d.clone();
-        d2.add_person(PersonData::named("Extra"));
+        d2.add_person(PersonData::named("Extra")).unwrap();
         save(&d2, &path).unwrap();
         assert_eq!(load(&path).unwrap(), d2);
 
@@ -213,6 +215,18 @@ mod tests {
             "people":[{"id":1,"name":"A"}],
             "partners":[{"a":1,"b":3}]}"#;
         assert!(matches!(from_json(dangling), Err(FileError::Invalid(_))));
+        // A partners B, A parent of C, C parent of B: partners would be
+        // grandparent and grandchild. Rejected regardless of link order.
+        let indirect = r#"{"format":"lineage","version":1,
+            "people":[{"id":1,"name":"A"},{"id":2,"name":"B"},{"id":3,"name":"C"}],
+            "parent_child":[{"parent":1,"child":3},{"parent":3,"child":2}],
+            "partners":[{"a":1,"b":2}]}"#;
+        assert!(matches!(from_json(indirect), Err(FileError::Invalid(_))));
+        let exhausted = format!(
+            r#"{{"format":"lineage","version":1,"next_id":{},"people":[]}}"#,
+            u64::MAX
+        );
+        assert!(matches!(from_json(&exhausted), Err(FileError::Invalid(_))));
         assert!(matches!(
             load(Path::new("/definitely/not/here.lineage")),
             Err(FileError::Io(_))

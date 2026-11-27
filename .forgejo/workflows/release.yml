@@ -83,7 +83,9 @@ jobs:
               if ! command -v apt-get >/dev/null 2>&1; then
                 skip "$MINGW_GCC not found and apt-get is unavailable to install mingw-w64."
               fi
-              $SUDO apt-get update
+              if ! $SUDO apt-get update; then
+                skip "apt-get update failed, so mingw-w64 cannot be installed on this runner."
+              fi
               if ! apt-cache show gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 >/dev/null 2>&1; then
                 skip "the gcc-mingw-w64-x86-64/g++-mingw-w64-x86-64 packages are not available from this runner's apt sources."
               fi
@@ -403,11 +405,17 @@ jobs:
           # .old-<name>, promote every staged asset to <name>, then publish the final
           # notes. Any error rolls the whole set back; backups are only deleted once the
           # final release PATCH has succeeded.
+          #
+          # Backups cover every managed name (recovery_names), not just this run's
+          # artifacts: a previously published archive for a target skipped this run is
+          # also moved to .old-<name> and deleted after the PATCH (or restored on
+          # rollback), so SHA256SUMS.txt and the notes match every managed archive left
+          # on the release.
           backups = []  # (asset_id, filename) renamed to .old-<name>
           promoted = []
           try:
               current = list_assets()
-              for filename in artifacts:
+              for filename in recovery_names:
                   for a in current:
                       if a["name"] == filename:
                           rename_asset(a["id"], backup(filename))
@@ -437,6 +445,8 @@ jobs:
               raise
 
           print(f"Published release id={release_id} for tag {tag}")
+          for filename in sorted({f for _, f in backups} - set(artifacts)):
+              print(f"Retiring {filename}: its target was not built in this run")
           for asset_id, filename in backups:
               try:
                   delete_asset(asset_id)

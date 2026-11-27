@@ -499,10 +499,10 @@ impl TreeDocument {
             doc.next_id = doc.next_id.max(p.id.0);
             doc.people.insert(p.id, p);
         }
+        // An exhausted document (next_id == u64::MAX, e.g. after allocating
+        // id u64::MAX) is valid and loads; further allocations then fail
+        // with `IdsExhausted` instead of wrapping or reusing an id.
         doc.next_id = doc.next_id.max(next_id);
-        if doc.next_id == u64::MAX {
-            return Err("person id space is exhausted (next_id at maximum)".into());
-        }
         for (p, c) in parent_child {
             doc.link_parent(p, c)
                 .map_err(|e| format!("invalid parent link {} -> {}: {e}", p.0, c.0))?;
@@ -821,8 +821,14 @@ mod tests {
             TreeDocument::from_parts(0, vec![p(1)], vec![(PersonId(1), PersonId(5))], vec![])
                 .is_err()
         );
-        assert!(TreeDocument::from_parts(u64::MAX, vec![p(1)], vec![], vec![]).is_err());
-        assert!(TreeDocument::from_parts(0, vec![p(u64::MAX)], vec![], vec![]).is_err());
+        let mut exhausted = TreeDocument::from_parts(u64::MAX, vec![p(1)], vec![], vec![]).unwrap();
+        assert_eq!(
+            exhausted.add_person(named("x")),
+            Err(TreeError::IdsExhausted)
+        );
+        let mut max_id = TreeDocument::from_parts(0, vec![p(u64::MAX)], vec![], vec![]).unwrap();
+        assert_eq!(max_id.next_id(), u64::MAX);
+        assert_eq!(max_id.add_person(named("x")), Err(TreeError::IdsExhausted));
         let doc = TreeDocument::from_parts(0, vec![p(7)], vec![], vec![]).unwrap();
         assert_eq!(
             doc.next_id(),

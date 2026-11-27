@@ -222,15 +222,45 @@ mod tests {
             "parent_child":[{"parent":1,"child":3},{"parent":3,"child":2}],
             "partners":[{"a":1,"b":2}]}"#;
         assert!(matches!(from_json(indirect), Err(FileError::Invalid(_))));
-        let exhausted = format!(
-            r#"{{"format":"lineage","version":1,"next_id":{},"people":[]}}"#,
-            u64::MAX
-        );
-        assert!(matches!(from_json(&exhausted), Err(FileError::Invalid(_))));
         assert!(matches!(
             load(Path::new("/definitely/not/here.lineage")),
             Err(FileError::Io(_))
         ));
+    }
+
+    #[test]
+    fn id_space_boundary_save_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edge.lineage");
+
+        // next_id = u64::MAX - 1: one id left; the document saves and reloads.
+        let json = format!(
+            r#"{{"format":"lineage","version":1,"next_id":{},"people":[{{"id":1,"name":"A"}}]}}"#,
+            u64::MAX - 1
+        );
+        let mut d = from_json(&json).unwrap();
+        save(&d, &path).unwrap();
+        assert_eq!(load(&path).unwrap(), d);
+
+        // Allocate the very last id (u64::MAX); still saves and reloads.
+        let a = PersonId(1);
+        let last = d.add_partner(a, PersonData::named("Last")).unwrap();
+        assert_eq!(last, PersonId(u64::MAX));
+        save(&d, &path).unwrap();
+        let mut back = load(&path).unwrap();
+        assert_eq!(back, d);
+        assert_eq!(back.partners_of(a), vec![last]);
+
+        // The reloaded, exhausted document refuses further allocation and
+        // is left unchanged, and it can still be edited and saved again.
+        assert_eq!(
+            back.add_person(PersonData::named("x")),
+            Err(crate::model::TreeError::IdsExhausted)
+        );
+        assert_eq!(back, d);
+        back.person_data_mut(last).unwrap().notes = "edited".into();
+        save(&back, &path).unwrap();
+        assert_eq!(load(&path).unwrap(), back);
     }
 
     #[test]

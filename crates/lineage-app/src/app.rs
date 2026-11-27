@@ -39,8 +39,11 @@ impl LinkKind {
     }
 }
 
-/// How many link candidates the inspector lists at once.
-const MAX_LINK_CANDIDATES: usize = 8;
+/// Cache key for link candidates: (revision, selected, kind, query).
+type LinkCacheKey = (u64, PersonId, LinkKind, String);
+
+/// Height of the scrollable link-candidate list in the inspector.
+const LINK_LIST_HEIGHT: f32 = 200.0;
 
 pub struct LineageApp {
     doc: TreeDocument,
@@ -70,6 +73,10 @@ pub struct LineageApp {
 
     link_kind: LinkKind,
     link_query: String,
+    /// Bumped on every document change; keys the candidate cache.
+    revision: u64,
+    /// (revision, selected, kind, query) -> valid link candidates.
+    link_cache: Option<(LinkCacheKey, Vec<PersonId>)>,
 }
 
 impl LineageApp {
@@ -97,6 +104,8 @@ impl LineageApp {
             allow_close: false,
             link_kind: LinkKind::Parent,
             link_query: String::new(),
+            revision: 0,
+            link_cache: None,
         };
         if let Some(path) = initial {
             app.open_path(&path);
@@ -107,6 +116,7 @@ impl LineageApp {
     // ----- document lifecycle -------------------------------------------
 
     fn replace_document(&mut self, doc: TreeDocument, path: Option<PathBuf>) {
+        self.revision += 1;
         self.doc = doc;
         self.path = path;
         self.modified = false;
@@ -211,6 +221,7 @@ impl LineageApp {
     // ----- edits ---------------------------------------------------------
 
     fn mark_structure_changed(&mut self) {
+        self.revision += 1;
         self.modified = true;
         self.layout_dirty = true;
         self.refresh_search();
@@ -282,17 +293,27 @@ impl LineageApp {
             .unwrap_or_default()
     }
 
-    /// Up to [`MAX_LINK_CANDIDATES`] people that can validly be linked.
-    fn link_candidates(&self, id: PersonId) -> Vec<PersonId> {
+    /// Every person that can validly be linked to `id` as the current kind,
+    /// filtered by the link query. Cached until the document, selection,
+    /// kind or query changes, since validity checks walk the tree.
+    fn link_candidates(&mut self, id: PersonId) -> Vec<PersonId> {
+        let key = (self.revision, id, self.link_kind, self.link_query.clone());
+        if let Some((k, v)) = &self.link_cache {
+            if *k == key {
+                return v.clone();
+            }
+        }
         let pool: Vec<PersonId> = if self.link_query.trim().is_empty() {
             self.doc.person_ids().collect()
         } else {
             self.doc.search_people(&self.link_query)
         };
-        pool.into_iter()
+        let v: Vec<PersonId> = pool
+            .into_iter()
             .filter(|&o| o != id && self.can_link(id, o, self.link_kind))
-            .take(MAX_LINK_CANDIDATES)
-            .collect()
+            .collect();
+        self.link_cache = Some((key, v.clone()));
+        v
     }
 
     fn delete(&mut self, id: PersonId) {
@@ -505,6 +526,7 @@ impl LineageApp {
                 .changed();
         }
         if changed {
+            self.revision += 1;
             self.modified = true;
             self.refresh_search();
         }
@@ -604,20 +626,25 @@ impl LineageApp {
         let candidates = self.link_candidates(id);
         if candidates.is_empty() {
             ui.weak("No one can be linked this way.");
+        } else {
+            ui.weak(format!("{} can be linked", candidates.len()));
         }
         let mut chosen = None;
-        for cand in candidates {
-            let label = match self.doc.person(cand) {
-                Some(p) if !p.lifespan().is_empty() => {
-                    format!("{} ({})", p.display_name(), p.lifespan())
+        let row_h = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+        egui::ScrollArea::vertical()
+            .id_salt("link_candidates")
+            .max_height(LINK_LIST_HEIGHT)
+            .auto_shrink([false, true])
+            .show_rows(ui, row_h, candidates.len(), |ui, range| {
+                for &cand in &candidates[range] {
+                    let Some(p) = self.doc.person(cand) else {
+                        continue;
+                    };
+                    if ui.button(candidate_label(p)).clicked() {
+                        chosen = Some(cand);
+                    }
                 }
-                Some(p) => p.display_name().to_owned(),
-                None => continue,
-            };
-            if ui.button(format!("Link {label}")).clicked() {
-                chosen = Some(cand);
-            }
-        }
+            });
         if let Some(other) = chosen {
             self.link_existing(id, other, self.link_kind);
         }
@@ -945,6 +972,16 @@ impl eframe::App for LineageApp {
     }
 }
 
+/// Label for a link candidate: id first so duplicate names are distinguishable.
+fn candidate_label(p: &lineage_core::Person) -> String {
+    let span = p.lifespan();
+    if span.is_empty() {
+        format!("Link {} {}", p.id, p.display_name())
+    } else {
+        format!("Link {} {} ({span})", p.id, p.display_name())
+    }
+}
+
 fn display_file(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -969,6 +1006,24 @@ mod tests {
     fn truncate_respects_char_boundaries() {
         assert_eq!(truncate("short", 10), "short");
         assert_eq!(truncate("ünïcödé names", 5), "ünïc…");
+    }
+
+    #[test]
+    fn candidate_label_includes_id() {
+        let mut d = TreeDocument::new();
+        let a = d.add_person(PersonData::named("Sam")).unwrap();
+        let b = d
+            .add_person(PersonData {
+                name: "Sam".into(),
+                birth: "1900".into(),
+                ..PersonData::default()
+            })
+            .unwrap();
+        assert_eq!(candidate_label(d.person(a).unwrap()), "Link #1 Sam");
+        assert_eq!(
+            candidate_label(d.person(b).unwrap()),
+            "Link #2 Sam (b. 1900)"
+        );
     }
 
     #[test]

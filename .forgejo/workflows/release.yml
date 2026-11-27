@@ -1,0 +1,276 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Release build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin: lineage
+            archive: tar.gz
+          - name: windows-x64
+            # Forgejo has no Windows runner: cross-compile with mingw-w64.
+            os: ubuntu-latest
+            target: x86_64-pc-windows-gnu
+            bin: lineage.exe
+            archive: zip
+          - name: macos-arm64
+            os: macos-arm64
+            target: aarch64-apple-darwin
+            bin: lineage
+            archive: tar.gz
+          - name: macos-x64
+            os: macos-arm64
+            target: x86_64-apple-darwin
+            bin: lineage
+            archive: tar.gz
+    steps:
+      - name: Checkout repository
+        run: |
+          set -euo pipefail
+          rm -rf ./* ./.[!.]* ./..?* 2>/dev/null || true
+          git init
+          git config --local http.extraHeader "Authorization: token ${GITHUB_TOKEN}"
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Install build dependencies
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          HOST_OS="$(uname -s)"
+          case "$TARGET" in
+            *-unknown-linux-gnu)
+              if [ "$HOST_OS" != "Linux" ]; then
+                echo "::error::$TARGET must be built on a Linux runner (this host is $HOST_OS)." >&2
+                exit 1
+              fi
+              ;;
+          esac
+          if [ "$HOST_OS" = "Linux" ]; then
+            SUDO=""
+            if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
+            PKGS="build-essential pkg-config curl ca-certificates libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev"
+            if [ "$TARGET" = "x86_64-pc-windows-gnu" ]; then
+              PKGS="$PKGS gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64"
+            fi
+            $SUDO apt-get update
+            # shellcheck disable=SC2086
+            $SUDO apt-get install -y --no-install-recommends $PKGS
+          fi
+          if [ "$TARGET" = "x86_64-pc-windows-gnu" ] && ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+            echo "::error::x86_64-w64-mingw32-gcc not found; install mingw-w64 on this runner." >&2
+            exit 1
+          fi
+
+      - name: Ensure rustup, cargo and target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          rustup toolchain install stable --profile minimal
+          # Pin the toolchain for this job only; never change a host runner's rustup default.
+          export RUSTUP_TOOLCHAIN=stable
+          rustup target add "$TARGET"
+          echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustc --version
+          cargo --version
+
+      - name: Build release binary
+        env:
+          TARGET: ${{ matrix.target }}
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+        run: cargo build --locked --release -p lineage-app --target "$TARGET"
+
+      - name: Package binary
+        env:
+          TARGET: ${{ matrix.target }}
+          NAME: ${{ matrix.name }}
+          BIN: ${{ matrix.bin }}
+          ARCHIVE_KIND: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then VERSION="$GITHUB_REF_NAME"; else VERSION="$GITHUB_SHA"; fi
+          # Sanitize the ref name so tags such as "release/v1" cannot create path separators.
+          SAFE_VERSION="$(printf '%s' "$VERSION" | tr -c 'A-Za-z0-9._-' '-')"
+          ARCHIVE="lineage-${SAFE_VERSION}-${NAME}.${ARCHIVE_KIND}"
+          mkdir -p dist
+          SRC_DIR="target/${TARGET}/release"
+          if [ "$ARCHIVE_KIND" = "zip" ]; then
+            python3 -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED); z.write(sys.argv[2], sys.argv[3]); z.close()' \
+              "dist/$ARCHIVE" "$SRC_DIR/$BIN" "$BIN"
+          else
+            chmod +x "$SRC_DIR/$BIN"
+            # COPYFILE_DISABLE stops macOS tar from adding AppleDouble (._*) entries.
+            COPYFILE_DISABLE=1 tar -czf "dist/$ARCHIVE" -C "$SRC_DIR" "$BIN"
+          fi
+          ls -l dist
+
+      - name: Upload artifact
+        uses: https://code.forgejo.org/actions/upload-artifact@v3
+        with:
+          name: lineage-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish Forgejo Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: https://code.forgejo.org/actions/download-artifact@v3
+        with:
+          path: artifacts
+
+      - name: Collect archives and checksums
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+          find artifacts -type f \( -name 'lineage-*.tar.gz' -o -name 'lineage-*.zip' \) -exec cp {} dist/ \;
+          COUNT="$(find dist -type f | wc -l | tr -d ' ')"
+          if [ "$COUNT" != "4" ]; then
+            echo "::error::Expected 4 release archives, found $COUNT" >&2
+            ls -l dist >&2
+            exit 1
+          fi
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum lineage-* > SHA256SUMS.txt
+          else
+            shasum -a 256 lineage-* > SHA256SUMS.txt
+          fi
+          cat SHA256SUMS.txt
+
+      - name: Publish Release & upload assets to Forgejo
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          server_url = os.environ["GITHUB_SERVER_URL"].rstrip("/")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GITHUB_TOKEN"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag[1:] if tag.startswith("v") else tag
+          is_prerelease = "-" in version
+
+          api_base = f"{server_url}/api/v1/repos/{repo}"
+          headers = {
+              "Authorization": f"token {token}",
+              "Accept": "application/json",
+          }
+
+          def api_request(method, url, data=None, extra_headers=None):
+              req_headers = dict(headers)
+              if extra_headers:
+                  req_headers.update(extra_headers)
+              req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+              with urllib.request.urlopen(req, timeout=120) as resp:
+                  body = resp.read()
+                  return json.loads(body.decode("utf-8")) if body else None
+
+          with open("dist/SHA256SUMS.txt", "r", encoding="utf-8") as f:
+              sha256_text = f.read().strip()
+
+          release_name = f"Lineage {tag}"
+          release_notes = (
+              f"## Lineage {tag}\n\n"
+              "Release binaries for **Linux x64**, **Windows x64** (mingw-w64 cross-build), "
+              "**macOS Apple Silicon** and **macOS Intel**. Binaries are unsigned.\n\n"
+              "### SHA-256 Checksums\n"
+              f"```text\n{sha256_text}\n```\n"
+          )
+
+          try:
+              release = api_request("GET", f"{api_base}/releases/tags/{urllib.parse.quote(tag, safe='')}")
+              print(f"Found existing release id={release['id']} for tag {tag}")
+              release = api_request(
+                  "PATCH",
+                  f"{api_base}/releases/{release['id']}",
+                  data=json.dumps({
+                      "name": release_name,
+                      "body": release_notes,
+                      "draft": False,
+                      "prerelease": is_prerelease,
+                  }).encode("utf-8"),
+                  extra_headers={"Content-Type": "application/json"},
+              )
+          except urllib.error.HTTPError as e:
+              if e.code != 404:
+                  print(f"Error looking up release for tag {tag}: HTTP {e.code} ({e.reason})", file=sys.stderr)
+                  raise
+              release = api_request(
+                  "POST",
+                  f"{api_base}/releases",
+                  data=json.dumps({
+                      "tag_name": tag,
+                      "name": release_name,
+                      "body": release_notes,
+                      "draft": False,
+                      "prerelease": is_prerelease,
+                  }).encode("utf-8"),
+                  extra_headers={"Content-Type": "application/json"},
+              )
+              print(f"Created release id={release['id']} for tag {tag}")
+
+          release_id = release["id"]
+          existing_assets = api_request("GET", f"{api_base}/releases/{release_id}/assets") or []
+          for asset in existing_assets:
+              print(f"Removing existing asset {asset['name']} (id={asset['id']})")
+              api_request("DELETE", f"{api_base}/releases/{release_id}/assets/{asset['id']}")
+
+          artifacts = sorted(n for n in os.listdir("dist") if n.startswith("lineage-"))
+          artifacts.append("SHA256SUMS.txt")
+
+          boundary = "----LineageForgejoAssetBoundary7MA4YWxkTrZu0gW"
+          for filename in artifacts:
+              filepath = os.path.join("dist", filename)
+              if not os.path.isfile(filepath):
+                  raise FileNotFoundError(f"Expected artifact not found: {filepath}")
+              with open(filepath, "rb") as f:
+                  file_bytes = f.read()
+              multipart_body = b"".join([
+                  f"--{boundary}\r\n".encode("utf-8"),
+                  f'Content-Disposition: form-data; name="attachment"; filename="{filename}"\r\n'.encode("utf-8"),
+                  b"Content-Type: application/octet-stream\r\n\r\n",
+                  file_bytes,
+                  f"\r\n--{boundary}--\r\n".encode("utf-8"),
+              ])
+              uploaded = api_request(
+                  "POST",
+                  f"{api_base}/releases/{release_id}/assets?name={urllib.parse.quote(filename)}",
+                  data=multipart_body,
+                  extra_headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+              )
+              print(f"Uploaded {filename} -> asset id={uploaded['id']} ({uploaded.get('browser_download_url', '')})")
+          PY

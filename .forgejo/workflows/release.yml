@@ -51,17 +51,25 @@ jobs:
           git config --local --unset-all http.extraHeader
           git checkout --detach FETCH_HEAD
 
-      - name: Install build dependencies
+      - name: Check host support and install build dependencies
+        id: support
         env:
           TARGET: ${{ matrix.target }}
+          NAME: ${{ matrix.name }}
         run: |
           set -euo pipefail
           HOST_OS="$(uname -s)"
+          skip() {
+            # A target this runner cannot build is skipped, not failed, so the
+            # remaining targets can still be released.
+            echo "::notice::Skipping $NAME ($TARGET): $1"
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
           case "$TARGET" in
             *-unknown-linux-gnu)
               if [ "$HOST_OS" != "Linux" ]; then
-                echo "::error::$TARGET must be built on a Linux runner (this host is $HOST_OS)." >&2
-                exit 1
+                skip "it must be built on a Linux runner (this host is $HOST_OS)."
               fi
               ;;
           esac
@@ -69,19 +77,22 @@ jobs:
             SUDO=""
             if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
             PKGS="build-essential pkg-config curl ca-certificates libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev"
-            if [ "$TARGET" = "x86_64-pc-windows-gnu" ]; then
-              PKGS="$PKGS gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64"
-            fi
             $SUDO apt-get update
             # shellcheck disable=SC2086
             $SUDO apt-get install -y --no-install-recommends $PKGS
+            if [ "$TARGET" = "x86_64-pc-windows-gnu" ]; then
+              # A missing mingw-w64 is reported by the check below as a skip.
+              $SUDO apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
+                || echo "::warning::Could not install mingw-w64 on this runner."
+            fi
           fi
           if [ "$TARGET" = "x86_64-pc-windows-gnu" ] && ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
-            echo "::error::x86_64-w64-mingw32-gcc not found; install mingw-w64 on this runner." >&2
-            exit 1
+            skip "x86_64-w64-mingw32-gcc not found on this $HOST_OS runner; install mingw-w64 to build it."
           fi
+          echo "built=true" >> "$GITHUB_OUTPUT"
 
       - name: Ensure rustup, cargo and target
+        if: steps.support.outputs.built == 'true'
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -101,12 +112,14 @@ jobs:
           cargo --version
 
       - name: Build release binary
+        if: steps.support.outputs.built == 'true'
         env:
           TARGET: ${{ matrix.target }}
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
         run: cargo build --locked --release -p lineage-app --target "$TARGET"
 
       - name: Package binary
+        if: steps.support.outputs.built == 'true'
         env:
           TARGET: ${{ matrix.target }}
           NAME: ${{ matrix.name }}
@@ -131,6 +144,7 @@ jobs:
           ls -l dist
 
       - name: Upload artifact
+        if: steps.support.outputs.built == 'true'
         uses: https://code.forgejo.org/actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3 (v3.2.1)
         with:
           name: lineage-${{ matrix.name }}
@@ -156,8 +170,8 @@ jobs:
           mkdir -p dist
           find artifacts -type f \( -name 'lineage-*.tar.gz' -o -name 'lineage-*.zip' \) -exec cp {} dist/ \;
           COUNT="$(find dist -type f | wc -l | tr -d ' ')"
-          if [ "$COUNT" != "4" ]; then
-            echo "::error::Expected 4 release archives, found $COUNT" >&2
+          if [ "$COUNT" -lt 1 ]; then
+            echo "::error::Expected at least 1 release archive, found $COUNT" >&2
             ls -l dist >&2
             exit 1
           fi
@@ -206,10 +220,22 @@ jobs:
               sha256_text = f.read().strip()
 
           release_name = f"Lineage {tag}"
+          # Targets a runner could not build are skipped, so describe only what was built.
+          platform_labels = {
+              "linux-x64": "**Linux x64**",
+              "windows-x64": "**Windows x64** (mingw-w64 cross-build)",
+              "macos-arm64": "**macOS Apple Silicon**",
+              "macos-x64": "**macOS Intel**",
+          }
+          dist_names = os.listdir("dist")
+          built_platforms = [
+              label for key, label in platform_labels.items()
+              if any(n.startswith("lineage-") and (n.endswith(f"-{key}.tar.gz") or n.endswith(f"-{key}.zip")) for n in dist_names)
+          ]
           release_notes = (
               f"## Lineage {tag}\n\n"
-              "Release binaries for **Linux x64**, **Windows x64** (mingw-w64 cross-build), "
-              "**macOS Apple Silicon** and **macOS Intel**. Binaries are unsigned.\n\n"
+              f"Release binaries for {', '.join(built_platforms) or 'the collected targets'}. "
+              "Binaries are unsigned.\n\n"
               "### SHA-256 Checksums\n"
               f"```text\n{sha256_text}\n```\n"
           )

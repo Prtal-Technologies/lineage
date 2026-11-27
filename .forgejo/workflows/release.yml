@@ -51,37 +51,64 @@ jobs:
           git config --local --unset-all http.extraHeader
           git checkout --detach FETCH_HEAD
 
-      - name: Install build dependencies
+      - name: Check host support and install build dependencies
+        id: support
         env:
           TARGET: ${{ matrix.target }}
+          NAME: ${{ matrix.name }}
         run: |
           set -euo pipefail
           HOST_OS="$(uname -s)"
+          skip() {
+            # A target this runner cannot build is skipped, not failed, so the
+            # remaining targets can still be released.
+            echo "::notice::Skipping $NAME ($TARGET): $1"
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
           case "$TARGET" in
             *-unknown-linux-gnu)
               if [ "$HOST_OS" != "Linux" ]; then
-                echo "::error::$TARGET must be built on a Linux runner (this host is $HOST_OS)." >&2
-                exit 1
+                skip "it must be built on a Linux runner (this host is $HOST_OS)."
               fi
               ;;
           esac
+          MINGW_GCC="x86_64-w64-mingw32-gcc"
           if [ "$HOST_OS" = "Linux" ]; then
             SUDO=""
             if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
-            PKGS="build-essential pkg-config curl ca-certificates libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev"
-            if [ "$TARGET" = "x86_64-pc-windows-gnu" ]; then
-              PKGS="$PKGS gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64"
+            if [ "$TARGET" = "x86_64-pc-windows-gnu" ] && ! command -v "$MINGW_GCC" >/dev/null 2>&1; then
+              # Settle mingw-w64 first, so an unavailable cross-compiler skips this
+              # target before any of the unrelated build dependencies are installed.
+              if ! command -v apt-get >/dev/null 2>&1; then
+                skip "$MINGW_GCC not found and apt-get is unavailable to install mingw-w64."
+              fi
+              if ! $SUDO apt-get update; then
+                skip "apt-get update failed, so mingw-w64 cannot be installed on this runner."
+              fi
+              if ! apt-cache show gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 >/dev/null 2>&1; then
+                skip "the gcc-mingw-w64-x86-64/g++-mingw-w64-x86-64 packages are not available from this runner's apt sources."
+              fi
+              if ! $SUDO apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64; then
+                skip "installing mingw-w64 (gcc-mingw-w64-x86-64) failed on this runner."
+              fi
+              if ! command -v "$MINGW_GCC" >/dev/null 2>&1; then
+                skip "mingw-w64 is installed but $MINGW_GCC is not on PATH."
+              fi
+              APT_UPDATED=1
             fi
-            $SUDO apt-get update
+            PKGS="build-essential pkg-config curl ca-certificates libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev"
+            if [ -z "${APT_UPDATED:-}" ]; then $SUDO apt-get update; fi
             # shellcheck disable=SC2086
             $SUDO apt-get install -y --no-install-recommends $PKGS
           fi
-          if [ "$TARGET" = "x86_64-pc-windows-gnu" ] && ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
-            echo "::error::x86_64-w64-mingw32-gcc not found; install mingw-w64 on this runner." >&2
-            exit 1
+          if [ "$TARGET" = "x86_64-pc-windows-gnu" ] && ! command -v "$MINGW_GCC" >/dev/null 2>&1; then
+            skip "$MINGW_GCC not found on this $HOST_OS runner; install mingw-w64 to build it."
           fi
+          echo "built=true" >> "$GITHUB_OUTPUT"
 
       - name: Ensure rustup, cargo and target
+        if: steps.support.outputs.built == 'true'
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -101,12 +128,14 @@ jobs:
           cargo --version
 
       - name: Build release binary
+        if: steps.support.outputs.built == 'true'
         env:
           TARGET: ${{ matrix.target }}
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
         run: cargo build --locked --release -p lineage-app --target "$TARGET"
 
       - name: Package binary
+        if: steps.support.outputs.built == 'true'
         env:
           TARGET: ${{ matrix.target }}
           NAME: ${{ matrix.name }}
@@ -131,6 +160,7 @@ jobs:
           ls -l dist
 
       - name: Upload artifact
+        if: steps.support.outputs.built == 'true'
         uses: https://code.forgejo.org/actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3 (v3.2.1)
         with:
           name: lineage-${{ matrix.name }}
@@ -156,8 +186,8 @@ jobs:
           mkdir -p dist
           find artifacts -type f \( -name 'lineage-*.tar.gz' -o -name 'lineage-*.zip' \) -exec cp {} dist/ \;
           COUNT="$(find dist -type f | wc -l | tr -d ' ')"
-          if [ "$COUNT" != "4" ]; then
-            echo "::error::Expected 4 release archives, found $COUNT" >&2
+          if [ "$COUNT" -lt 1 ]; then
+            echo "::error::Expected at least 1 release archive, found $COUNT" >&2
             ls -l dist >&2
             exit 1
           fi
@@ -206,10 +236,22 @@ jobs:
               sha256_text = f.read().strip()
 
           release_name = f"Lineage {tag}"
+          # Targets a runner could not build are skipped, so describe only what was built.
+          platform_labels = {
+              "linux-x64": "**Linux x64**",
+              "windows-x64": "**Windows x64** (mingw-w64 cross-build)",
+              "macos-arm64": "**macOS Apple Silicon**",
+              "macos-x64": "**macOS Intel**",
+          }
+          dist_names = os.listdir("dist")
+          built_platforms = [
+              label for key, label in platform_labels.items()
+              if any(n.startswith("lineage-") and (n.endswith(f"-{key}.tar.gz") or n.endswith(f"-{key}.zip")) for n in dist_names)
+          ]
           release_notes = (
               f"## Lineage {tag}\n\n"
-              "Release binaries for **Linux x64**, **Windows x64** (mingw-w64 cross-build), "
-              "**macOS Apple Silicon** and **macOS Intel**. Binaries are unsigned.\n\n"
+              f"Release binaries for {', '.join(built_platforms) or 'the collected targets'}. "
+              "Binaries are unsigned.\n\n"
               "### SHA-256 Checksums\n"
               f"```text\n{sha256_text}\n```\n"
           )
@@ -262,6 +304,20 @@ jobs:
               if not os.path.isfile(os.path.join("dist", filename)):
                   raise FileNotFoundError(f"Expected artifact not found: dist/{filename}")
 
+          # Every archive name the build matrix can produce for this tag. Recovery covers
+          # all of them, so leftovers from an interrupted run are reconciled even for a
+          # target that was skipped this time. The version mirrors the build job's
+          # byte-wise `tr -c 'A-Za-z0-9._-' '-'` sanitization.
+          allowed = set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+          safe_version = "".join(chr(b) if b in allowed else "-" for b in tag.encode("utf-8"))
+          matrix_archives = [
+              f"lineage-{safe_version}-linux-x64.tar.gz",
+              f"lineage-{safe_version}-windows-x64.zip",
+              f"lineage-{safe_version}-macos-arm64.tar.gz",
+              f"lineage-{safe_version}-macos-x64.tar.gz",
+          ]
+          recovery_names = sorted(set(matrix_archives) | set(artifacts))
+
           def staging(name):
               return f".uploading-{name}"
 
@@ -301,12 +357,13 @@ jobs:
           # Only the managed names below (and their .uploading-/.old- variants) are ever
           # touched; unrelated or manually added assets are preserved.
           #
-          # Recovery from an interrupted earlier run: a leftover .old-<name> is the last
+          # Recovery from an interrupted earlier run (for every matrix archive name plus
+          # SHA256SUMS.txt, built this run or not): a leftover .old-<name> is the last
           # confirmed-good copy, so it is restored over/into <name> (any unconfirmed
           # <name> beside it is removed first), and stale .uploading-<name> copies are
           # deleted.
           assets = list_assets()
-          for filename in artifacts:
+          for filename in recovery_names:
               olds = [a for a in assets if a["name"] == backup(filename)]
               if olds:
                   for a in assets:
@@ -348,11 +405,17 @@ jobs:
           # .old-<name>, promote every staged asset to <name>, then publish the final
           # notes. Any error rolls the whole set back; backups are only deleted once the
           # final release PATCH has succeeded.
+          #
+          # Backups cover every managed name (recovery_names), not just this run's
+          # artifacts: a previously published archive for a target skipped this run is
+          # also moved to .old-<name> and deleted after the PATCH (or restored on
+          # rollback), so SHA256SUMS.txt and the notes match every managed archive left
+          # on the release.
           backups = []  # (asset_id, filename) renamed to .old-<name>
           promoted = []
           try:
               current = list_assets()
-              for filename in artifacts:
+              for filename in recovery_names:
                   for a in current:
                       if a["name"] == filename:
                           rename_asset(a["id"], backup(filename))
@@ -382,6 +445,8 @@ jobs:
               raise
 
           print(f"Published release id={release_id} for tag {tag}")
+          for filename in sorted({f for _, f in backups} - set(artifacts)):
+              print(f"Retiring {filename}: its target was not built in this run")
           for asset_id, filename in backups:
               try:
                   delete_asset(asset_id)

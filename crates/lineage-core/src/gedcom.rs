@@ -1,0 +1,1402 @@
+//! GEDCOM 5.5.1 / 7.0 import and export.
+//!
+//! Import understands the subset of GEDCOM that maps onto the Lineage
+//! model: `INDI` records (name, birth date, death date, notes), `FAM`
+//! records (`HUSB`/`WIFE` partners, `CHIL` children) and shared `NOTE` /
+//! `SNOTE` records. Everything else is skipped and reported as a
+//! non-fatal [`GedcomWarning`]. Data that would violate a
+//! [`TreeDocument`] invariant in a way that cannot be safely dropped
+//! (ancestry cycles, partners who are ancestor and descendant) is
+//! rejected with a [`GedcomError`].
+//!
+//! Export writes UTF-8 GEDCOM 5.5.1 by default (or 7.0 via
+//! [`export_gedcom_as`]). Export then import reproduces the same document:
+//! people keep their ids through `@I<id>@` cross-references and families
+//! are rebuilt exactly.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use thiserror::Error;
+
+use crate::file::write_atomic;
+use crate::model::{Person, PersonData, PersonId, TreeDocument, TreeError};
+
+/// Conventional GEDCOM file extension (without the dot).
+pub const GEDCOM_EXTENSION: &str = "ged";
+
+/// Maximum bytes of text put on one exported line before wrapping with
+/// `CONC` (5.5.1 limits whole lines to 255 characters).
+const MAX_VALUE_BYTES: usize = 200;
+
+/// GEDCOM dialect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GedcomVersion {
+    V551,
+    V70,
+}
+
+impl GedcomVersion {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GedcomVersion::V551 => "5.5.1",
+            GedcomVersion::V70 => "7.0",
+        }
+    }
+}
+
+/// Fatal import errors.
+#[derive(Debug, Error)]
+pub enum GedcomError {
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("the file is not valid UTF-8 text")]
+    Encoding,
+    #[error("not a GEDCOM file: it must start with a HEAD record")]
+    MissingHeader,
+    #[error("unsupported GEDCOM version {0} (supported: 5.5.1 and 7.0)")]
+    UnsupportedVersion(String),
+    #[error("line {line}: malformed GEDCOM: {reason}")]
+    Malformed { line: usize, reason: String },
+    #[error("line {line}: invalid family tree: {reason}")]
+    InvalidTree { line: usize, reason: String },
+}
+
+/// Non-fatal problems found while importing. The import still succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GedcomWarning {
+    /// The header has no `GEDC.VERS`; the file was read as 5.5.1.
+    MissingVersion,
+    /// The header declares a character set other than UTF-8/ASCII; the
+    /// text was read as UTF-8 anyway.
+    UnsupportedCharset(String),
+    /// The file has no `TRLR` record.
+    MissingTrailer,
+    /// A tag Lineage does not store. Repeats of the same tag path are
+    /// counted in one warning, which points at the first occurrence.
+    UnsupportedTag {
+        path: String,
+        line: usize,
+        count: usize,
+    },
+    /// A cross-reference to a record that does not exist.
+    UnresolvedPointer { line: usize, pointer: String },
+    /// A repeated single-valued field (e.g. a second `NAME`); only the
+    /// first was kept.
+    ExtraValue { line: usize, path: String },
+    /// A relationship that was dropped because Lineage cannot hold it.
+    SkippedLink { line: usize, reason: String },
+}
+
+impl fmt::Display for GedcomWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GedcomWarning::MissingVersion => {
+                write!(f, "no GEDCOM version in header; read as 5.5.1")
+            }
+            GedcomWarning::UnsupportedCharset(c) => {
+                write!(f, "character set {c} is not supported; read as UTF-8")
+            }
+            GedcomWarning::MissingTrailer => write!(f, "file has no TRLR record"),
+            GedcomWarning::UnsupportedTag { path, line, count } => {
+                if *count == 1 {
+                    write!(f, "line {line}: {path} is not supported and was skipped")
+                } else {
+                    write!(
+                        f,
+                        "line {line}: {path} is not supported; skipped {count} times"
+                    )
+                }
+            }
+            GedcomWarning::UnresolvedPointer { line, pointer } => {
+                write!(f, "line {line}: {pointer} does not refer to any record")
+            }
+            GedcomWarning::ExtraValue { line, path } => {
+                write!(f, "line {line}: extra {path} ignored (first one kept)")
+            }
+            GedcomWarning::SkippedLink { line, reason } => {
+                write!(f, "line {line}: relationship skipped: {reason}")
+            }
+        }
+    }
+}
+
+/// A successfully imported tree plus everything that was skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GedcomImportResult {
+    pub document: TreeDocument,
+    pub warnings: Vec<GedcomWarning>,
+    pub version: GedcomVersion,
+}
+
+// ----- parsing -------------------------------------------------------------
+
+/// One GEDCOM structure with its substructures.
+#[derive(Debug)]
+struct Node {
+    line: usize,
+    xref: Option<String>,
+    tag: String,
+    /// Line value exactly as written (escapes not decoded).
+    raw: String,
+    /// Decoded text value including `CONT`/`CONC` continuations.
+    text: String,
+    children: Vec<Node>,
+}
+
+impl Node {
+    /// The pointer value, if the line value is a cross-reference.
+    fn pointer(&self) -> Option<&str> {
+        is_pointer(&self.raw).then_some(self.raw.as_str())
+    }
+}
+
+fn is_pointer(v: &str) -> bool {
+    v.len() > 2
+        && v.starts_with('@')
+        && v.ends_with('@')
+        && !v[1..v.len() - 1].contains('@')
+        && !v[1..].starts_with('#')
+}
+
+fn malformed(line: usize, reason: impl Into<String>) -> GedcomError {
+    GedcomError::Malformed {
+        line,
+        reason: reason.into(),
+    }
+}
+
+/// Parses one non-blank line into (level, xref, tag, value).
+fn parse_line(
+    num: usize,
+    raw: &str,
+) -> Result<(usize, Option<String>, String, String), GedcomError> {
+    let s = raw.trim_start();
+    let level_end = s.find(' ').unwrap_or(s.len());
+    let level_str = &s[..level_end];
+    if level_str.is_empty() || !level_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(malformed(
+            num,
+            format!("expected a level number in {raw:?}"),
+        ));
+    }
+    let level: usize = level_str
+        .parse()
+        .map_err(|_| malformed(num, "level number is too large"))?;
+    let mut rest = s[level_end..].trim_start_matches(' ');
+    let mut xref = None;
+    if rest.starts_with('@') {
+        let close = rest[1..]
+            .find('@')
+            .map(|i| i + 1)
+            .ok_or_else(|| malformed(num, "unterminated cross-reference id"))?;
+        if close == 1 {
+            return Err(malformed(num, "empty cross-reference id"));
+        }
+        xref = Some(rest[..=close].to_owned());
+        rest = &rest[close + 1..];
+        if !rest.starts_with(' ') {
+            return Err(malformed(num, "missing tag after cross-reference id"));
+        }
+        rest = rest.trim_start_matches(' ');
+    }
+    let tag_end = rest.find(' ').unwrap_or(rest.len());
+    let tag = &rest[..tag_end];
+    if tag.is_empty() {
+        return Err(malformed(num, "missing tag"));
+    }
+    if !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(malformed(num, format!("invalid tag {tag:?}")));
+    }
+    // Exactly one delimiter separates tag and value; the rest is verbatim.
+    let value = rest.get(tag_end + 1..).unwrap_or("");
+    Ok((level, xref, tag.to_owned(), value.to_owned()))
+}
+
+/// Builds the record tree. Continuations are merged later, once the
+/// version (which decides escaping rules) is known.
+fn parse_records(text: &str) -> Result<Vec<Node>, GedcomError> {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut records = Vec::new();
+    let mut stack: Vec<Node> = Vec::new();
+
+    fn pop_into(stack: &mut Vec<Node>, records: &mut Vec<Node>) {
+        let node = stack.pop().expect("caller checks non-empty");
+        match stack.last_mut() {
+            Some(parent) => parent.children.push(node),
+            None => records.push(node),
+        }
+    }
+
+    for (i, raw) in text.split('\n').enumerate() {
+        let num = i + 1;
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let (level, xref, tag, value) = parse_line(num, raw)?;
+        if level > stack.len() {
+            return Err(malformed(
+                num,
+                format!(
+                    "level {level} cannot follow level {}",
+                    stack.len().saturating_sub(1)
+                ),
+            ));
+        }
+        while stack.len() > level {
+            pop_into(&mut stack, &mut records);
+        }
+        stack.push(Node {
+            line: num,
+            xref,
+            tag,
+            raw: value,
+            text: String::new(),
+            children: Vec::new(),
+        });
+    }
+    while !stack.is_empty() {
+        pop_into(&mut stack, &mut records);
+    }
+    Ok(records)
+}
+
+/// Decodes `@@` escapes of one line value.
+fn decode_line(raw: &str, version: GedcomVersion) -> String {
+    match version {
+        // 5.5.1 doubles every `@`, decoded after continuations are joined.
+        GedcomVersion::V551 => raw.to_owned(),
+        // 7.0 only doubles a leading `@`.
+        GedcomVersion::V70 => match raw.strip_prefix("@@") {
+            Some(rest) => format!("@{rest}"),
+            None => raw.to_owned(),
+        },
+    }
+}
+
+/// Fills `text` from the value and its `CONT`/`CONC` children, which are
+/// then removed.
+fn merge_continuations(node: &mut Node, version: GedcomVersion) {
+    let mut text = decode_line(&node.raw, version);
+    let mut rest = Vec::with_capacity(node.children.len());
+    for child in std::mem::take(&mut node.children) {
+        match child.tag.as_str() {
+            "CONT" => {
+                text.push('\n');
+                text.push_str(&decode_line(&child.raw, version));
+            }
+            "CONC" => text.push_str(&decode_line(&child.raw, version)),
+            _ => rest.push(child),
+        }
+    }
+    if version == GedcomVersion::V551 {
+        text = text.replace("@@", "@");
+    }
+    node.text = text;
+    node.children = rest;
+    for c in &mut node.children {
+        merge_continuations(c, version);
+    }
+}
+
+fn child<'a>(node: &'a Node, tag: &str) -> Option<&'a Node> {
+    node.children.iter().find(|c| c.tag == tag)
+}
+
+// ----- import --------------------------------------------------------------
+
+#[derive(Default)]
+struct Importer {
+    warnings: Vec<GedcomWarning>,
+    /// tag path -> (first line, count)
+    unsupported: BTreeMap<String, (usize, usize)>,
+}
+
+impl Importer {
+    fn unsupported(&mut self, path: String, line: usize) {
+        let e = self.unsupported.entry(path).or_insert((line, 0));
+        e.1 += 1;
+    }
+
+    /// Reports `node` and, implicitly, everything beneath it as unsupported.
+    fn skip(&mut self, parent_path: &str, node: &Node) {
+        self.unsupported(format!("{parent_path}.{}", node.tag), node.line);
+    }
+
+    fn finish(mut self) -> Vec<GedcomWarning> {
+        let mut tags: Vec<_> = std::mem::take(&mut self.unsupported)
+            .into_iter()
+            .map(|(path, (line, count))| GedcomWarning::UnsupportedTag { path, line, count })
+            .collect();
+        tags.sort_by_key(|w| match w {
+            GedcomWarning::UnsupportedTag { line, .. } => *line,
+            _ => 0,
+        });
+        self.warnings.extend(tags);
+        self.warnings
+    }
+
+    fn read_header(&mut self, head: &Node) -> Result<GedcomVersion, GedcomError> {
+        let version = match child(head, "GEDC").and_then(|g| child(g, "VERS")) {
+            Some(v) => {
+                let s = v.raw.trim();
+                if s.starts_with("5.") {
+                    GedcomVersion::V551
+                } else if s.starts_with("7.") {
+                    GedcomVersion::V70
+                } else {
+                    return Err(GedcomError::UnsupportedVersion(s.to_owned()));
+                }
+            }
+            None => {
+                self.warnings.push(GedcomWarning::MissingVersion);
+                GedcomVersion::V551
+            }
+        };
+        if let Some(c) = child(head, "CHAR") {
+            let cs = c.raw.trim().to_ascii_uppercase();
+            if !matches!(cs.as_str(), "UTF-8" | "UTF8" | "ASCII") {
+                self.warnings
+                    .push(GedcomWarning::UnsupportedCharset(c.raw.trim().to_owned()));
+            }
+        }
+        Ok(version)
+    }
+
+    /// Reads the date of a `BIRT`/`DEAT` event.
+    fn read_event(&mut self, event: &Node, path: &str) -> String {
+        let mut date: Option<String> = None;
+        for c in &event.children {
+            match c.tag.as_str() {
+                "DATE" => {
+                    if date.is_some() {
+                        self.warnings.push(GedcomWarning::ExtraValue {
+                            line: c.line,
+                            path: format!("{path}.DATE"),
+                        });
+                        continue;
+                    }
+                    let mut d = c.text.trim().to_owned();
+                    let phrase = child(c, "PHRASE").map(|p| p.text.trim().to_owned());
+                    if d.is_empty() {
+                        d = phrase.unwrap_or_default();
+                    } else if let Some(inner) =
+                        d.strip_prefix('(').and_then(|x| x.strip_suffix(')'))
+                    {
+                        // 5.5.1 date phrase: free text in parentheses.
+                        d = inner.to_owned();
+                    }
+                    for gc in &c.children {
+                        if gc.tag != "PHRASE" {
+                            self.skip(&format!("{path}.DATE"), gc);
+                        }
+                    }
+                    date = Some(d);
+                }
+                _ => self.skip(path, c),
+            }
+        }
+        date.unwrap_or_default()
+    }
+
+    fn read_note(&mut self, node: &Node, notes: &HashMap<String, String>) -> Option<String> {
+        if let Some(ptr) = node.pointer() {
+            match notes.get(ptr) {
+                Some(t) => Some(t.clone()),
+                None => {
+                    self.warnings.push(GedcomWarning::UnresolvedPointer {
+                        line: node.line,
+                        pointer: ptr.to_owned(),
+                    });
+                    None
+                }
+            }
+        } else {
+            Some(node.text.clone())
+        }
+    }
+
+    fn read_indi(&mut self, indi: &Node, notes: &HashMap<String, String>) -> PersonData {
+        let mut data = PersonData::default();
+        let (mut name_seen, mut birt_seen, mut deat_seen) = (false, false, false);
+        let mut note_parts = Vec::new();
+        for c in &indi.children {
+            match c.tag.as_str() {
+                "NAME" => {
+                    if name_seen {
+                        self.warnings.push(GedcomWarning::ExtraValue {
+                            line: c.line,
+                            path: "INDI.NAME".into(),
+                        });
+                        continue;
+                    }
+                    name_seen = true;
+                    data.name = clean_name(&c.text);
+                    let mut parts = Vec::new();
+                    for gc in &c.children {
+                        match gc.tag.as_str() {
+                            "GIVN" | "SURN" => parts.push(gc.text.clone()),
+                            "NPFX" | "NSFX" | "SPFX" => {}
+                            _ => self.skip("INDI.NAME", gc),
+                        }
+                    }
+                    if data.name.is_empty() {
+                        data.name = clean_name(&parts.join(" "));
+                    }
+                }
+                "BIRT" | "DEAT" => {
+                    let seen = if c.tag == "BIRT" {
+                        &mut birt_seen
+                    } else {
+                        &mut deat_seen
+                    };
+                    let path = format!("INDI.{}", c.tag);
+                    if *seen {
+                        self.warnings
+                            .push(GedcomWarning::ExtraValue { line: c.line, path });
+                        continue;
+                    }
+                    *seen = true;
+                    let date = self.read_event(c, &path);
+                    if c.tag == "BIRT" {
+                        data.birth = date;
+                    } else {
+                        data.death = date;
+                    }
+                }
+                "NOTE" | "SNOTE" => {
+                    if let Some(t) = self.read_note(c, notes) {
+                        note_parts.push(t);
+                    }
+                    for gc in &c.children {
+                        self.skip(&format!("INDI.{}", c.tag), gc);
+                    }
+                }
+                // Family membership is rebuilt from FAM records.
+                "FAMC" | "FAMS" => {
+                    for gc in &c.children {
+                        self.skip(&format!("INDI.{}", c.tag), gc);
+                    }
+                }
+                _ => self.skip("INDI", c),
+            }
+        }
+        data.notes = note_parts.join("\n\n");
+        data
+    }
+}
+
+struct Family {
+    line: usize,
+    label: String,
+    husb: Option<(String, usize)>,
+    wife: Option<(String, usize)>,
+    chil: Vec<(String, usize)>,
+}
+
+/// Turns a GEDCOM name ("John /Smith/") into display form ("John Smith").
+fn clean_name(s: &str) -> String {
+    s.replace('/', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Person id encoded in an exported xref such as `@I42@`.
+fn xref_id(xref: &str) -> Option<u64> {
+    let digits = xref.strip_prefix("@I")?.strip_suffix('@')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) || digits.starts_with('0') {
+        return None;
+    }
+    digits.parse().ok().filter(|&n| n > 0)
+}
+
+/// Parses GEDCOM text (5.5.1 or 7.0) into a validated document.
+pub fn import_gedcom(text: &str) -> Result<GedcomImportResult, GedcomError> {
+    let mut records = parse_records(text)?;
+    let mut imp = Importer::default();
+    let head = match records.first() {
+        Some(r) if r.tag == "HEAD" => r,
+        _ => return Err(GedcomError::MissingHeader),
+    };
+    let version = imp.read_header(head)?;
+    for r in &mut records {
+        merge_continuations(r, version);
+    }
+
+    let mut seen_xrefs = HashSet::new();
+    for r in &records {
+        if let Some(x) = &r.xref {
+            if !seen_xrefs.insert(x.as_str()) {
+                return Err(malformed(r.line, format!("duplicate record id {x}")));
+            }
+        }
+    }
+
+    let mut notes = HashMap::new();
+    for r in &records {
+        if let ("NOTE" | "SNOTE", Some(x)) = (r.tag.as_str(), &r.xref) {
+            notes.insert(x.clone(), r.text.clone());
+        }
+    }
+
+    let mut indis: Vec<(Option<String>, PersonData)> = Vec::new();
+    let mut families = Vec::new();
+    let mut trailer = false;
+    for r in records.iter().skip(1) {
+        if trailer {
+            imp.unsupported(format!("{} (after TRLR)", r.tag), r.line);
+            continue;
+        }
+        match r.tag.as_str() {
+            "INDI" => {
+                let data = imp.read_indi(r, &notes);
+                indis.push((r.xref.clone(), data));
+            }
+            "FAM" => families.push(read_fam(&mut imp, r)),
+            "NOTE" | "SNOTE" => {
+                for c in &r.children {
+                    imp.skip(&r.tag, c);
+                }
+            }
+            // Submitter metadata has no place in the tree.
+            "SUBM" => {}
+            "TRLR" => trailer = true,
+            "HEAD" => return Err(malformed(r.line, "second HEAD record")),
+            _ => imp.unsupported(r.tag.clone(), r.line),
+        }
+    }
+    if !trailer {
+        imp.warnings.push(GedcomWarning::MissingTrailer);
+    }
+
+    // Keep ids from Lineage's own exports (@I<id>@); otherwise number
+    // people in file order.
+    let exported_ids: Option<Vec<u64>> = indis
+        .iter()
+        .map(|(x, _)| x.as_deref().and_then(xref_id))
+        .collect();
+    let ids: Vec<u64> = match exported_ids {
+        Some(v) if v.iter().collect::<HashSet<_>>().len() == v.len() => v,
+        _ => (1..=indis.len() as u64).collect(),
+    };
+    let mut by_xref: HashMap<String, PersonId> = HashMap::new();
+    let mut people = Vec::with_capacity(indis.len());
+    for ((xref, data), id) in indis.into_iter().zip(ids) {
+        let id = PersonId(id);
+        if let Some(x) = xref {
+            by_xref.insert(x, id);
+        }
+        people.push(Person { id, data });
+    }
+    let mut doc = TreeDocument::from_parts(0, people, Vec::new(), Vec::new())
+        .map_err(|reason| GedcomError::InvalidTree { line: 0, reason })?;
+
+    for fam in &families {
+        link_family(&mut imp, &mut doc, &by_xref, fam)?;
+    }
+
+    Ok(GedcomImportResult {
+        document: doc,
+        warnings: imp.finish(),
+        version,
+    })
+}
+
+fn read_fam(imp: &mut Importer, fam: &Node) -> Family {
+    let mut f = Family {
+        line: fam.line,
+        label: fam.xref.clone().unwrap_or_else(|| "family".into()),
+        husb: None,
+        wife: None,
+        chil: Vec::new(),
+    };
+    for c in &fam.children {
+        match c.tag.as_str() {
+            "HUSB" | "WIFE" | "CHIL" => {
+                for gc in &c.children {
+                    imp.skip(&format!("FAM.{}", c.tag), gc);
+                }
+                let Some(ptr) = c.pointer() else {
+                    imp.warnings.push(GedcomWarning::UnresolvedPointer {
+                        line: c.line,
+                        pointer: c.raw.clone(),
+                    });
+                    continue;
+                };
+                if ptr == "@VOID@" {
+                    continue;
+                }
+                let entry = (ptr.to_owned(), c.line);
+                let slot = match c.tag.as_str() {
+                    "HUSB" => &mut f.husb,
+                    "WIFE" => &mut f.wife,
+                    _ => {
+                        f.chil.push(entry);
+                        continue;
+                    }
+                };
+                if slot.is_some() {
+                    imp.warnings.push(GedcomWarning::ExtraValue {
+                        line: c.line,
+                        path: format!("FAM.{}", c.tag),
+                    });
+                } else {
+                    *slot = Some(entry);
+                }
+            }
+            _ => imp.skip("FAM", c),
+        }
+    }
+    f
+}
+
+fn link_family(
+    imp: &mut Importer,
+    doc: &mut TreeDocument,
+    by_xref: &HashMap<String, PersonId>,
+    fam: &Family,
+) -> Result<(), GedcomError> {
+    let resolve = |imp: &mut Importer, (ptr, line): &(String, usize)| {
+        let id = by_xref.get(ptr).copied();
+        if id.is_none() {
+            imp.warnings.push(GedcomWarning::UnresolvedPointer {
+                line: *line,
+                pointer: ptr.clone(),
+            });
+        }
+        id
+    };
+    let husb = fam.husb.as_ref().and_then(|p| resolve(imp, p));
+    let wife = fam.wife.as_ref().and_then(|p| resolve(imp, p));
+    let mut parents: Vec<PersonId> = Vec::new();
+    for p in [husb, wife].into_iter().flatten() {
+        if !parents.contains(&p) {
+            parents.push(p);
+        }
+    }
+    let invalid = |line: usize, reason: String| GedcomError::InvalidTree { line, reason };
+
+    if let (Some(h), Some(w)) = (husb, wife) {
+        match doc.link_partners(h, w) {
+            Ok(()) | Err(TreeError::DuplicateLink) => {}
+            Err(TreeError::PartnerIsRelative) => {
+                return Err(invalid(
+                    fam.line,
+                    format!(
+                        "{}: partners {} and {} are ancestor and descendant",
+                        fam.label,
+                        display(doc, h),
+                        display(doc, w)
+                    ),
+                ))
+            }
+            Err(e) => imp.warnings.push(GedcomWarning::SkippedLink {
+                line: fam.line,
+                reason: format!("{}: {e}", fam.label),
+            }),
+        }
+    }
+
+    for c in &fam.chil {
+        let Some(child) = resolve(imp, c) else {
+            continue;
+        };
+        for &parent in &parents {
+            let result = doc.link_parent(parent, child);
+            let what = format!(
+                "{}: {} as child of {}",
+                fam.label,
+                display(doc, child),
+                display(doc, parent)
+            );
+            match result {
+                Ok(()) | Err(TreeError::DuplicateLink) => {}
+                Err(TreeError::SelfLink) | Err(TreeError::Cycle) => {
+                    return Err(invalid(c.1, format!("{what} would create a cycle")))
+                }
+                Err(TreeError::PartnerIsRelative) => {
+                    return Err(invalid(
+                        c.1,
+                        format!("{what} would make partners ancestor and descendant"),
+                    ))
+                }
+                Err(TreeError::TooManyParents(_)) => {
+                    imp.warnings.push(GedcomWarning::SkippedLink {
+                        line: c.1,
+                        reason: format!("{what}: already has {} parents", crate::MAX_PARENTS),
+                    })
+                }
+                Err(e) => imp.warnings.push(GedcomWarning::SkippedLink {
+                    line: c.1,
+                    reason: format!("{what}: {e}"),
+                }),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn display(doc: &TreeDocument, id: PersonId) -> String {
+    doc.person(id)
+        .map(|p| format!("“{}”", p.display_name()))
+        .unwrap_or_else(|| id.to_string())
+}
+
+// ----- export --------------------------------------------------------------
+
+struct Writer {
+    out: String,
+    version: GedcomVersion,
+}
+
+impl Writer {
+    fn line(&mut self, level: usize, xref: Option<&str>, tag: &str, value: &str) {
+        use fmt::Write;
+        let _ = write!(self.out, "{level}");
+        if let Some(x) = xref {
+            let _ = write!(self.out, " {x}");
+        }
+        let _ = write!(self.out, " {tag}");
+        if !value.is_empty() {
+            let _ = write!(self.out, " {value}");
+        }
+        self.out.push('\n');
+    }
+
+    /// Writes a text value, escaping `@` and wrapping with CONT/CONC.
+    fn text(&mut self, level: usize, tag: &str, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        for (i, segment) in text.split('\n').enumerate() {
+            let escaped = match self.version {
+                GedcomVersion::V551 => segment.replace('@', "@@"),
+                GedcomVersion::V70 => match segment.strip_prefix('@') {
+                    Some(rest) => format!("@@{rest}"),
+                    None => segment.to_owned(),
+                },
+            };
+            let chunks = match self.version {
+                GedcomVersion::V551 => split_chunks(&escaped, MAX_VALUE_BYTES),
+                GedcomVersion::V70 => vec![escaped.as_str()],
+            };
+            for (j, chunk) in chunks.into_iter().enumerate() {
+                match (i, j) {
+                    (0, 0) => self.line(level, None, tag, chunk),
+                    (_, 0) => self.line(level + 1, None, "CONT", chunk),
+                    _ => self.line(level + 1, None, "CONC", chunk),
+                }
+            }
+        }
+    }
+
+    fn date(&mut self, level: usize, date: &str) {
+        let date = date.split_whitespace().collect::<Vec<_>>().join(" ");
+        if is_gedcom_date(&date) {
+            self.line(level, None, "DATE", &date);
+            return;
+        }
+        match self.version {
+            GedcomVersion::V551 => self.text(level, "DATE", &format!("({date})")),
+            GedcomVersion::V70 => {
+                self.line(level, None, "DATE", "");
+                self.text(level + 1, "PHRASE", &date);
+            }
+        }
+    }
+}
+
+/// Splits `s` into pieces of at most `max` bytes, preferring boundaries
+/// that do not touch a space (some readers trim line ends).
+fn split_chunks(s: &str, max: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while rest.len() > max {
+        let mut cut = max;
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let hard = cut;
+        let ok = |i: usize| {
+            rest.is_char_boundary(i) && !rest[..i].ends_with(' ') && !rest[i..].starts_with(' ')
+        };
+        while cut > max / 2 && !ok(cut) {
+            cut -= 1;
+        }
+        if !ok(cut) {
+            cut = hard;
+        }
+        if cut == 0 {
+            // max smaller than one char: emit the char whole.
+            cut = rest.chars().next().map_or(rest.len(), char::len_utf8);
+        }
+        out.push(&rest[..cut]);
+        rest = &rest[cut..];
+    }
+    out.push(rest);
+    out
+}
+
+/// True for simple GEDCOM date values such as `1850`, `12 DEC 1815`,
+/// `ABT 1850` or `BET 1850 AND 1860`. Anything else is exported as a
+/// date phrase so no free text is lost.
+fn is_gedcom_date(s: &str) -> bool {
+    const WORDS: [&str; 21] = [
+        "ABT", "CAL", "EST", "BEF", "AFT", "FROM", "TO", "BET", "AND", "JAN", "FEB", "MAR", "APR",
+        "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ];
+    let mut has_number = false;
+    for tok in s.split(' ') {
+        if !tok.is_empty() && tok.len() <= 4 && tok.bytes().all(|b| b.is_ascii_digit()) {
+            has_number = true;
+        } else if !WORDS.contains(&tok) {
+            return false;
+        }
+    }
+    has_number
+}
+
+/// GEDCOM `NAME` value: the last word is marked as the surname.
+fn gedcom_name(name: &str) -> String {
+    let words: Vec<&str> = name
+        .split(|c: char| c.is_whitespace() || c == '/')
+        .filter(|w| !w.is_empty())
+        .collect();
+    match words.split_last() {
+        None => String::new(),
+        Some((only, [])) => (*only).to_owned(),
+        Some((last, given)) => format!("{} /{last}/", given.join(" ")),
+    }
+}
+
+/// Serialises `doc` as UTF-8 GEDCOM 5.5.1.
+pub fn export_gedcom(doc: &TreeDocument) -> String {
+    export_gedcom_as(doc, GedcomVersion::V551)
+}
+
+/// Serialises `doc` as UTF-8 GEDCOM of the given version. Output is
+/// deterministic.
+pub fn export_gedcom_as(doc: &TreeDocument, version: GedcomVersion) -> String {
+    // Family key: (first parent, partner). A partner pair forms one family
+    // holding their joint children; any other parent gets a one-parent
+    // family, so non-partner co-parents are not turned into partners.
+    let mut fams: BTreeMap<(PersonId, Option<PersonId>), Vec<PersonId>> = BTreeMap::new();
+    for (a, b) in doc.partner_links() {
+        fams.entry((a, Some(b))).or_default();
+    }
+    for child in doc.person_ids() {
+        match doc.parents_of(child).as_slice() {
+            [] => {}
+            [a, b] if doc.are_partners(*a, *b) => {
+                fams.entry((*a, Some(*b))).or_default().push(child)
+            }
+            ps => {
+                for p in ps {
+                    fams.entry((*p, None)).or_default().push(child);
+                }
+            }
+        }
+    }
+    let mut famc: BTreeMap<PersonId, Vec<usize>> = BTreeMap::new();
+    let mut fams_of: BTreeMap<PersonId, Vec<usize>> = BTreeMap::new();
+    for (n, ((a, b), children)) in fams.iter().enumerate() {
+        let n = n + 1;
+        fams_of.entry(*a).or_default().push(n);
+        if let Some(b) = b {
+            fams_of.entry(*b).or_default().push(n);
+        }
+        for c in children {
+            famc.entry(*c).or_default().push(n);
+        }
+    }
+
+    let mut w = Writer {
+        out: String::new(),
+        version,
+    };
+    w.line(0, None, "HEAD", "");
+    w.line(1, None, "GEDC", "");
+    w.line(2, None, "VERS", version.as_str());
+    if version == GedcomVersion::V551 {
+        w.line(2, None, "FORM", "LINEAGE-LINKED");
+        w.line(1, None, "CHAR", "UTF-8");
+    }
+    w.line(1, None, "SOUR", "LINEAGE");
+    w.line(2, None, "NAME", "Lineage");
+    w.line(2, None, "VERS", env!("CARGO_PKG_VERSION"));
+    if version == GedcomVersion::V551 {
+        w.line(1, None, "SUBM", "@U1@");
+    }
+
+    for p in doc.people() {
+        w.line(0, Some(&format!("@I{}@", p.id.0)), "INDI", "");
+        let name = gedcom_name(&p.data.name);
+        if !name.is_empty() {
+            w.text(1, "NAME", &name);
+        }
+        for (tag, date) in [("BIRT", &p.data.birth), ("DEAT", &p.data.death)] {
+            if !date.trim().is_empty() {
+                w.line(1, None, tag, "");
+                w.date(2, date);
+            }
+        }
+        if !p.data.notes.is_empty() {
+            w.text(1, "NOTE", &p.data.notes);
+        }
+        for n in famc.get(&p.id).into_iter().flatten() {
+            w.line(1, None, "FAMC", &format!("@F{n}@"));
+        }
+        for n in fams_of.get(&p.id).into_iter().flatten() {
+            w.line(1, None, "FAMS", &format!("@F{n}@"));
+        }
+    }
+
+    for (n, ((a, b), children)) in fams.iter().enumerate() {
+        w.line(0, Some(&format!("@F{}@", n + 1)), "FAM", "");
+        w.line(1, None, "HUSB", &format!("@I{}@", a.0));
+        if let Some(b) = b {
+            w.line(1, None, "WIFE", &format!("@I{}@", b.0));
+        }
+        for c in children {
+            w.line(1, None, "CHIL", &format!("@I{}@", c.0));
+        }
+    }
+
+    if version == GedcomVersion::V551 {
+        w.line(0, Some("@U1@"), "SUBM", "");
+        w.line(1, None, "NAME", "Lineage user");
+    }
+    w.line(0, None, "TRLR", "");
+    w.out
+}
+
+/// Atomically writes `doc` to `path` as GEDCOM 5.5.1.
+pub fn save_gedcom_file(doc: &TreeDocument, path: &Path) -> Result<(), GedcomError> {
+    write_atomic(path, export_gedcom(doc).as_bytes())?;
+    Ok(())
+}
+
+/// Reads and imports a GEDCOM file from `path`.
+pub fn load_gedcom_file(path: &Path) -> Result<GedcomImportResult, GedcomError> {
+    let bytes = fs::read(path)?;
+    let text = String::from_utf8(bytes).map_err(|_| GedcomError::Encoding)?;
+    import_gedcom(&text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> TreeDocument {
+        let mut d = TreeDocument::new();
+        let a = d
+            .add_person(PersonData {
+                name: "Ada \"Quoted\" Lovelace".into(),
+                birth: "1815-12-10".into(),
+                death: "27 NOV 1852".into(),
+                notes: format!(
+                    "Line one\nLine two — ünïcödé\n\nmail: ada@example.com\n@start\n{}",
+                    "long words ".repeat(60).trim_end()
+                ),
+            })
+            .unwrap();
+        let b = d.add_partner(a, PersonData::named("William")).unwrap();
+        let c = d.add_child(a, PersonData::named("Byron")).unwrap();
+        d.add_parent(a, PersonData::named("Annabella Milbanke"))
+            .unwrap();
+        // Single-parent child and non-partner co-parents.
+        let solo = d.add_person(PersonData::named("Solo")).unwrap();
+        d.add_child_with(solo, None, PersonData::named("Kid of solo"))
+            .unwrap();
+        let x = d.add_person(PersonData::named("X")).unwrap();
+        d.add_child_with(solo, Some(x), PersonData::named("Shared kid"))
+            .unwrap();
+        d.add_person(PersonData {
+            name: String::new(),
+            birth: "ABT 1900".into(),
+            death: "(c. 1950)".into(),
+            notes: String::new(),
+        })
+        .unwrap();
+        let _ = (b, c);
+        d
+    }
+
+    fn import(text: &str) -> GedcomImportResult {
+        import_gedcom(text).unwrap_or_else(|e| panic!("import failed: {e}"))
+    }
+
+    const HEAD551: &str = "0 HEAD\n1 GEDC\n2 VERS 5.5.1\n1 CHAR UTF-8\n";
+    const HEAD70: &str = "0 HEAD\n1 GEDC\n2 VERS 7.0\n";
+
+    fn names(d: &TreeDocument) -> Vec<String> {
+        d.people().map(|p| p.data.name.clone()).collect()
+    }
+
+    #[test]
+    fn round_trip_551_preserves_document() {
+        let d = sample();
+        let ged = export_gedcom(&d);
+        let r = import(&ged);
+        assert_eq!(r.version, GedcomVersion::V551);
+        assert_eq!(r.warnings, vec![]);
+        assert_eq!(r.document, d);
+        assert_eq!(export_gedcom(&r.document), ged, "export is deterministic");
+    }
+
+    #[test]
+    fn round_trip_70_preserves_document() {
+        let d = sample();
+        let ged = export_gedcom_as(&d, GedcomVersion::V70);
+        assert!(ged.contains("2 VERS 7.0\n"));
+        assert!(!ged.contains("CHAR"));
+        assert!(!ged.contains("CONC"));
+        assert!(ged.contains("2 DATE\n3 PHRASE 1815-12-10\n"));
+        assert!(ged.contains("2 CONT @@start\n"));
+        let r = import(&ged);
+        assert_eq!(r.version, GedcomVersion::V70);
+        assert_eq!(r.warnings, vec![]);
+        assert_eq!(r.document, d);
+    }
+
+    #[test]
+    fn export_is_well_formed_551() {
+        let d = sample();
+        let ged = export_gedcom(&d);
+        assert!(
+            ged.starts_with("0 HEAD\n1 GEDC\n2 VERS 5.5.1\n2 FORM LINEAGE-LINKED\n1 CHAR UTF-8\n")
+        );
+        assert!(ged.ends_with("0 TRLR\n"));
+        assert!(ged.contains("0 @I1@ INDI\n1 NAME Ada \"Quoted\" /Lovelace/\n"));
+        assert!(ged.contains("1 BIRT\n2 DATE (1815-12-10)\n"));
+        assert!(ged.contains("1 DEAT\n2 DATE 27 NOV 1852\n"));
+        assert!(ged.contains("mail: ada@@example.com"));
+        assert!(ged.contains("\n2 CONC "), "long note wrapped");
+        assert!(ged.contains("0 @F1@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n1 CHIL @I3@\n"));
+        for line in ged.lines() {
+            assert!(line.len() <= 255, "line too long: {line}");
+            assert!(!line.ends_with(' '), "trailing space: {line:?}");
+        }
+        // Non-partner co-parents get one-parent families, not a couple.
+        let solo_fams = ged.matches("1 HUSB @I5@\n").count();
+        assert_eq!(solo_fams, 1);
+        assert!(!ged.contains("1 HUSB @I5@\n1 WIFE @I7@"));
+    }
+
+    #[test]
+    fn conc_and_cont_551() {
+        let ged = format!(
+            "{HEAD551}0 @I1@ INDI\n1 NAME Jo /Bloggs/\n1 NOTE First li\n2 CONC ne\n2 CONT \n2 CONT Third @@ line\n2 CONC  end\n0 TRLR\n"
+        );
+        let r = import(&ged);
+        let p = r.document.person(PersonId(1)).unwrap();
+        assert_eq!(p.data.name, "Jo Bloggs");
+        assert_eq!(p.data.notes, "First line\n\nThird @ line end");
+        assert_eq!(r.warnings, vec![]);
+    }
+
+    #[test]
+    fn cont_and_leading_escape_70() {
+        let ged = format!("{HEAD70}0 @I1@ INDI\n1 NOTE @@handle and a@@b\n2 CONT second\n0 TRLR\n");
+        let r = import(&ged);
+        assert_eq!(
+            r.document.person(PersonId(1)).unwrap().data.notes,
+            "@handle and a@@b\nsecond"
+        );
+    }
+
+    #[test]
+    fn bom_crlf_and_cr_line_endings() {
+        let body = format!(
+            "{HEAD551}0 @I1@ INDI\n1 NAME A /B/\n1 BIRT\n2 DATE 1900\n0 @I2@ INDI\n1 NAME C\n0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I2@\n0 TRLR\n"
+        );
+        for text in [
+            format!("\u{FEFF}{}", body.replace('\n', "\r\n")),
+            body.replace('\n', "\r"),
+            format!("\u{FEFF}{body}"),
+        ] {
+            let r = import(&text);
+            assert_eq!(names(&r.document), ["A B", "C"]);
+            assert_eq!(r.document.person(PersonId(1)).unwrap().data.birth, "1900");
+            assert_eq!(r.document.parents_of(PersonId(2)), vec![PersonId(1)]);
+            assert_eq!(r.warnings, vec![]);
+        }
+    }
+
+    #[test]
+    fn shared_note_records_resolve() {
+        let ged = format!(
+            "{HEAD551}0 @N1@ NOTE Shared\n1 CONT text\n0 @P1@ INDI\n1 NOTE @N1@\n1 NOTE own\n0 @P2@ INDI\n1 NOTE @N1@\n0 @P3@ INDI\n1 NOTE @N9@\n0 TRLR\n"
+        );
+        let r = import(&ged);
+        let notes: Vec<_> = r.document.people().map(|p| p.data.notes.clone()).collect();
+        assert_eq!(notes, ["Shared\ntext\n\nown", "Shared\ntext", ""]);
+        assert_eq!(
+            r.warnings,
+            vec![GedcomWarning::UnresolvedPointer {
+                line: 13,
+                pointer: "@N9@".into()
+            }]
+        );
+
+        let ged7 = format!("{HEAD70}0 @I1@ INDI\n1 SNOTE @S1@\n0 @S1@ SNOTE From seven\n0 TRLR\n");
+        let r = import(&ged7);
+        assert_eq!(
+            r.document.person(PersonId(1)).unwrap().data.notes,
+            "From seven"
+        );
+    }
+
+    #[test]
+    fn names_and_dates() {
+        let ged = format!(
+            "{HEAD551}0 @A@ INDI\n1 NAME /Doe/ Jane\n0 @B@ INDI\n1 NAME\n2 GIVN Ann\n2 SURN Lee\n0 @C@ INDI\n1 NAME   Mary  /Ann/  Smith \n1 DEAT\n2 DATE (about 1900)\n0 @D@ INDI\n1 BIRT\n2 DATE\n3 PHRASE sometime\n0 TRLR\n"
+        );
+        let r = import(&ged);
+        assert_eq!(
+            names(&r.document),
+            ["Doe Jane", "Ann Lee", "Mary Ann Smith", ""]
+        );
+        // Not @I<n>@ xrefs: numbered in file order.
+        assert_eq!(
+            r.document.person_ids().collect::<Vec<_>>(),
+            (1..=4).map(PersonId).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            r.document.person(PersonId(3)).unwrap().data.death,
+            "about 1900"
+        );
+        assert_eq!(
+            r.document.person(PersonId(4)).unwrap().data.birth,
+            "sometime"
+        );
+    }
+
+    #[test]
+    fn unsupported_tags_are_reported_once_per_path() {
+        let ged = format!(
+            "{HEAD551}0 @I1@ INDI\n1 SEX M\n1 BIRT\n2 PLAC London\n0 @I2@ INDI\n1 SEX F\n1 NAME A\n1 NAME B\n0 @F1@ FAM\n1 MARR\n1 CHIL @I7@\n0 @S1@ SOUR\n1 TITL x\n"
+        );
+        let r = import(&ged);
+        assert_eq!(r.document.len(), 2);
+        assert_eq!(
+            r.warnings,
+            vec![
+                GedcomWarning::ExtraValue {
+                    line: 12,
+                    path: "INDI.NAME".into()
+                },
+                GedcomWarning::MissingTrailer,
+                GedcomWarning::UnresolvedPointer {
+                    line: 15,
+                    pointer: "@I7@".into()
+                },
+                GedcomWarning::UnsupportedTag {
+                    path: "INDI.SEX".into(),
+                    line: 6,
+                    count: 2
+                },
+                GedcomWarning::UnsupportedTag {
+                    path: "INDI.BIRT.PLAC".into(),
+                    line: 8,
+                    count: 1
+                },
+                GedcomWarning::UnsupportedTag {
+                    path: "FAM.MARR".into(),
+                    line: 14,
+                    count: 1
+                },
+                GedcomWarning::UnsupportedTag {
+                    path: "SOUR".into(),
+                    line: 16,
+                    count: 1
+                },
+            ]
+        );
+        for w in &r.warnings {
+            assert!(!w.to_string().is_empty());
+        }
+    }
+
+    #[test]
+    fn header_checks() {
+        let r = import("0 HEAD\n0 @I1@ INDI\n0 TRLR\n");
+        assert_eq!(r.warnings, vec![GedcomWarning::MissingVersion]);
+        assert_eq!(r.version, GedcomVersion::V551);
+        let r = import("0 HEAD\n1 GEDC\n2 VERS 5.5\n1 CHAR ANSEL\n0 TRLR\n");
+        assert_eq!(
+            r.warnings,
+            vec![GedcomWarning::UnsupportedCharset("ANSEL".into())]
+        );
+        assert!(matches!(
+            import_gedcom("0 HEAD\n1 GEDC\n2 VERS 4.0\n0 TRLR\n"),
+            Err(GedcomError::UnsupportedVersion(v)) if v == "4.0"
+        ));
+    }
+
+    #[test]
+    fn malformed_input_is_rejected() {
+        let cases: &[(&str, Option<usize>)] = &[
+            ("", None),
+            ("0 @I1@ INDI\n0 TRLR\n", None),
+            ("HEAD\n", Some(1)),
+            ("0 HEAD\n2 GEDC\n", Some(2)),
+            ("0 HEAD\n1\n", Some(2)),
+            ("0 HEAD\n0 @I1 INDI\n", Some(2)),
+            ("0 HEAD\n0 @@ INDI\n", Some(2)),
+            ("0 HEAD\n0 @I1@INDI\n", Some(2)),
+            ("0 HEAD\n1 NA-ME x\n", Some(2)),
+            ("0 HEAD\n0 @I1@ INDI\n0 @I1@ INDI\n", Some(3)),
+            ("0 HEAD\n0 HEAD\n", Some(2)),
+        ];
+        for (text, line) in cases {
+            match (import_gedcom(text), line) {
+                (Err(GedcomError::MissingHeader), None) => {}
+                (Err(GedcomError::Malformed { line: l, .. }), Some(want)) if l == *want => {}
+                (other, _) => panic!("{text:?}: unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn cycles_are_rejected() {
+        let ged = format!(
+            "{HEAD551}0 @I1@ INDI\n0 @I2@ INDI\n0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I2@\n0 @F2@ FAM\n1 HUSB @I2@\n1 CHIL @I1@\n0 TRLR\n"
+        );
+        assert!(matches!(
+            import_gedcom(&ged),
+            Err(GedcomError::InvalidTree { line: 12, .. })
+        ));
+        let own_parent =
+            format!("{HEAD551}0 @I1@ INDI\n0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I1@\n0 TRLR\n");
+        assert!(matches!(
+            import_gedcom(&own_parent),
+            Err(GedcomError::InvalidTree { .. })
+        ));
+    }
+
+    #[test]
+    fn partner_ancestors_are_rejected_in_either_order() {
+        let parent_then_partner = format!(
+            "{HEAD551}0 @I1@ INDI\n0 @I2@ INDI\n0 @I3@ INDI\n0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I3@\n0 @F2@ FAM\n1 HUSB @I3@\n1 CHIL @I2@\n0 @F3@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n0 TRLR\n"
+        );
+        let partner_then_parent = format!(
+            "{HEAD551}0 @I1@ INDI\n0 @I2@ INDI\n0 @I3@ INDI\n0 @F3@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I3@\n0 @F2@ FAM\n1 HUSB @I3@\n1 CHIL @I2@\n0 TRLR\n"
+        );
+        for ged in [parent_then_partner, partner_then_parent] {
+            match import_gedcom(&ged) {
+                Err(GedcomError::InvalidTree { reason, .. }) => {
+                    assert!(reason.contains("ancestor and descendant"), "{reason}")
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn more_than_two_parents_keeps_first_two_and_warns() {
+        let ged = format!(
+            "{HEAD551}0 @I1@ INDI\n0 @I2@ INDI\n0 @I3@ INDI\n0 @I4@ INDI\n0 @I5@ INDI\n1 NAME Kid\n0 @F1@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n1 CHIL @I5@\n0 @F2@ FAM\n1 HUSB @I3@\n1 WIFE @I4@\n1 CHIL @I5@\n1 CHIL @I5@\n0 TRLR\n"
+        );
+        let r = import(&ged);
+        assert_eq!(
+            r.document.parents_of(PersonId(5)),
+            vec![PersonId(1), PersonId(2)]
+        );
+        assert!(r.document.are_partners(PersonId(3), PersonId(4)));
+        let skipped = r
+            .warnings
+            .iter()
+            .filter(|w| matches!(w, GedcomWarning::SkippedLink { line: 18, .. }))
+            .count();
+        assert_eq!(skipped, 2, "{:?}", r.warnings);
+        assert_eq!(
+            r.warnings.len(),
+            4,
+            "duplicate CHIL warns again: {:?}",
+            r.warnings
+        );
+    }
+
+    #[test]
+    fn duplicate_links_and_void_pointers_are_harmless() {
+        let ged = format!(
+            "{HEAD70}0 @I1@ INDI\n0 @I2@ INDI\n0 @F1@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n0 @F2@ FAM\n1 HUSB @I2@\n1 WIFE @I1@\n1 CHIL @VOID@\n0 TRLR\n"
+        );
+        let r = import(&ged);
+        assert_eq!(r.warnings, vec![]);
+        assert_eq!(r.document.partner_links().count(), 1);
+    }
+
+    #[test]
+    fn split_chunks_respects_limits_and_chars() {
+        let s = "é".repeat(150);
+        let parts = split_chunks(&s, 201);
+        assert!(parts.iter().all(|p| p.len() <= 201));
+        assert_eq!(parts.concat(), s);
+        let spaced = "abc ".repeat(100);
+        let parts = split_chunks(&spaced, 50);
+        assert_eq!(parts.concat(), spaced);
+        assert!(parts[..parts.len() - 1]
+            .iter()
+            .all(|p| !p.ends_with(' ') && !p.starts_with(' ')));
+        assert_eq!(split_chunks("", 10), vec![""]);
+    }
+
+    #[test]
+    fn date_detection() {
+        for ok in [
+            "1850",
+            "12 DEC 1815",
+            "ABT 1850",
+            "BET 1850 AND 1860",
+            "FROM 1 JAN 1900 TO 1901",
+        ] {
+            assert!(is_gedcom_date(ok), "{ok}");
+        }
+        for bad in ["", "c. 1850", "1850-03", "abt 1850", "DEC", "12345"] {
+            assert!(!is_gedcom_date(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn save_and_load_file_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("family.ged");
+        let d = sample();
+        save_gedcom_file(&d, &path).unwrap();
+        save_gedcom_file(&d, &path).unwrap();
+        let r = load_gedcom_file(&path).unwrap();
+        assert_eq!(r.document, d);
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, vec!["family.ged".to_string()]);
+
+        fs::write(&path, b"0 HEAD\n1 NOTE \xff\n").unwrap();
+        assert!(matches!(
+            load_gedcom_file(&path),
+            Err(GedcomError::Encoding)
+        ));
+        assert!(matches!(
+            load_gedcom_file(&dir.path().join("missing.ged")),
+            Err(GedcomError::Io(_))
+        ));
+        assert!(matches!(
+            save_gedcom_file(&d, &dir.path().join("no/such/dir.ged")),
+            Err(GedcomError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn gedcom_name_marks_last_word_as_surname() {
+        assert_eq!(gedcom_name("Ada Lovelace"), "Ada /Lovelace/");
+        assert_eq!(gedcom_name("Cher"), "Cher");
+        assert_eq!(gedcom_name("  "), "");
+        assert_eq!(gedcom_name("AC/DC band"), "AC DC /band/");
+    }
+}

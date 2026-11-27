@@ -108,6 +108,13 @@ impl History {
         self.saved_generation = Some(self.generation);
     }
 
+    /// Marks the current state as not saved anywhere, e.g. a tree imported
+    /// from another format. It stays modified until the next save, even
+    /// after undoing back to it.
+    pub fn mark_unsaved(&mut self) {
+        self.saved_generation = None;
+    }
+
     /// Forgets all steps; the current state becomes the saved state.
     /// Used when a document is created or opened.
     pub fn reset(&mut self) {
@@ -458,6 +465,20 @@ mod tests {
             h.is_modified(),
             "initial saved state is no longer reachable"
         );
+    }
+
+    #[test]
+    fn mark_unsaved_keeps_state_modified_until_saved() {
+        let mut h = History::default();
+        h.mark_unsaved();
+        assert!(h.is_modified());
+        let d = TreeDocument::new();
+        h.record(d.clone(), None);
+        let back = h.undo(d.clone(), None).unwrap();
+        assert_eq!(back.doc, d);
+        assert!(h.is_modified(), "undo back to the unsaved import");
+        h.mark_saved();
+        assert!(!h.is_modified());
     }
 
     #[test]

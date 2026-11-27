@@ -103,6 +103,15 @@ pub fn from_json(json: &str) -> Result<TreeDocument, FileError> {
 
 /// Atomically writes `doc` to `path`.
 pub fn save(doc: &TreeDocument, path: &Path) -> Result<(), FileError> {
+    let mut json = to_json(doc);
+    json.push('\n');
+    write_atomic(path, json.as_bytes())?;
+    Ok(())
+}
+
+/// Writes `bytes` to a temporary file next to `path`, syncs it, then
+/// renames it over `path`, so readers never see a partial file.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -111,10 +120,9 @@ pub fn save(doc: &TreeDocument, path: &Path) -> Result<(), FileError> {
         .prefix(".lineage-save-")
         .suffix(".tmp")
         .tempfile_in(dir)?;
-    tmp.write_all(to_json(doc).as_bytes())?;
-    tmp.write_all(b"\n")?;
+    tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| FileError::Io(e.error))?;
+    tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 

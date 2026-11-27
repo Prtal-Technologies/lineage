@@ -214,80 +214,162 @@ jobs:
               f"```text\n{sha256_text}\n```\n"
           )
 
-          try:
-              release = api_request("GET", f"{api_base}/releases/tags/{urllib.parse.quote(tag, safe='')}")
-              print(f"Found existing release id={release['id']} for tag {tag}")
-              release = api_request(
-                  "PATCH",
-                  f"{api_base}/releases/{release['id']}",
-                  data=json.dumps({
-                      "name": release_name,
-                      "body": release_notes,
-                      "draft": False,
-                      "prerelease": is_prerelease,
-                  }).encode("utf-8"),
+          def send_json(method, url, obj):
+              return api_request(
+                  method, url,
+                  data=json.dumps(obj).encode("utf-8"),
                   extra_headers={"Content-Type": "application/json"},
               )
-          except urllib.error.HTTPError as e:
-              if e.code != 404:
-                  print(f"Error looking up release for tag {tag}: HTTP {e.code} ({e.reason})", file=sys.stderr)
-                  raise
-              release = api_request(
-                  "POST",
-                  f"{api_base}/releases",
-                  data=json.dumps({
-                      "tag_name": tag,
-                      "name": release_name,
-                      "body": release_notes,
-                      "draft": False,
-                      "prerelease": is_prerelease,
-                  }).encode("utf-8"),
-                  extra_headers={"Content-Type": "application/json"},
-              )
-              print(f"Created release id={release['id']} for tag {tag}")
 
+          def find_release_by_tag():
+              try:
+                  return api_request("GET", f"{api_base}/releases/tags/{urllib.parse.quote(tag, safe='')}")
+              except urllib.error.HTTPError as e:
+                  if e.code != 404:
+                      print(f"Error looking up release for tag {tag}: HTTP {e.code} ({e.reason})", file=sys.stderr)
+                      raise
+              # The by-tag endpoint can miss draft releases, such as one left by an
+              # interrupted earlier run, so check the release list before creating one.
+              page = 1
+              while True:
+                  releases = api_request("GET", f"{api_base}/releases?draft=true&limit=50&page={page}") or []
+                  for r in releases:
+                      if r.get("tag_name") == tag:
+                          return r
+                  if len(releases) < 50:
+                      return None
+                  page += 1
+
+          # Phase 0: find the release, or create it as a draft. An existing release is
+          # left untouched (notes, checksums, draft state) until every asset is in place.
+          release = find_release_by_tag()
+          if release is not None:
+              print(f"Found existing release id={release['id']} for tag {tag} (left unchanged until assets are promoted)")
+          else:
+              release = send_json("POST", f"{api_base}/releases", {
+                  "tag_name": tag,
+                  "name": release_name,
+                  "body": f"Lineage {tag}: upload in progress.",
+                  "draft": True,
+                  "prerelease": is_prerelease,
+              })
+              print(f"Created draft release id={release['id']} for tag {tag}")
           release_id = release["id"]
+
           artifacts = sorted(n for n in os.listdir("dist") if n.startswith("lineage-"))
           artifacts.append("SHA256SUMS.txt")
+          for filename in artifacts:
+              if not os.path.isfile(os.path.join("dist", filename)):
+                  raise FileNotFoundError(f"Expected artifact not found: dist/{filename}")
+
+          def staging(name):
+              return f".uploading-{name}"
+
+          def backup(name):
+              return f".old-{name}"
+
+          def asset_url(asset_id):
+              return f"{api_base}/releases/{release_id}/assets/{asset_id}"
 
           def list_assets():
               return api_request("GET", f"{api_base}/releases/{release_id}/assets") or []
 
-          boundary = "----LineageForgejoAssetBoundary7MA4YWxkTrZu0gW"
-          for filename in artifacts:
-              filepath = os.path.join("dist", filename)
-              if not os.path.isfile(filepath):
-                  raise FileNotFoundError(f"Expected artifact not found: {filepath}")
-              with open(filepath, "rb") as f:
+          def rename_asset(asset_id, name):
+              return send_json("PATCH", asset_url(asset_id), {"name": name})
+
+          def delete_asset(asset_id):
+              api_request("DELETE", asset_url(asset_id))
+
+          def upload_asset(filename, upload_name):
+              with open(os.path.join("dist", filename), "rb") as f:
                   file_bytes = f.read()
+              boundary = "----LineageForgejoAssetBoundary7MA4YWxkTrZu0gW"
               multipart_body = b"".join([
                   f"--{boundary}\r\n".encode("utf-8"),
-                  f'Content-Disposition: form-data; name="attachment"; filename="{filename}"\r\n'.encode("utf-8"),
+                  f'Content-Disposition: form-data; name="attachment"; filename="{upload_name}"\r\n'.encode("utf-8"),
                   b"Content-Type: application/octet-stream\r\n\r\n",
                   file_bytes,
                   f"\r\n--{boundary}--\r\n".encode("utf-8"),
               ])
-              # Only assets with this exact managed name are replaced; unrelated or
-              # manually added assets are left alone. The new copy is uploaded under
-              # a temporary name first, so a failed upload never leaves the release
-              # without the previous asset.
-              staging_name = f".uploading-{filename}"
-              # Also clears a stale staging copy left by an earlier interrupted run.
-              previous = [a for a in list_assets() if a["name"] in (filename, staging_name)]
-              uploaded = api_request(
+              return api_request(
                   "POST",
-                  f"{api_base}/releases/{release_id}/assets?name={urllib.parse.quote(staging_name)}",
+                  f"{api_base}/releases/{release_id}/assets?name={urllib.parse.quote(upload_name)}",
                   data=multipart_body,
                   extra_headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
               )
-              for asset in previous:
-                  print(f"Replacing existing asset {asset['name']} (id={asset['id']})")
-                  api_request("DELETE", f"{api_base}/releases/{release_id}/assets/{asset['id']}")
-              uploaded = api_request(
-                  "PATCH",
-                  f"{api_base}/releases/{release_id}/assets/{uploaded['id']}",
-                  data=json.dumps({"name": filename}).encode("utf-8"),
-                  extra_headers={"Content-Type": "application/json"},
-              )
-              print(f"Uploaded {filename} -> asset id={uploaded['id']} ({uploaded.get('browser_download_url', '')})")
+
+          # Only the managed names below (and their .uploading-/.old- variants) are ever
+          # touched; unrelated or manually added assets are preserved.
+          assets = list_assets()
+          names = {a["name"] for a in assets}
+          for a in assets:
+              for filename in artifacts:
+                  if a["name"] == staging(filename):
+                      print(f"Removing stale staging asset {a['name']} (id={a['id']})")
+                      delete_asset(a["id"])
+                  elif a["name"] == backup(filename):
+                      if filename in names:
+                          print(f"Removing stale backup asset {a['name']} (id={a['id']})")
+                          delete_asset(a["id"])
+                      else:
+                          print(f"Restoring stale backup {a['name']} -> {filename} (id={a['id']})")
+                          rename_asset(a["id"], filename)
+                          names.add(filename)
+
+          def cleanup_staged(staged):
+              for filename, asset_id in staged.items():
+                  try:
+                      delete_asset(asset_id)
+                      print(f"Cleaned up {staging(filename)} (id={asset_id})", file=sys.stderr)
+                  except Exception as cleanup_error:  # keep cleaning the rest
+                      print(f"Could not clean up {staging(filename)} (id={asset_id}): {cleanup_error}", file=sys.stderr)
+
+          # Phase 1: upload every managed asset under its staging name. On any failure,
+          # remove what was staged and abort before canonical assets or notes change.
+          staged = {}
+          try:
+              for filename in artifacts:
+                  uploaded = upload_asset(filename, staging(filename))
+                  staged[filename] = uploaded["id"]
+                  print(f"Staged {staging(filename)} (id={uploaded['id']})")
+          except Exception:
+              print("Staging upload failed; removing staged assets and aborting.", file=sys.stderr)
+              cleanup_staged(staged)
+              raise
+
+          # Phase 2: promote. Each old canonical asset is renamed to .old-<name> first so
+          # it can be restored if the rename of the staged copy fails.
+          pending = dict(staged)
+          try:
+              for filename in artifacts:
+                  current = [a for a in list_assets() if a["name"] == filename]
+                  for a in current:
+                      rename_asset(a["id"], backup(filename))
+                  try:
+                      promoted = rename_asset(staged[filename], filename)
+                  except Exception:
+                      for a in current:
+                          try:
+                              rename_asset(a["id"], filename)
+                              print(f"Restored {filename} (id={a['id']})", file=sys.stderr)
+                          except Exception as restore_error:
+                              print(f"Could not restore {filename} (id={a['id']}) from {backup(filename)}: {restore_error}", file=sys.stderr)
+                      raise
+                  del pending[filename]
+                  for a in current:
+                      delete_asset(a["id"])
+                  print(f"Promoted {filename} -> asset id={promoted['id']} ({promoted.get('browser_download_url', '')})")
+          except Exception:
+              print("Promotion failed; release notes were not updated.", file=sys.stderr)
+              cleanup_staged(pending)
+              raise
+
+          # Phase 3: only now publish the final notes/checksums and clear draft.
+          send_json("PATCH", f"{api_base}/releases/{release_id}", {
+              "name": release_name,
+              "body": release_notes,
+              "draft": False,
+              "prerelease": is_prerelease,
+          })
+          print(f"Published release id={release_id} for tag {tag}")
           PY

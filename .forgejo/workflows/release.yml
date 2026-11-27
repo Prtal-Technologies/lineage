@@ -47,6 +47,8 @@ jobs:
           git config --local http.extraHeader "Authorization: token ${GITHUB_TOKEN}"
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
           git fetch --depth=1 origin "${GITHUB_SHA}"
+          # Drop the token from .git/config as soon as the fetch is done.
+          git config --local --unset-all http.extraHeader
           git checkout --detach FETCH_HEAD
 
       - name: Install build dependencies
@@ -129,7 +131,7 @@ jobs:
           ls -l dist
 
       - name: Upload artifact
-        uses: https://code.forgejo.org/actions/upload-artifact@v3
+        uses: https://code.forgejo.org/actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3 (v3.2.1)
         with:
           name: lineage-${{ matrix.name }}
           path: dist/
@@ -137,12 +139,13 @@ jobs:
 
   publish:
     name: Publish Forgejo Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Only real tag pushes publish; workflow_dispatch never touches a release.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     steps:
       - name: Download artifacts
-        uses: https://code.forgejo.org/actions/download-artifact@v3
+        uses: https://code.forgejo.org/actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3 (v3.0.2)
         with:
           path: artifacts
 
@@ -244,13 +247,11 @@ jobs:
               print(f"Created release id={release['id']} for tag {tag}")
 
           release_id = release["id"]
-          existing_assets = api_request("GET", f"{api_base}/releases/{release_id}/assets") or []
-          for asset in existing_assets:
-              print(f"Removing existing asset {asset['name']} (id={asset['id']})")
-              api_request("DELETE", f"{api_base}/releases/{release_id}/assets/{asset['id']}")
-
           artifacts = sorted(n for n in os.listdir("dist") if n.startswith("lineage-"))
           artifacts.append("SHA256SUMS.txt")
+
+          def list_assets():
+              return api_request("GET", f"{api_base}/releases/{release_id}/assets") or []
 
           boundary = "----LineageForgejoAssetBoundary7MA4YWxkTrZu0gW"
           for filename in artifacts:
@@ -266,11 +267,27 @@ jobs:
                   file_bytes,
                   f"\r\n--{boundary}--\r\n".encode("utf-8"),
               ])
+              # Only assets with this exact managed name are replaced; unrelated or
+              # manually added assets are left alone. The new copy is uploaded under
+              # a temporary name first, so a failed upload never leaves the release
+              # without the previous asset.
+              staging_name = f".uploading-{filename}"
+              # Also clears a stale staging copy left by an earlier interrupted run.
+              previous = [a for a in list_assets() if a["name"] in (filename, staging_name)]
               uploaded = api_request(
                   "POST",
-                  f"{api_base}/releases/{release_id}/assets?name={urllib.parse.quote(filename)}",
+                  f"{api_base}/releases/{release_id}/assets?name={urllib.parse.quote(staging_name)}",
                   data=multipart_body,
                   extra_headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+              )
+              for asset in previous:
+                  print(f"Replacing existing asset {asset['name']} (id={asset['id']})")
+                  api_request("DELETE", f"{api_base}/releases/{release_id}/assets/{asset['id']}")
+              uploaded = api_request(
+                  "PATCH",
+                  f"{api_base}/releases/{release_id}/assets/{uploaded['id']}",
+                  data=json.dumps({"name": filename}).encode("utf-8"),
+                  extra_headers={"Content-Type": "application/json"},
               )
               print(f"Uploaded {filename} -> asset id={uploaded['id']} ({uploaded.get('browser_download_url', '')})")
           PY

@@ -29,6 +29,8 @@ jobs:
           git config --local http.extraHeader "Authorization: token ${GITHUB_TOKEN}"
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
           git fetch --depth=1 origin "${GITHUB_SHA}"
+          # Drop the token from .git/config as soon as the fetch is done.
+          git config --local --unset-all http.extraHeader
           git checkout --detach FETCH_HEAD
 
       - name: Install Linux GUI dependencies

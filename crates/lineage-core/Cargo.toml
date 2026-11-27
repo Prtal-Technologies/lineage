@@ -1,0 +1,13 @@
+[package]
+name = "lineage-core"
+description = "Headless genealogy domain model, layout engine and file format for Lineage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true

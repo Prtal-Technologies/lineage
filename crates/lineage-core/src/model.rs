@@ -1,0 +1,696 @@
+//! Domain model: people and the family relationships between them.
+//!
+//! Invariants maintained by [`TreeDocument`]:
+//! * every link references existing people;
+//! * nobody is their own parent or partner;
+//! * the parent→child graph is acyclic (nobody is their own ancestor);
+//! * a child has at most [`MAX_PARENTS`] parents;
+//! * partners are never ancestor/descendant of each other;
+//! * links are unique (partner links are unordered).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Maximum number of parents a person may have.
+pub const MAX_PARENTS: usize = 2;
+
+/// Stable identifier of a person within one document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PersonId(pub u64);
+
+impl std::fmt::Display for PersonId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{}", self.0)
+    }
+}
+
+/// Editable facts about a person. Dates are free text so that partial or
+/// approximate dates ("c. 1850", "1901-03") are representable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonData {
+    pub name: String,
+    #[serde(default)]
+    pub birth: String,
+    #[serde(default)]
+    pub death: String,
+    #[serde(default)]
+    pub notes: String,
+}
+
+impl PersonData {
+    pub fn named(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// A person in the tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Person {
+    pub id: PersonId,
+    #[serde(flatten)]
+    pub data: PersonData,
+}
+
+impl Person {
+    /// One-line life span such as "1850 – 1910", or empty if unknown.
+    pub fn lifespan(&self) -> String {
+        let b = self.data.birth.trim();
+        let d = self.data.death.trim();
+        match (b.is_empty(), d.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => format!("b. {b}"),
+            (true, false) => format!("d. {d}"),
+            (false, false) => format!("{b} – {d}"),
+        }
+    }
+
+    /// Name for display; falls back to a placeholder for blank names.
+    pub fn display_name(&self) -> &str {
+        let n = self.data.name.trim();
+        if n.is_empty() {
+            "(unnamed)"
+        } else {
+            n
+        }
+    }
+}
+
+/// Errors returned by mutating operations.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum TreeError {
+    #[error("person {0} does not exist")]
+    UnknownPerson(PersonId),
+    #[error("a person cannot be related to themselves")]
+    SelfLink,
+    #[error("link would create a cycle in the ancestry")]
+    Cycle,
+    #[error("{0} already has {MAX_PARENTS} parents")]
+    TooManyParents(PersonId),
+    #[error("relationship already exists")]
+    DuplicateLink,
+    #[error("ancestors and descendants cannot be partners")]
+    PartnerIsRelative,
+}
+
+/// The whole family tree: the unit that is opened, edited and saved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TreeDocument {
+    next_id: u64,
+    people: BTreeMap<PersonId, Person>,
+    /// (parent, child)
+    parent_child: BTreeSet<(PersonId, PersonId)>,
+    /// Normalised so that `.0 < .1`.
+    partners: BTreeSet<(PersonId, PersonId)>,
+}
+
+fn partner_key(a: PersonId, b: PersonId) -> (PersonId, PersonId) {
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+impl TreeDocument {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    // ----- queries -------------------------------------------------------
+
+    pub fn len(&self) -> usize {
+        self.people.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.people.is_empty()
+    }
+
+    pub fn contains(&self, id: PersonId) -> bool {
+        self.people.contains_key(&id)
+    }
+
+    pub fn person(&self, id: PersonId) -> Option<&Person> {
+        self.people.get(&id)
+    }
+
+    /// People in ascending id order.
+    pub fn people(&self) -> impl Iterator<Item = &Person> {
+        self.people.values()
+    }
+
+    pub fn person_ids(&self) -> impl Iterator<Item = PersonId> + '_ {
+        self.people.keys().copied()
+    }
+
+    /// All (parent, child) links in deterministic order.
+    pub fn parent_child_links(&self) -> impl Iterator<Item = (PersonId, PersonId)> + '_ {
+        self.parent_child.iter().copied()
+    }
+
+    /// All partner links (lower id first) in deterministic order.
+    pub fn partner_links(&self) -> impl Iterator<Item = (PersonId, PersonId)> + '_ {
+        self.partners.iter().copied()
+    }
+
+    /// Parents of `id`, ascending by id.
+    pub fn parents_of(&self, id: PersonId) -> Vec<PersonId> {
+        self.parent_child
+            .iter()
+            .filter(|(_, c)| *c == id)
+            .map(|(p, _)| *p)
+            .collect()
+    }
+
+    /// Children of `id`, ascending by id.
+    pub fn children_of(&self, id: PersonId) -> Vec<PersonId> {
+        self.parent_child
+            .range((id, PersonId(0))..=(id, PersonId(u64::MAX)))
+            .map(|(_, c)| *c)
+            .collect()
+    }
+
+    /// Partners of `id`, ascending by id.
+    pub fn partners_of(&self, id: PersonId) -> Vec<PersonId> {
+        let mut v: Vec<PersonId> = self
+            .partners
+            .iter()
+            .filter_map(|&(a, b)| {
+                if a == id {
+                    Some(b)
+                } else if b == id {
+                    Some(a)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    pub fn are_partners(&self, a: PersonId, b: PersonId) -> bool {
+        self.partners.contains(&partner_key(a, b))
+    }
+
+    /// True if `ancestor` is a (transitive) parent of `descendant`.
+    /// A person is not their own ancestor.
+    pub fn is_ancestor(&self, ancestor: PersonId, descendant: PersonId) -> bool {
+        if ancestor == descendant {
+            return false;
+        }
+        let mut seen = BTreeSet::new();
+        let mut queue = VecDeque::from([ancestor]);
+        while let Some(cur) = queue.pop_front() {
+            for child in self.children_of(cur) {
+                if child == descendant {
+                    return true;
+                }
+                if seen.insert(child) {
+                    queue.push_back(child);
+                }
+            }
+        }
+        false
+    }
+
+    /// Case-insensitive search over names (and dates/notes as a weaker
+    /// match). Results are ranked: exact name, name prefix, word prefix,
+    /// name substring, other fields; ties broken by name then id.
+    /// A blank query returns no results.
+    pub fn search_people(&self, query: &str) -> Vec<PersonId> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let mut hits: Vec<(u8, String, PersonId)> = self
+            .people
+            .values()
+            .filter_map(|p| {
+                let name = p.data.name.trim().to_lowercase();
+                let rank = if name == q {
+                    0
+                } else if name.starts_with(&q) {
+                    1
+                } else if name.split_whitespace().any(|w| w.starts_with(&q)) {
+                    2
+                } else if name.contains(&q) {
+                    3
+                } else if [&p.data.birth, &p.data.death, &p.data.notes]
+                    .iter()
+                    .any(|f| f.to_lowercase().contains(&q))
+                {
+                    4
+                } else {
+                    return None;
+                };
+                Some((rank, name, p.id))
+            })
+            .collect();
+        hits.sort();
+        hits.into_iter().map(|(_, _, id)| id).collect()
+    }
+
+    // ----- mutations -----------------------------------------------------
+
+    fn alloc_id(&mut self) -> PersonId {
+        self.next_id += 1;
+        PersonId(self.next_id)
+    }
+
+    fn require(&self, id: PersonId) -> Result<(), TreeError> {
+        if self.contains(id) {
+            Ok(())
+        } else {
+            Err(TreeError::UnknownPerson(id))
+        }
+    }
+
+    /// Adds an unconnected person.
+    pub fn add_person(&mut self, data: PersonData) -> PersonId {
+        let id = self.alloc_id();
+        self.people.insert(id, Person { id, data });
+        id
+    }
+
+    /// Mutable access to a person's editable fields.
+    pub fn person_data_mut(&mut self, id: PersonId) -> Option<&mut PersonData> {
+        self.people.get_mut(&id).map(|p| &mut p.data)
+    }
+
+    /// Replaces a person's editable fields.
+    pub fn update_person(&mut self, id: PersonId, data: PersonData) -> Result<(), TreeError> {
+        let p = self
+            .people
+            .get_mut(&id)
+            .ok_or(TreeError::UnknownPerson(id))?;
+        p.data = data;
+        Ok(())
+    }
+
+    /// Checks whether `parent` may become a parent of `child`.
+    pub fn can_link_parent(&self, parent: PersonId, child: PersonId) -> Result<(), TreeError> {
+        self.require(parent)?;
+        self.require(child)?;
+        if parent == child {
+            return Err(TreeError::SelfLink);
+        }
+        if self.parent_child.contains(&(parent, child)) {
+            return Err(TreeError::DuplicateLink);
+        }
+        // child must not already be an ancestor of parent
+        if self.is_ancestor(child, parent) {
+            return Err(TreeError::Cycle);
+        }
+        if self.are_partners(parent, child) {
+            return Err(TreeError::PartnerIsRelative);
+        }
+        if self.parents_of(child).len() >= MAX_PARENTS {
+            return Err(TreeError::TooManyParents(child));
+        }
+        Ok(())
+    }
+
+    /// Links two existing people as parent and child.
+    pub fn link_parent(&mut self, parent: PersonId, child: PersonId) -> Result<(), TreeError> {
+        self.can_link_parent(parent, child)?;
+        self.parent_child.insert((parent, child));
+        Ok(())
+    }
+
+    /// Checks whether `a` and `b` may become partners.
+    pub fn can_link_partners(&self, a: PersonId, b: PersonId) -> Result<(), TreeError> {
+        self.require(a)?;
+        self.require(b)?;
+        if a == b {
+            return Err(TreeError::SelfLink);
+        }
+        if self.are_partners(a, b) {
+            return Err(TreeError::DuplicateLink);
+        }
+        if self.is_ancestor(a, b) || self.is_ancestor(b, a) {
+            return Err(TreeError::PartnerIsRelative);
+        }
+        Ok(())
+    }
+
+    /// Links two existing people as partners.
+    pub fn link_partners(&mut self, a: PersonId, b: PersonId) -> Result<(), TreeError> {
+        self.can_link_partners(a, b)?;
+        self.partners.insert(partner_key(a, b));
+        Ok(())
+    }
+
+    /// Creates a new person as a parent of `child`. If `child` already has
+    /// one parent, the new parent becomes that parent's partner too (unless
+    /// they already have a different partner relationship that forbids it).
+    pub fn add_parent(&mut self, child: PersonId, data: PersonData) -> Result<PersonId, TreeError> {
+        self.require(child)?;
+        let existing = self.parents_of(child);
+        if existing.len() >= MAX_PARENTS {
+            return Err(TreeError::TooManyParents(child));
+        }
+        let id = self.add_person(data);
+        self.parent_child.insert((id, child));
+        if let [other] = existing.as_slice() {
+            // A brand-new person can never be a relative of `other`.
+            self.partners.insert(partner_key(id, *other));
+        }
+        Ok(id)
+    }
+
+    /// Creates a new person as a partner of `person`.
+    pub fn add_partner(
+        &mut self,
+        person: PersonId,
+        data: PersonData,
+    ) -> Result<PersonId, TreeError> {
+        self.require(person)?;
+        let id = self.add_person(data);
+        self.partners.insert(partner_key(id, person));
+        Ok(id)
+    }
+
+    /// Creates a new person as a child of `parent`, optionally also of
+    /// `co_parent`. The co-parent must be valid before anything changes,
+    /// so a failure leaves the document untouched.
+    pub fn add_child_with(
+        &mut self,
+        parent: PersonId,
+        co_parent: Option<PersonId>,
+        data: PersonData,
+    ) -> Result<PersonId, TreeError> {
+        self.require(parent)?;
+        if let Some(cp) = co_parent {
+            self.require(cp)?;
+            if cp == parent {
+                return Err(TreeError::SelfLink);
+            }
+        }
+        let id = self.add_person(data);
+        self.parent_child.insert((parent, id));
+        if let Some(cp) = co_parent {
+            self.parent_child.insert((cp, id));
+        }
+        Ok(id)
+    }
+
+    /// Creates a new child of `parent`. If `parent` has exactly one partner,
+    /// that partner is recorded as the other parent.
+    pub fn add_child(&mut self, parent: PersonId, data: PersonData) -> Result<PersonId, TreeError> {
+        self.require(parent)?;
+        let partners = self.partners_of(parent);
+        let co = if partners.len() == 1 {
+            Some(partners[0])
+        } else {
+            None
+        };
+        self.add_child_with(parent, co, data)
+    }
+
+    /// Removes the link between `parent` and `child`. Returns whether it existed.
+    pub fn unlink_parent(&mut self, parent: PersonId, child: PersonId) -> bool {
+        self.parent_child.remove(&(parent, child))
+    }
+
+    /// Removes the partner link between `a` and `b`. Returns whether it existed.
+    pub fn unlink_partners(&mut self, a: PersonId, b: PersonId) -> bool {
+        self.partners.remove(&partner_key(a, b))
+    }
+
+    /// Deletes a person and every relationship that references them.
+    pub fn delete_person(&mut self, id: PersonId) -> Result<Person, TreeError> {
+        let person = self
+            .people
+            .remove(&id)
+            .ok_or(TreeError::UnknownPerson(id))?;
+        self.parent_child.retain(|&(p, c)| p != id && c != id);
+        self.partners.retain(|&(a, b)| a != id && b != id);
+        Ok(person)
+    }
+
+    // ----- raw access for persistence ----------------------------------
+
+    pub(crate) fn next_id(&self) -> u64 {
+        self.next_id
+    }
+
+    /// Rebuilds a document from raw parts, validating every invariant.
+    pub(crate) fn from_parts(
+        next_id: u64,
+        people: Vec<Person>,
+        parent_child: Vec<(PersonId, PersonId)>,
+        partners: Vec<(PersonId, PersonId)>,
+    ) -> Result<Self, String> {
+        let mut doc = TreeDocument::new();
+        for p in people {
+            if doc.people.contains_key(&p.id) {
+                return Err(format!("duplicate person id {}", p.id.0));
+            }
+            doc.next_id = doc.next_id.max(p.id.0);
+            doc.people.insert(p.id, p);
+        }
+        doc.next_id = doc.next_id.max(next_id);
+        for (p, c) in parent_child {
+            doc.link_parent(p, c)
+                .map_err(|e| format!("invalid parent link {} -> {}: {e}", p.0, c.0))?;
+        }
+        for (a, b) in partners {
+            doc.link_partners(a, b)
+                .map_err(|e| format!("invalid partner link {} - {}: {e}", a.0, b.0))?;
+        }
+        Ok(doc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn named(n: &str) -> PersonData {
+        PersonData::named(n)
+    }
+
+    #[test]
+    fn ids_are_sequential_and_never_reused() {
+        let mut d = TreeDocument::new();
+        let a = d.add_person(named("A"));
+        let b = d.add_person(named("B"));
+        assert_eq!((a, b), (PersonId(1), PersonId(2)));
+        d.delete_person(b).unwrap();
+        let c = d.add_person(named("C"));
+        assert_eq!(c, PersonId(3));
+    }
+
+    #[test]
+    fn add_parent_links_and_pairs_second_parent() {
+        let mut d = TreeDocument::new();
+        let kid = d.add_person(named("Kid"));
+        let mom = d.add_parent(kid, named("Mom")).unwrap();
+        let dad = d.add_parent(kid, named("Dad")).unwrap();
+        assert_eq!(d.parents_of(kid), vec![mom, dad]);
+        assert!(d.are_partners(mom, dad));
+        assert_eq!(
+            d.add_parent(kid, named("Third")),
+            Err(TreeError::TooManyParents(kid))
+        );
+        assert_eq!(d.len(), 3, "failed add must not create a person");
+    }
+
+    #[test]
+    fn add_partner_and_child_uses_single_partner_as_coparent() {
+        let mut d = TreeDocument::new();
+        let a = d.add_person(named("A"));
+        let b = d.add_partner(a, named("B")).unwrap();
+        assert_eq!(d.partners_of(a), vec![b]);
+        assert_eq!(d.partners_of(b), vec![a]);
+        let c = d.add_child(a, named("C")).unwrap();
+        assert_eq!(d.parents_of(c), vec![a, b]);
+        assert_eq!(d.children_of(b), vec![c]);
+    }
+
+    #[test]
+    fn add_child_with_multiple_partners_links_only_parent() {
+        let mut d = TreeDocument::new();
+        let a = d.add_person(named("A"));
+        d.add_partner(a, named("B")).unwrap();
+        d.add_partner(a, named("C")).unwrap();
+        let k = d.add_child(a, named("K")).unwrap();
+        assert_eq!(d.parents_of(k), vec![a]);
+    }
+
+    #[test]
+    fn add_child_with_rejects_self_coparent_atomically() {
+        let mut d = TreeDocument::new();
+        let a = d.add_person(named("A"));
+        assert_eq!(
+            d.add_child_with(a, Some(a), named("K")),
+            Err(TreeError::SelfLink)
+        );
+        assert_eq!(
+            d.add_child_with(a, Some(PersonId(99)), named("K")),
+            Err(TreeError::UnknownPerson(PersonId(99)))
+        );
+        assert_eq!(d.len(), 1);
+    }
+
+    #[test]
+    fn operations_on_unknown_people_fail() {
+        let mut d = TreeDocument::new();
+        let x = PersonId(42);
+        assert_eq!(
+            d.add_parent(x, named("P")),
+            Err(TreeError::UnknownPerson(x))
+        );
+        assert_eq!(
+            d.add_partner(x, named("P")),
+            Err(TreeError::UnknownPerson(x))
+        );
+        assert_eq!(d.add_child(x, named("P")), Err(TreeError::UnknownPerson(x)));
+        assert_eq!(d.delete_person(x), Err(TreeError::UnknownPerson(x)));
+        assert!(d.is_empty());
+    }
+
+    #[test]
+    fn link_parent_rejects_cycles_self_and_duplicates() {
+        let mut d = TreeDocument::new();
+        let g = d.add_person(named("G"));
+        let p = d.add_child(g, named("P")).unwrap();
+        let c = d.add_child(p, named("C")).unwrap();
+        assert_eq!(d.link_parent(c, g), Err(TreeError::Cycle));
+        assert_eq!(d.link_parent(c, p), Err(TreeError::Cycle));
+        assert_eq!(d.link_parent(g, g), Err(TreeError::SelfLink));
+        assert_eq!(d.link_parent(g, p), Err(TreeError::DuplicateLink));
+        // grandparent directly as parent of grandchild is legal (no cycle)
+        assert_eq!(d.link_parent(g, c), Ok(()));
+        assert!(d.is_ancestor(g, c));
+        assert!(!d.is_ancestor(c, g));
+        assert!(!d.is_ancestor(g, g));
+    }
+
+    #[test]
+    fn partners_cannot_be_ancestor_and_descendant() {
+        let mut d = TreeDocument::new();
+        let g = d.add_person(named("G"));
+        let p = d.add_child(g, named("P")).unwrap();
+        let c = d.add_child(p, named("C")).unwrap();
+        assert_eq!(d.link_partners(g, c), Err(TreeError::PartnerIsRelative));
+        assert_eq!(d.link_partners(c, p), Err(TreeError::PartnerIsRelative));
+        assert_eq!(d.link_partners(c, c), Err(TreeError::SelfLink));
+        let o = d.add_person(named("O"));
+        d.link_partners(c, o).unwrap();
+        assert_eq!(d.link_partners(o, c), Err(TreeError::DuplicateLink));
+        assert_eq!(d.link_parent(o, c), Err(TreeError::PartnerIsRelative));
+    }
+
+    #[test]
+    fn delete_removes_all_links() {
+        let mut d = TreeDocument::new();
+        let a = d.add_person(named("A"));
+        let b = d.add_partner(a, named("B")).unwrap();
+        let c = d.add_child(a, named("C")).unwrap();
+        let removed = d.delete_person(a).unwrap();
+        assert_eq!(removed.data.name, "A");
+        assert!(d.partners_of(b).is_empty());
+        assert_eq!(d.parents_of(c), vec![b]);
+        assert_eq!(d.partner_links().count(), 0);
+        assert!(d.parent_child_links().all(|(p, c2)| p != a && c2 != a));
+    }
+
+    #[test]
+    fn unlink_operations() {
+        let mut d = TreeDocument::new();
+        let a = d.add_person(named("A"));
+        let b = d.add_partner(a, named("B")).unwrap();
+        let c = d.add_child(a, named("C")).unwrap();
+        assert!(d.unlink_partners(b, a));
+        assert!(!d.unlink_partners(a, b));
+        assert!(d.unlink_parent(a, c));
+        assert_eq!(d.parents_of(c), vec![b]);
+    }
+
+    #[test]
+    fn update_and_edit_fields() {
+        let mut d = TreeDocument::new();
+        let a = d.add_person(named("A"));
+        d.person_data_mut(a).unwrap().birth = "1900".into();
+        assert_eq!(d.person(a).unwrap().lifespan(), "b. 1900");
+        d.update_person(
+            a,
+            PersonData {
+                name: "Ada".into(),
+                birth: "1815".into(),
+                death: "1852".into(),
+                notes: "Mathematician".into(),
+            },
+        )
+        .unwrap();
+        let p = d.person(a).unwrap();
+        assert_eq!(p.display_name(), "Ada");
+        assert_eq!(p.lifespan(), "1815 – 1852");
+        assert_eq!(
+            d.update_person(PersonId(9), named("x")),
+            Err(TreeError::UnknownPerson(PersonId(9)))
+        );
+        d.person_data_mut(a).unwrap().name = "  ".into();
+        assert_eq!(d.person(a).unwrap().display_name(), "(unnamed)");
+    }
+
+    #[test]
+    fn search_is_ranked_case_insensitive_and_deterministic() {
+        let mut d = TreeDocument::new();
+        let anna_b = d.add_person(named("Anna Smith"));
+        let ann = d.add_person(named("ann"));
+        let joanna = d.add_person(named("Joanna"));
+        let mary_ann = d.add_person(named("Mary Annabel"));
+        let noted = d.add_person(PersonData {
+            name: "Zed".into(),
+            notes: "married to Ann".into(),
+            ..PersonData::default()
+        });
+        d.add_person(named("Bob"));
+        assert_eq!(
+            d.search_people("  ANN "),
+            vec![ann, anna_b, mary_ann, joanna, noted]
+        );
+        assert!(d.search_people("").is_empty());
+        assert!(d.search_people("   ").is_empty());
+        assert!(d.search_people("nobody").is_empty());
+        let mut e = TreeDocument::new();
+        let first = e.add_person(named("Sam"));
+        let second = e.add_person(named("Sam"));
+        assert_eq!(e.search_people("sam"), vec![first, second]);
+    }
+
+    #[test]
+    fn from_parts_validates() {
+        let p = |id: u64| Person {
+            id: PersonId(id),
+            data: named("x"),
+        };
+        assert!(TreeDocument::from_parts(0, vec![p(1), p(1)], vec![], vec![]).is_err());
+        assert!(TreeDocument::from_parts(
+            0,
+            vec![p(1), p(2)],
+            vec![(PersonId(1), PersonId(2)), (PersonId(2), PersonId(1))],
+            vec![]
+        )
+        .is_err());
+        assert!(
+            TreeDocument::from_parts(0, vec![p(1)], vec![(PersonId(1), PersonId(5))], vec![])
+                .is_err()
+        );
+        let doc = TreeDocument::from_parts(0, vec![p(7)], vec![], vec![]).unwrap();
+        assert_eq!(
+            doc.next_id(),
+            7,
+            "next_id must never collide with existing ids"
+        );
+    }
+}

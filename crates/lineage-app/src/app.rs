@@ -1,0 +1,843 @@
+//! The Lineage desktop UI: toolbar, tree canvas and inspector.
+
+use std::path::{Path, PathBuf};
+
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Key, KeyboardShortcut, Modifiers,
+    Pos2, Rect, Sense, Stroke, StrokeKind,
+};
+use lineage_core::{
+    PersonData, PersonId, TreeDocument, TreeLayout, TreeLayoutEngine, FILE_EXTENSION, MAX_PARENTS,
+};
+
+use crate::camera::Camera;
+
+const FIT_MARGIN: f32 = 40.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingAction {
+    New,
+    Open,
+    Quit,
+}
+
+pub struct LineageApp {
+    doc: TreeDocument,
+    layout: TreeLayout,
+    engine: TreeLayoutEngine,
+    layout_dirty: bool,
+
+    path: Option<PathBuf>,
+    modified: bool,
+    title_shown: String,
+
+    selected: Option<PersonId>,
+    camera: Camera,
+    fit_requested: bool,
+    center_requested: Option<PersonId>,
+    focus_name: bool,
+
+    search: String,
+    search_results: Vec<PersonId>,
+    search_index: usize,
+
+    status: String,
+    error: Option<String>,
+    confirm_delete: Option<PersonId>,
+    confirm_discard: Option<PendingAction>,
+    allow_close: bool,
+}
+
+impl LineageApp {
+    pub fn new(initial: Option<PathBuf>) -> Self {
+        let mut app = Self {
+            doc: TreeDocument::new(),
+            layout: TreeLayout::default(),
+            engine: TreeLayoutEngine::default(),
+            layout_dirty: true,
+            path: None,
+            modified: false,
+            title_shown: String::new(),
+            selected: None,
+            camera: Camera::default(),
+            fit_requested: true,
+            center_requested: None,
+            focus_name: false,
+            search: String::new(),
+            search_results: Vec::new(),
+            search_index: 0,
+            status: "Ready".into(),
+            error: None,
+            confirm_delete: None,
+            confirm_discard: None,
+            allow_close: false,
+        };
+        if let Some(path) = initial {
+            app.open_path(&path);
+        }
+        app
+    }
+
+    // ----- document lifecycle -------------------------------------------
+
+    fn replace_document(&mut self, doc: TreeDocument, path: Option<PathBuf>) {
+        self.doc = doc;
+        self.path = path;
+        self.modified = false;
+        self.selected = None;
+        self.layout_dirty = true;
+        self.fit_requested = true;
+        self.confirm_delete = None;
+        self.refresh_search();
+    }
+
+    fn new_document(&mut self) {
+        self.replace_document(TreeDocument::new(), None);
+        self.status = "New tree".into();
+    }
+
+    fn file_dialog(&self) -> rfd::FileDialog {
+        let mut d = rfd::FileDialog::new().add_filter("Lineage tree", &[FILE_EXTENSION]);
+        if let Some(dir) = self.path.as_deref().and_then(Path::parent) {
+            d = d.set_directory(dir);
+        }
+        d
+    }
+
+    fn open_dialog(&mut self) {
+        if let Some(path) = self.file_dialog().set_title("Open Tree").pick_file() {
+            self.open_path(&path);
+        }
+    }
+
+    fn open_path(&mut self, path: &Path) {
+        match lineage_core::load(path) {
+            Ok(doc) => {
+                let n = doc.len();
+                self.replace_document(doc, Some(path.to_path_buf()));
+                self.status = format!("Opened {} ({n} people)", display_file(path));
+            }
+            Err(e) => self.error = Some(format!("Could not open {}:\n{e}", path.display())),
+        }
+    }
+
+    /// Saves to the current path, or asks for one. Returns true on success.
+    fn save(&mut self) -> bool {
+        match self.path.clone() {
+            Some(p) => self.save_to(&p),
+            None => self.save_as(),
+        }
+    }
+
+    fn save_as(&mut self) -> bool {
+        let name = self
+            .path
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("Family.{FILE_EXTENSION}"));
+        let Some(mut path) = self
+            .file_dialog()
+            .set_title("Save Tree As")
+            .set_file_name(name)
+            .save_file()
+        else {
+            return false;
+        };
+        if path.extension().is_none() {
+            path.set_extension(FILE_EXTENSION);
+        }
+        self.save_to(&path)
+    }
+
+    fn save_to(&mut self, path: &Path) -> bool {
+        match lineage_core::save(&self.doc, path) {
+            Ok(()) => {
+                self.path = Some(path.to_path_buf());
+                self.modified = false;
+                self.status = format!("Saved {}", display_file(path));
+                true
+            }
+            Err(e) => {
+                self.error = Some(format!("Could not save {}:\n{e}", path.display()));
+                false
+            }
+        }
+    }
+
+    /// Runs `action` now, or asks to discard unsaved changes first.
+    fn request(&mut self, action: PendingAction) {
+        if self.modified {
+            self.confirm_discard = Some(action);
+        } else {
+            self.perform(action);
+        }
+    }
+
+    fn perform(&mut self, action: PendingAction) {
+        match action {
+            PendingAction::New => self.new_document(),
+            PendingAction::Open => self.open_dialog(),
+            PendingAction::Quit => self.allow_close = true,
+        }
+    }
+
+    // ----- edits ---------------------------------------------------------
+
+    fn mark_structure_changed(&mut self) {
+        self.modified = true;
+        self.layout_dirty = true;
+        self.refresh_search();
+    }
+
+    fn select_new(&mut self, id: PersonId) {
+        self.selected = Some(id);
+        self.center_requested = Some(id);
+        self.focus_name = true;
+        self.mark_structure_changed();
+    }
+
+    fn add_unconnected(&mut self) {
+        let id = self.doc.add_person(PersonData::named("New person"));
+        self.select_new(id);
+    }
+
+    fn apply_add(&mut self, result: Result<PersonId, lineage_core::TreeError>) {
+        match result {
+            Ok(id) => self.select_new(id),
+            Err(e) => self.status = format!("Cannot add: {e}"),
+        }
+    }
+
+    fn delete(&mut self, id: PersonId) {
+        if let Ok(p) = self.doc.delete_person(id) {
+            self.status = format!("Deleted {}", p.display_name());
+            if self.selected == Some(id) {
+                self.selected = None;
+            }
+            self.mark_structure_changed();
+        }
+    }
+
+    // ----- search --------------------------------------------------------
+
+    fn refresh_search(&mut self) {
+        self.search_results = self.doc.search_people(&self.search);
+        if self.search_index >= self.search_results.len() {
+            self.search_index = 0;
+        }
+    }
+
+    fn goto_result(&mut self, step: isize) {
+        let n = self.search_results.len();
+        if n == 0 {
+            return;
+        }
+        self.search_index = (self.search_index as isize + step).rem_euclid(n as isize) as usize;
+        let id = self.search_results[self.search_index];
+        self.selected = Some(id);
+        self.center_requested = Some(id);
+    }
+
+    // ----- UI ------------------------------------------------------------
+
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let name = self
+            .path
+            .as_deref()
+            .map(display_file)
+            .unwrap_or_else(|| "Untitled".into());
+        let title = format!("{}{name} — Lineage", if self.modified { "• " } else { "" });
+        if title != self.title_shown {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title_shown = title;
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let sc = |m, k| KeyboardShortcut::new(m, k);
+        let shift_cmd = Modifiers::COMMAND | Modifiers::SHIFT;
+        // Order matters: check the more specific Shift+Cmd+S first.
+        if ctx.input_mut(|i| i.consume_shortcut(&sc(shift_cmd, Key::S))) {
+            self.save_as();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&sc(Modifiers::COMMAND, Key::S))) {
+            self.save();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&sc(Modifiers::COMMAND, Key::O))) {
+            self.request(PendingAction::Open);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&sc(Modifiers::COMMAND, Key::N))) {
+            self.request(PendingAction::New);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&sc(Modifiers::COMMAND, Key::Num0))) {
+            self.fit_requested = true;
+        }
+    }
+
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.modified {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_discard = Some(PendingAction::Quit);
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("New")
+                .on_hover_text("New tree (Ctrl/Cmd+N)")
+                .clicked()
+            {
+                self.request(PendingAction::New);
+            }
+            if ui
+                .button("Open…")
+                .on_hover_text("Open a .lineage file (Ctrl/Cmd+O)")
+                .clicked()
+            {
+                self.request(PendingAction::Open);
+            }
+            if ui
+                .button("Save")
+                .on_hover_text("Save (Ctrl/Cmd+S)")
+                .clicked()
+            {
+                self.save();
+            }
+            if ui
+                .button("Save As…")
+                .on_hover_text("Save as (Shift+Ctrl/Cmd+S)")
+                .clicked()
+            {
+                self.save_as();
+            }
+            ui.separator();
+            if ui
+                .button("+ Person")
+                .on_hover_text("Add an unconnected person")
+                .clicked()
+            {
+                self.add_unconnected();
+            }
+            ui.separator();
+            if ui
+                .button("Fit All")
+                .on_hover_text("Show the whole tree (Ctrl/Cmd+0)")
+                .clicked()
+            {
+                self.fit_requested = true;
+            }
+            ui.label(format!("{:.0}%", self.camera.zoom * 100.0));
+            ui.separator();
+
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("Search people…")
+                    .desired_width(180.0),
+            );
+            if resp.changed() {
+                self.search_index = 0;
+                self.refresh_search();
+                if !self.search_results.is_empty() {
+                    self.goto_result(0);
+                }
+            }
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                let shift = ui.input(|i| i.modifiers.shift);
+                self.goto_result(if shift { -1 } else { 1 });
+                resp.request_focus();
+            }
+            if !self.search.trim().is_empty() {
+                let n = self.search_results.len();
+                if n == 0 {
+                    ui.label("No matches");
+                } else {
+                    ui.label(format!("{} of {n}", self.search_index + 1));
+                    if ui.small_button("◀").clicked() {
+                        self.goto_result(-1);
+                    }
+                    if ui.small_button("▶").clicked() {
+                        self.goto_result(1);
+                    }
+                }
+            }
+        });
+    }
+
+    fn inspector(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Inspector");
+        ui.separator();
+        let Some(id) = self.selected.filter(|id| self.doc.contains(*id)) else {
+            ui.label("Select a person on the canvas to edit them.");
+            ui.add_space(8.0);
+            ui.label(format!("{} people in tree", self.doc.len()));
+            return;
+        };
+
+        let mut changed = false;
+        if let Some(data) = self.doc.person_data_mut(id) {
+            egui::Grid::new("person_fields")
+                .num_columns(2)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Name");
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut data.name).desired_width(f32::INFINITY),
+                    );
+                    if self.focus_name {
+                        r.request_focus();
+                        self.focus_name = false;
+                    }
+                    changed |= r.changed();
+                    ui.end_row();
+                    ui.label("Born");
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut data.birth)
+                                .hint_text("e.g. 1850")
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed();
+                    ui.end_row();
+                    ui.label("Died");
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut data.death)
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed();
+                    ui.end_row();
+                });
+            ui.label("Notes");
+            changed |= ui
+                .add(
+                    egui::TextEdit::multiline(&mut data.notes)
+                        .desired_rows(5)
+                        .desired_width(f32::INFINITY),
+                )
+                .changed();
+        }
+        if changed {
+            self.modified = true;
+            self.refresh_search();
+        }
+
+        ui.add_space(8.0);
+        let parents = self.doc.parents_of(id);
+        ui.horizontal_wrapped(|ui| {
+            let can_parent = parents.len() < MAX_PARENTS;
+            if ui
+                .add_enabled(can_parent, egui::Button::new("+ Add Parent"))
+                .on_disabled_hover_text("Already has two parents")
+                .clicked()
+            {
+                let r = self.doc.add_parent(id, PersonData::named("New parent"));
+                self.apply_add(r);
+            }
+            if ui.button("+ Add Partner").clicked() {
+                let r = self.doc.add_partner(id, PersonData::named("New partner"));
+                self.apply_add(r);
+            }
+            if ui
+                .button("+ Add Child")
+                .on_hover_text(
+                    "If this person has exactly one partner, they become the other parent",
+                )
+                .clicked()
+            {
+                let r = self.doc.add_child(id, PersonData::named("New child"));
+                self.apply_add(r);
+            }
+        });
+        ui.add_space(4.0);
+        if ui
+            .add(egui::Button::new(
+                egui::RichText::new("Delete").color(Color32::from_rgb(200, 60, 60)),
+            ))
+            .clicked()
+        {
+            self.confirm_delete = Some(id);
+        }
+
+        ui.add_space(12.0);
+        ui.separator();
+        let groups = [
+            ("Parents", self.doc.parents_of(id)),
+            ("Partners", self.doc.partners_of(id)),
+            ("Children", self.doc.children_of(id)),
+        ];
+        for (label, ids) in groups {
+            ui.strong(label);
+            if ids.is_empty() {
+                ui.weak("none");
+            }
+            for rid in ids {
+                let name = self
+                    .doc
+                    .person(rid)
+                    .map(|p| p.display_name().to_owned())
+                    .unwrap_or_default();
+                if ui.link(name).clicked() {
+                    self.selected = Some(rid);
+                    self.center_requested = Some(rid);
+                }
+            }
+            ui.add_space(4.0);
+        }
+    }
+
+    fn canvas(&mut self, ui: &mut egui::Ui) {
+        if self.layout_dirty {
+            self.layout = self.engine.layout(&self.doc);
+            self.layout_dirty = false;
+        }
+        let canvas = ui.available_rect_before_wrap();
+        let resp = ui.allocate_rect(canvas, Sense::click_and_drag());
+        let painter = ui.painter_at(canvas);
+        let visuals = ui.visuals().clone();
+        painter.rect_filled(canvas, 0.0, visuals.extreme_bg_color);
+
+        // --- camera requests
+        if self.fit_requested && canvas.width() > 1.0 {
+            if self.layout.nodes.is_empty() {
+                self.camera = Camera::default();
+            } else {
+                self.camera.fit(canvas, self.layout.bounds, FIT_MARGIN);
+            }
+            self.fit_requested = false;
+        }
+        if let Some(id) = self.center_requested.take() {
+            if let Some(r) = self.layout.rect(id) {
+                self.camera.center_on(r);
+            }
+        }
+
+        // --- input: pan / zoom / select
+        if resp.dragged() {
+            self.camera.pan_screen(resp.drag_delta());
+        }
+        if resp.hovered() {
+            let (zoom, scroll, pointer) = ui.input(|i| {
+                (
+                    i.zoom_delta(),
+                    i.smooth_scroll_delta(),
+                    i.pointer.hover_pos(),
+                )
+            });
+            let anchor = pointer.unwrap_or(canvas.center());
+            if zoom != 1.0 {
+                self.camera.zoom_at(canvas, anchor, zoom);
+            }
+            if scroll != egui::Vec2::ZERO {
+                self.camera.pan_screen(scroll);
+            }
+        }
+        if resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let w = self.camera.to_world(canvas, pos);
+                self.selected = self.layout.hit_test(w.x, w.y);
+            }
+        }
+
+        // --- empty state
+        if self.doc.is_empty() {
+            painter.text(
+                canvas.center() - vec2(0.0, 20.0),
+                Align2::CENTER_CENTER,
+                "This tree is empty",
+                FontId::proportional(20.0),
+                visuals.weak_text_color(),
+            );
+            let btn = Rect::from_center_size(canvas.center() + vec2(0.0, 20.0), vec2(160.0, 32.0));
+            if ui.put(btn, egui::Button::new("Add first person")).clicked() {
+                self.add_unconnected();
+            }
+            return;
+        }
+
+        let cam = self.camera;
+        let z = cam.zoom;
+        let line = Stroke::new(
+            (1.5 * z).clamp(1.0, 3.0),
+            visuals.widgets.noninteractive.fg_stroke.color,
+        );
+        let to_s = |r: lineage_core::Rect| cam.rect_to_screen(canvas, r);
+
+        // --- edges: partners
+        for (a, b) in self.doc.partner_links() {
+            let (Some(ra), Some(rb)) = (self.layout.rect(a), self.layout.rect(b)) else {
+                continue;
+            };
+            let (sa, sb) = (to_s(ra), to_s(rb));
+            let (l, r) = if sa.center().x <= sb.center().x {
+                (sa, sb)
+            } else {
+                (sb, sa)
+            };
+            if (sa.center().y - sb.center().y).abs() < 0.5 {
+                let y = l.center().y;
+                painter.line_segment([pos2(l.right(), y), pos2(r.left(), y)], line);
+            } else {
+                painter.line_segment([l.center(), r.center()], line);
+            }
+        }
+
+        // --- edges: parent → child elbows, drawn from a couple's midpoint
+        let half_gap = self.engine.config.generation_gap * 0.5 * z;
+        for child in self.doc.person_ids() {
+            let Some(rc) = self.layout.rect(child).map(to_s) else {
+                continue;
+            };
+            let parents = self.doc.parents_of(child);
+            let couple = match parents.as_slice() {
+                [a, b] if self.doc.are_partners(*a, *b) => {
+                    match (self.layout.rect(*a), self.layout.rect(*b)) {
+                        (Some(ra), Some(rb)) if ra.y == rb.y => Some((to_s(ra), to_s(rb))),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let starts: Vec<Pos2> = if let Some((sa, sb)) = couple {
+                vec![pos2((sa.center().x + sb.center().x) / 2.0, sa.center().y)]
+            } else {
+                parents
+                    .iter()
+                    .filter_map(|p| self.layout.rect(*p).map(to_s))
+                    .map(|r| r.center_bottom())
+                    .collect()
+            };
+            let end = rc.center_top();
+            for s in starts {
+                let mid_y = end.y - half_gap;
+                let pts = [s, pos2(s.x, mid_y), pos2(end.x, mid_y), end];
+                painter.add(egui::Shape::line(pts.to_vec(), line));
+            }
+        }
+
+        // --- nodes
+        let hits: std::collections::BTreeSet<PersonId> =
+            self.search_results.iter().copied().collect();
+        let name_font = FontId::proportional((14.0 * z).max(1.0));
+        let date_font = FontId::proportional((11.0 * z).max(1.0));
+        let radius = CornerRadius::same((8.0 * z).clamp(0.0, 255.0) as u8);
+        let hover_world = resp.hover_pos().map(|p| cam.to_world(canvas, p));
+        let hovered = hover_world.and_then(|w| self.layout.hit_test(w.x, w.y));
+        for person in self.doc.people() {
+            let Some(r) = self.layout.rect(person.id).map(to_s) else {
+                continue;
+            };
+            if !r.intersects(canvas) {
+                continue;
+            }
+            let selected = self.selected == Some(person.id);
+            let is_hit = hits.contains(&person.id);
+            let fill = if selected {
+                visuals.selection.bg_fill
+            } else if hovered == Some(person.id) {
+                visuals.widgets.hovered.bg_fill
+            } else {
+                visuals.widgets.inactive.bg_fill
+            };
+            let stroke = if selected {
+                Stroke::new(2.5, visuals.selection.stroke.color)
+            } else if is_hit {
+                Stroke::new(2.0, Color32::from_rgb(230, 170, 40))
+            } else {
+                Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color)
+            };
+            painter.rect(r, radius, fill, stroke, StrokeKind::Inside);
+            if z >= 0.25 {
+                let text_color = if selected {
+                    visuals.selection.stroke.color
+                } else {
+                    visuals.text_color()
+                };
+                let max_chars = ((r.width() / (7.5 * z)) as usize).max(3);
+                let lifespan = person.lifespan();
+                let name_pos = if lifespan.is_empty() {
+                    r.center()
+                } else {
+                    r.center() - vec2(0.0, 9.0 * z)
+                };
+                painter.text(
+                    name_pos,
+                    Align2::CENTER_CENTER,
+                    truncate(person.display_name(), max_chars),
+                    name_font.clone(),
+                    text_color,
+                );
+                if !lifespan.is_empty() {
+                    painter.text(
+                        r.center() + vec2(0.0, 11.0 * z),
+                        Align2::CENTER_CENTER,
+                        truncate(&lifespan, max_chars),
+                        date_font.clone(),
+                        visuals.weak_text_color(),
+                    );
+                }
+            }
+        }
+
+        if hovered.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        } else if resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(id) = self.confirm_delete {
+            let name = self
+                .doc
+                .person(id)
+                .map(|p| p.display_name().to_owned())
+                .unwrap_or_default();
+            let mut decision = None;
+            let modal = egui::Modal::new(egui::Id::unique("confirm_delete")).show(ctx, |ui| {
+                ui.heading("Delete person?");
+                ui.label(format!(
+                    "Delete “{name}” and all of their relationships? This cannot be undone."
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("Delete").clicked() {
+                        decision = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        decision = Some(false);
+                    }
+                });
+            });
+            if modal.should_close() && decision.is_none() {
+                decision = Some(false);
+            }
+            if let Some(d) = decision {
+                self.confirm_delete = None;
+                if d {
+                    self.delete(id);
+                }
+            }
+        }
+
+        if let Some(action) = self.confirm_discard {
+            let mut decision: Option<Option<bool>> = None; // Some(Some(save?)) or Some(None)=cancel
+            let modal = egui::Modal::new(egui::Id::unique("confirm_discard")).show(ctx, |ui| {
+                ui.heading("Unsaved changes");
+                ui.label("Save changes to this tree first?");
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        decision = Some(Some(true));
+                    }
+                    if ui.button("Don't Save").clicked() {
+                        decision = Some(Some(false));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        decision = Some(None);
+                    }
+                });
+            });
+            if modal.should_close() && decision.is_none() {
+                decision = Some(None);
+            }
+            if let Some(d) = decision {
+                self.confirm_discard = None;
+                let proceed = match d {
+                    Some(true) => self.save(),
+                    Some(false) => true,
+                    None => false,
+                };
+                if proceed {
+                    self.modified = false;
+                    self.perform(action);
+                    if action == PendingAction::Quit {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
+        }
+
+        if let Some(msg) = self.error.clone() {
+            let modal = egui::Modal::new(egui::Id::unique("error")).show(ctx, |ui| {
+                ui.heading("Error");
+                ui.label(&msg);
+                ui.button("OK").clicked()
+            });
+            if modal.inner || modal.should_close() {
+                self.error = None;
+            }
+        }
+    }
+}
+
+impl eframe::App for LineageApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let modal_open =
+            self.confirm_delete.is_some() || self.confirm_discard.is_some() || self.error.is_some();
+        if !modal_open {
+            self.handle_shortcuts(&ctx);
+        }
+        self.handle_close(&ctx);
+
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            ui.add_space(4.0);
+            self.toolbar(ui);
+            ui.add_space(2.0);
+        });
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(&self.status);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.weak("Drag to pan · Ctrl/Cmd+scroll or pinch to zoom");
+                });
+            });
+        });
+        egui::Panel::right("inspector")
+            .resizable(true)
+            .default_size(300.0)
+            .min_size(240.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.inspector(ui));
+            });
+        egui::CentralPanel::no_frame().show(ui, |ui| self.canvas(ui));
+
+        self.dialogs(&ctx);
+        self.update_title(&ctx);
+    }
+}
+
+fn display_file(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_owned()
+    } else {
+        let mut t: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_respects_char_boundaries() {
+        assert_eq!(truncate("short", 10), "short");
+        assert_eq!(truncate("ünïcödé names", 5), "ünïc…");
+    }
+
+    #[test]
+    fn display_file_uses_file_name() {
+        assert_eq!(
+            display_file(Path::new("/a/b/family.lineage")),
+            "family.lineage"
+        );
+    }
+}

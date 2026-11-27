@@ -15,5 +15,11 @@ cargo build --release            # produces target/release/lineage
 cargo run --release -p lineage-app -- path/to/tree.lineage
 ```
 
+`Cargo.lock` is committed; CI and release builds use `--locked`.
+
+## CI and releases
+
+`.github/workflows/ci.yml` runs `cargo test --locked` and `cargo clippy --all-targets -- -D warnings` on Ubuntu, Windows, and macOS for every push and pull request. Pushing a `v*` tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) or running the workflow manually (`workflow_dispatch`) also builds release binaries and uploads them as workflow artifacts: `lineage-linux-x64` (`lineage`), `lineage-windows-x64` (`lineage.exe`), `lineage-macos-arm64` and `lineage-macos-x64` (`lineage`).
+
 Canvas: drag to pan, Ctrl/Cmd+scroll or pinch to zoom, click to select.
 Shortcuts: Ctrl/Cmd+N new, +O open, +S save, Shift+Ctrl/Cmd+S save as, +0 fit all.

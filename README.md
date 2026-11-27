@@ -42,4 +42,6 @@ xattr -d com.apple.quarantine lineage                               # macOS, if 
 On Windows, extract `lineage-<version>-windows-x64.zip` and run `lineage.exe` (SmartScreen may warn because the binary is unsigned).
 
 Canvas: drag to pan, Ctrl/Cmd+scroll or pinch to zoom, click to select.
-Shortcuts: Ctrl/Cmd+N new, +O open, +S save, Shift+Ctrl/Cmd+S save as, +0 fit all.
+Shortcuts: Ctrl/Cmd+N new, +O open, +S save, Shift+Ctrl/Cmd+S save as, +0 fit all,
++Z undo, Shift+Ctrl/Cmd+Z or Ctrl/Cmd+Y redo (when no text field is focused; up to
+100 steps, and typing in one inspector field counts as a single step).

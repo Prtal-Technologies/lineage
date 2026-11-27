@@ -7,7 +7,8 @@ use eframe::egui::{
     Pos2, Rect, Sense, Stroke, StrokeKind,
 };
 use lineage_core::{
-    PersonData, PersonId, TreeDocument, TreeLayout, TreeLayoutEngine, FILE_EXTENSION, MAX_PARENTS,
+    History, PersonData, PersonId, Restored, TreeDocument, TreeLayout, TreeLayoutEngine,
+    FILE_EXTENSION, MAX_PARENTS,
 };
 
 use crate::camera::Camera;
@@ -39,6 +40,15 @@ impl LinkKind {
     }
 }
 
+/// Inspector text field, used to coalesce typing into one undo step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextField {
+    Name,
+    Birth,
+    Death,
+    Notes,
+}
+
 /// Cache key for link candidates: (revision, selected, kind, query).
 type LinkCacheKey = (u64, PersonId, LinkKind, String);
 
@@ -52,7 +62,13 @@ pub struct LineageApp {
     layout_dirty: bool,
 
     path: Option<PathBuf>,
-    modified: bool,
+    /// Undo/redo steps; also the source of truth for unsaved changes.
+    history: History,
+    /// Open text-edit session: its undo step was recorded when typing began
+    /// and later keystrokes in the same field extend it.
+    text_edit: Option<(PersonId, TextField)>,
+    /// Inspector text field holding keyboard focus this frame.
+    text_focus: Option<(PersonId, TextField)>,
     title_shown: String,
 
     selected: Option<PersonId>,
@@ -87,7 +103,9 @@ impl LineageApp {
             engine: TreeLayoutEngine::default(),
             layout_dirty: true,
             path: None,
-            modified: false,
+            history: History::default(),
+            text_edit: None,
+            text_focus: None,
             title_shown: String::new(),
             selected: None,
             camera: Camera::default(),
@@ -119,7 +137,9 @@ impl LineageApp {
         self.revision += 1;
         self.doc = doc;
         self.path = path;
-        self.modified = false;
+        self.history.reset();
+        self.text_edit = None;
+        self.text_focus = None;
         self.selected = None;
         self.layout_dirty = true;
         self.fit_requested = true;
@@ -190,7 +210,10 @@ impl LineageApp {
         match lineage_core::save(&self.doc, path) {
             Ok(()) => {
                 self.path = Some(path.to_path_buf());
-                self.modified = false;
+                // Close any typing session so later keystrokes start a new
+                // undo step and correctly mark the document modified again.
+                self.end_text_edit();
+                self.history.mark_saved();
                 self.status = format!("Saved {}", display_file(path));
                 true
             }
@@ -203,7 +226,7 @@ impl LineageApp {
 
     /// Runs `action` now, or asks to discard unsaved changes first.
     fn request(&mut self, action: PendingAction) {
-        if self.modified {
+        if self.is_modified() {
             self.confirm_discard = Some(action);
         } else {
             self.perform(action);
@@ -220,11 +243,78 @@ impl LineageApp {
 
     // ----- edits ---------------------------------------------------------
 
+    fn is_modified(&self) -> bool {
+        self.history.is_modified()
+    }
+
     fn mark_structure_changed(&mut self) {
         self.revision += 1;
-        self.modified = true;
         self.layout_dirty = true;
         self.refresh_search();
+    }
+
+    /// Runs a document mutation, recording an undo step if it succeeds.
+    fn mutate<T, E>(&mut self, f: impl FnOnce(&mut TreeDocument) -> Result<T, E>) -> Result<T, E> {
+        self.end_text_edit();
+        let before = self.doc.clone();
+        let r = f(&mut self.doc);
+        if r.is_ok() {
+            self.history.record(before, self.selected);
+        }
+        r
+    }
+
+    /// Applies an inspector text edit. The first change in a field opens a
+    /// session and records one undo step; further keystrokes extend it.
+    fn edit_text(&mut self, id: PersonId, field: TextField, data: PersonData) {
+        if self.text_edit != Some((id, field)) {
+            self.end_text_edit();
+            self.history.record(self.doc.clone(), self.selected);
+            self.text_edit = Some((id, field));
+        }
+        if self.doc.update_person(id, data).is_ok() {
+            self.revision += 1;
+            self.refresh_search();
+        }
+    }
+
+    /// Closes the typing session, dropping its step if nothing changed.
+    fn end_text_edit(&mut self) {
+        if self.text_edit.take().is_some() {
+            self.history.drop_last_if_unchanged(&self.doc);
+        }
+    }
+
+    fn undo(&mut self) {
+        self.end_text_edit();
+        if !self.history.can_undo() {
+            return;
+        }
+        let current = std::mem::take(&mut self.doc);
+        if let Some(r) = self.history.undo(current, self.selected) {
+            self.apply_restored(r, "Undo");
+        }
+    }
+
+    fn redo(&mut self) {
+        self.end_text_edit();
+        if !self.history.can_redo() {
+            return;
+        }
+        let current = std::mem::take(&mut self.doc);
+        if let Some(r) = self.history.redo(current, self.selected) {
+            self.apply_restored(r, "Redo");
+        }
+    }
+
+    fn apply_restored(&mut self, r: Restored, what: &str) {
+        self.doc = r.doc;
+        self.selected = r.selection;
+        if self.confirm_delete.is_some_and(|id| !self.doc.contains(id)) {
+            self.confirm_delete = None;
+        }
+        self.status = what.into();
+        self.mark_structure_changed();
     }
 
     fn select_new(&mut self, id: PersonId) {
@@ -235,7 +325,7 @@ impl LineageApp {
     }
 
     fn add_unconnected(&mut self) {
-        let r = self.doc.add_person(PersonData::named("New person"));
+        let r = self.mutate(|d| d.add_person(PersonData::named("New person")));
         self.apply_add(r);
     }
 
@@ -256,11 +346,11 @@ impl LineageApp {
     }
 
     fn link_existing(&mut self, id: PersonId, other: PersonId, kind: LinkKind) {
-        let r = match kind {
-            LinkKind::Parent => self.doc.link_parent(other, id),
-            LinkKind::Child => self.doc.link_parent(id, other),
-            LinkKind::Partner => self.doc.link_partners(id, other),
-        };
+        let r = self.mutate(|d| match kind {
+            LinkKind::Parent => d.link_parent(other, id),
+            LinkKind::Child => d.link_parent(id, other),
+            LinkKind::Partner => d.link_partners(id, other),
+        });
         match r {
             Ok(()) => {
                 self.status = format!(
@@ -275,12 +365,15 @@ impl LineageApp {
     }
 
     fn unlink(&mut self, id: PersonId, other: PersonId, kind: LinkKind) {
-        let removed = match kind {
-            LinkKind::Parent => self.doc.unlink_parent(other, id),
-            LinkKind::Child => self.doc.unlink_parent(id, other),
-            LinkKind::Partner => self.doc.unlink_partners(id, other),
-        };
-        if removed {
+        let removed = self.mutate(|d| {
+            let removed = match kind {
+                LinkKind::Parent => d.unlink_parent(other, id),
+                LinkKind::Child => d.unlink_parent(id, other),
+                LinkKind::Partner => d.unlink_partners(id, other),
+            };
+            removed.then_some(()).ok_or(())
+        });
+        if removed.is_ok() {
             self.status = format!("Unlinked {}", self.name_of(other));
             self.mark_structure_changed();
         }
@@ -317,7 +410,7 @@ impl LineageApp {
     }
 
     fn delete(&mut self, id: PersonId) {
-        if let Ok(p) = self.doc.delete_person(id) {
+        if let Ok(p) = self.mutate(|d| d.delete_person(id)) {
             self.status = format!("Deleted {}", p.display_name());
             if self.selected == Some(id) {
                 self.selected = None;
@@ -354,7 +447,10 @@ impl LineageApp {
             .as_deref()
             .map(display_file)
             .unwrap_or_else(|| "Untitled".into());
-        let title = format!("{}{name} — Lineage", if self.modified { "• " } else { "" });
+        let title = format!(
+            "{}{name} — Lineage",
+            if self.is_modified() { "• " } else { "" }
+        );
         if title != self.title_shown {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title_shown = title;
@@ -380,10 +476,24 @@ impl LineageApp {
         if ctx.input_mut(|i| i.consume_shortcut(&sc(Modifiers::COMMAND, Key::Num0))) {
             self.fit_requested = true;
         }
+        // A focused text field keeps Cmd/Ctrl+Z for its own text undo.
+        if !ctx.text_edit_focused() {
+            // Shift+Cmd+Z first: the plain Cmd+Z pattern ignores Shift.
+            if ctx.input_mut(|i| {
+                i.consume_shortcut(&sc(shift_cmd, Key::Z))
+                    || i.consume_shortcut(&sc(Modifiers::COMMAND, Key::Y))
+            }) {
+                self.redo();
+            }
+            if ctx.input_mut(|i| i.consume_shortcut(&sc(Modifiers::COMMAND, Key::Z))) {
+                self.undo();
+            }
+        }
     }
 
     fn handle_close(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.modified {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.is_modified()
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_discard = Some(PendingAction::Quit);
         }
@@ -418,6 +528,21 @@ impl LineageApp {
                 .clicked()
             {
                 self.save_as();
+            }
+            ui.separator();
+            if ui
+                .add_enabled(self.history.can_undo(), egui::Button::new("Undo"))
+                .on_hover_text("Undo (Ctrl/Cmd+Z)")
+                .clicked()
+            {
+                self.undo();
+            }
+            if ui
+                .add_enabled(self.history.can_redo(), egui::Button::new("Redo"))
+                .on_hover_text("Redo (Shift+Ctrl/Cmd+Z or Ctrl/Cmd+Y)")
+                .clicked()
+            {
+                self.redo();
             }
             ui.separator();
             if ui
@@ -482,8 +607,19 @@ impl LineageApp {
             return;
         };
 
-        let mut changed = false;
-        if let Some(data) = self.doc.person_data_mut(id) {
+        // Edit a copy so the pre-edit document is still intact when the
+        // first keystroke of a session records its undo step.
+        if let Some(mut data) = self.doc.person(id).map(|p| p.data.clone()) {
+            let mut edited = None;
+            let mut track = |r: &egui::Response, field: TextField| {
+                if r.changed() {
+                    edited = Some(field);
+                }
+                if r.has_focus() {
+                    self.text_focus = Some((id, field));
+                }
+            };
+            let focus_name = std::mem::take(&mut self.focus_name);
             egui::Grid::new("person_fields")
                 .num_columns(2)
                 .spacing([8.0, 6.0])
@@ -492,43 +628,36 @@ impl LineageApp {
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut data.name).desired_width(f32::INFINITY),
                     );
-                    if self.focus_name {
+                    if focus_name {
                         r.request_focus();
-                        self.focus_name = false;
                     }
-                    changed |= r.changed();
+                    track(&r, TextField::Name);
                     ui.end_row();
                     ui.label("Born");
-                    changed |= ui
-                        .add(
-                            egui::TextEdit::singleline(&mut data.birth)
-                                .hint_text("e.g. 1850")
-                                .desired_width(f32::INFINITY),
-                        )
-                        .changed();
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut data.birth)
+                            .hint_text("e.g. 1850")
+                            .desired_width(f32::INFINITY),
+                    );
+                    track(&r, TextField::Birth);
                     ui.end_row();
                     ui.label("Died");
-                    changed |= ui
-                        .add(
-                            egui::TextEdit::singleline(&mut data.death)
-                                .desired_width(f32::INFINITY),
-                        )
-                        .changed();
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut data.death).desired_width(f32::INFINITY),
+                    );
+                    track(&r, TextField::Death);
                     ui.end_row();
                 });
             ui.label("Notes");
-            changed |= ui
-                .add(
-                    egui::TextEdit::multiline(&mut data.notes)
-                        .desired_rows(5)
-                        .desired_width(f32::INFINITY),
-                )
-                .changed();
-        }
-        if changed {
-            self.revision += 1;
-            self.modified = true;
-            self.refresh_search();
+            let r = ui.add(
+                egui::TextEdit::multiline(&mut data.notes)
+                    .desired_rows(5)
+                    .desired_width(f32::INFINITY),
+            );
+            track(&r, TextField::Notes);
+            if let Some(field) = edited {
+                self.edit_text(id, field, data);
+            }
         }
 
         ui.add_space(8.0);
@@ -540,11 +669,11 @@ impl LineageApp {
                 .on_disabled_hover_text("Already has two parents")
                 .clicked()
             {
-                let r = self.doc.add_parent(id, PersonData::named("New parent"));
+                let r = self.mutate(|d| d.add_parent(id, PersonData::named("New parent")));
                 self.apply_add(r);
             }
             if ui.button("+ Add Partner").clicked() {
-                let r = self.doc.add_partner(id, PersonData::named("New partner"));
+                let r = self.mutate(|d| d.add_partner(id, PersonData::named("New partner")));
                 self.apply_add(r);
             }
             if ui
@@ -554,7 +683,7 @@ impl LineageApp {
                 )
                 .clicked()
             {
-                let r = self.doc.add_child(id, PersonData::named("New child"));
+                let r = self.mutate(|d| d.add_child(id, PersonData::named("New child")));
                 self.apply_add(r);
             }
         });
@@ -861,7 +990,7 @@ impl LineageApp {
             let modal = egui::Modal::new(egui::Id::unique("confirm_delete")).show(ctx, |ui| {
                 ui.heading("Delete person?");
                 ui.label(format!(
-                    "Delete “{name}” and all of their relationships? This cannot be undone."
+                    "Delete “{name}” and all of their relationships? You can undo this with Ctrl/Cmd+Z."
                 ));
                 ui.horizontal(|ui| {
                     if ui.button("Delete").clicked() {
@@ -911,8 +1040,8 @@ impl LineageApp {
                     None => false,
                 };
                 if proceed {
-                    // `modified` is cleared only by an actual save or by the
-                    // document being replaced (New / successful Open), so a
+                    // Unsaved changes are cleared only by an actual save or by
+                    // the document being replaced (New / successful Open), so a
                     // cancelled Open dialog keeps the unsaved-changes guard.
                     self.perform(action);
                     if action == PendingAction::Quit {
@@ -944,6 +1073,7 @@ impl eframe::App for LineageApp {
             self.handle_shortcuts(&ctx);
         }
         self.handle_close(&ctx);
+        self.text_focus = None;
 
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(4.0);
@@ -966,6 +1096,11 @@ impl eframe::App for LineageApp {
                 egui::ScrollArea::vertical().show(ui, |ui| self.inspector(ui));
             });
         egui::CentralPanel::no_frame().show(ui, |ui| self.canvas(ui));
+        // Typing session ends once its field loses focus (blur, selecting
+        // another person, clicking elsewhere).
+        if self.text_edit.is_some() && self.text_edit != self.text_focus {
+            self.end_text_edit();
+        }
 
         self.dialogs(&ctx);
         self.update_title(&ctx);
@@ -1024,6 +1159,192 @@ mod tests {
             candidate_label(d.person(b).unwrap()),
             "Link #2 Sam (b. 1900)"
         );
+    }
+
+    fn app_with_person() -> (LineageApp, PersonId) {
+        let mut app = LineageApp::new(None);
+        app.add_unconnected();
+        let id = app.selected.expect("new person is selected");
+        (app, id)
+    }
+
+    fn type_into(app: &mut LineageApp, id: PersonId, field: TextField, text: &str) {
+        for ch in text.chars() {
+            let mut data = app.doc.person(id).unwrap().data.clone();
+            match field {
+                TextField::Name => data.name.push(ch),
+                TextField::Birth => data.birth.push(ch),
+                TextField::Death => data.death.push(ch),
+                TextField::Notes => data.notes.push(ch),
+            }
+            app.edit_text(id, field, data);
+        }
+    }
+
+    fn temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "lineage-undo-{tag}-{}.{FILE_EXTENSION}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn structural_edits_undo_and_redo() {
+        let (mut app, a) = app_with_person();
+        assert!(app.is_modified());
+        app.undo();
+        assert!(app.doc.is_empty());
+        assert_eq!(app.selected, None);
+        assert!(!app.is_modified(), "back at the pristine new document");
+        app.redo();
+        assert!(app.doc.contains(a));
+        assert_eq!(app.selected, Some(a));
+
+        let r = app.mutate(|d| d.add_partner(a, PersonData::named("B")));
+        let b = r.unwrap();
+        app.unlink(a, b, LinkKind::Partner);
+        assert!(!app.doc.are_partners(a, b));
+        app.undo();
+        assert!(app.doc.are_partners(a, b));
+        let c = app
+            .mutate(|d| d.add_person(PersonData::named("C")))
+            .unwrap();
+        assert!(!app.history.can_redo(), "new edit clears redo");
+        app.link_existing(c, a, LinkKind::Child);
+        assert_eq!(app.doc.parents_of(a), vec![c]);
+        app.undo();
+        assert!(app.doc.parents_of(a).is_empty());
+    }
+
+    #[test]
+    fn failed_mutation_records_nothing() {
+        let (mut app, a) = app_with_person();
+        let steps = app.history.undo_len();
+        app.link_existing(a, a, LinkKind::Partner);
+        app.unlink(a, PersonId(42), LinkKind::Parent);
+        assert_eq!(app.history.undo_len(), steps);
+    }
+
+    #[test]
+    fn typing_coalesces_into_one_step_per_field_session() {
+        let (mut app, a) = app_with_person();
+        let after_add = app.history.undo_len();
+        type_into(&mut app, a, TextField::Name, " Smith");
+        assert_eq!(app.history.undo_len(), after_add + 1);
+        type_into(&mut app, a, TextField::Birth, "1900");
+        assert_eq!(app.history.undo_len(), after_add + 2, "new field, new step");
+        app.end_text_edit();
+
+        app.undo();
+        let p = app.doc.person(a).unwrap();
+        assert_eq!(p.data.name, "New person Smith");
+        assert_eq!(p.data.birth, "");
+        app.undo();
+        assert_eq!(app.doc.person(a).unwrap().data.name, "New person");
+        app.redo();
+        app.redo();
+        assert_eq!(app.doc.person(a).unwrap().data.birth, "1900");
+    }
+
+    #[test]
+    fn refocusing_same_field_after_blur_starts_new_step() {
+        let (mut app, a) = app_with_person();
+        type_into(&mut app, a, TextField::Notes, "ab");
+        app.end_text_edit();
+        type_into(&mut app, a, TextField::Notes, "cd");
+        app.end_text_edit();
+        app.undo();
+        assert_eq!(app.doc.person(a).unwrap().data.notes, "ab");
+    }
+
+    #[test]
+    fn undo_while_typing_reverts_whole_session() {
+        let (mut app, a) = app_with_person();
+        type_into(&mut app, a, TextField::Name, "xyz");
+        app.undo();
+        assert_eq!(app.doc.person(a).unwrap().data.name, "New person");
+        assert_eq!(app.text_edit, None);
+    }
+
+    #[test]
+    fn noop_typing_session_is_dropped_and_modified_clears() {
+        let (mut app, a) = app_with_person();
+        app.history.mark_saved();
+        let steps = app.history.undo_len();
+        type_into(&mut app, a, TextField::Name, "x");
+        assert!(app.is_modified());
+        let mut data = app.doc.person(a).unwrap().data.clone();
+        data.name.pop();
+        app.edit_text(a, TextField::Name, data);
+        app.end_text_edit();
+        assert_eq!(app.history.undo_len(), steps);
+        assert!(!app.is_modified());
+    }
+
+    #[test]
+    fn save_clears_modified_and_undo_redo_toggles_it() {
+        let path = temp_path("save");
+        let (mut app, a) = app_with_person();
+        type_into(&mut app, a, TextField::Name, "!");
+        assert!(app.save_to(&path));
+        assert!(!app.is_modified());
+        // Typing after a save mid-session opens a new step and is a change.
+        type_into(&mut app, a, TextField::Name, "?");
+        assert!(app.is_modified());
+        app.undo();
+        assert!(!app.is_modified(), "undo back to the saved state");
+        assert_eq!(app.doc.person(a).unwrap().data.name, "New person!");
+        app.redo();
+        assert!(app.is_modified(), "redo returns the unsaved change");
+        app.undo();
+        app.undo();
+        assert!(app.is_modified(), "undo past the saved state");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn opening_a_document_resets_history() {
+        let path = temp_path("open");
+        let (mut app, _) = app_with_person();
+        assert!(app.save_to(&path));
+        app.add_unconnected();
+        app.open_path(&path);
+        assert!(!app.history.can_undo());
+        assert!(!app.history.can_redo());
+        assert!(!app.is_modified());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn selection_falls_back_when_selected_person_is_undone() {
+        let (mut app, a) = app_with_person();
+        let r = app.mutate(|d| d.add_child(a, PersonData::named("C")));
+        app.apply_add(r);
+        let c = app.selected.unwrap();
+        assert_ne!(c, a);
+        app.undo();
+        assert_eq!(app.selected, Some(a));
+        app.redo();
+        assert_eq!(app.selected, Some(c));
+
+        app.delete(c);
+        assert_eq!(app.selected, None);
+        app.undo();
+        assert_eq!(app.selected, Some(c), "undoing delete reselects");
+        assert!(app.doc.contains(c));
+        app.redo();
+        assert_eq!(app.selected, None);
+        assert!(!app.doc.contains(c));
+    }
+
+    #[test]
+    fn undo_and_redo_without_steps_are_noops() {
+        let mut app = LineageApp::new(None);
+        let rev = app.revision;
+        app.undo();
+        app.redo();
+        assert_eq!(app.revision, rev);
+        assert!(app.doc.is_empty());
     }
 
     #[test]

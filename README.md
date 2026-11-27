@@ -6,7 +6,7 @@ A simple, fast, local-first cross-platform genealogy application for Windows, Li
 
 | Crate | Purpose |
 |---|---|
-| `crates/lineage-core` | Headless domain model (`TreeDocument`), deterministic generational `TreeLayoutEngine`, atomic `.lineage` JSON save/load. No GUI dependencies. |
+| `crates/lineage-core` | Headless domain model (`TreeDocument`), deterministic generational `TreeLayoutEngine`, atomic `.lineage` JSON save/load, GEDCOM 5.5.1 / 7.0 import and export. No GUI dependencies. |
 | `crates/lineage-app` | `eframe`/`egui` desktop binary `lineage`: pan/zoom tree canvas, Fit All, search-and-center, native Open/Save/Save As, inspector. |
 
 ```sh
@@ -45,3 +45,15 @@ Canvas: drag to pan, Ctrl/Cmd+scroll or pinch to zoom, click to select.
 Shortcuts: Ctrl/Cmd+N new, +O open, +S save, Shift+Ctrl/Cmd+S save as, +0 fit all,
 +Z undo, Shift+Ctrl/Cmd+Z or Ctrl/Cmd+Y redo (when no text field is focused; up to
 100 steps, and typing in one inspector field counts as a single step).
+
+GEDCOM: **Import GEDCOM…** replaces the tree with a GEDCOM 5.5.1 or 7.0 file (names,
+birth/death dates, notes including shared `NOTE`/`SNOTE` records, `FAM` partners and
+children). The result is an unsaved tree with a fresh undo history, and any skipped tags or
+relationships appear as warnings in the status bar. Files with ancestry cycles or partners who
+are ancestor and descendant are rejected; a child listed in families with more than two
+parents keeps the first two. **Export GEDCOM…** writes a UTF-8 GEDCOM 5.5.1 copy (`.ged`)
+without changing the current file or its saved state (it refuses to overwrite the open
+`.lineage` file). Children of the same two parents share one `FAM`; a child with only one known
+parent gets a `FAM` of their own (so half-siblings are not shown as full siblings); two co-parents
+who are not partners are marked with the `_NOPARTNER` extension tag so re-importing does not make
+them partners.

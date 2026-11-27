@@ -7,8 +7,8 @@ use eframe::egui::{
     Pos2, Rect, Sense, Stroke, StrokeKind,
 };
 use lineage_core::{
-    History, PersonData, PersonId, Restored, TreeDocument, TreeLayout, TreeLayoutEngine,
-    FILE_EXTENSION, MAX_PARENTS,
+    GedcomImportResult, History, PersonData, PersonId, Restored, TreeDocument, TreeLayout,
+    TreeLayoutEngine, FILE_EXTENSION, GEDCOM_EXTENSION, MAX_PARENTS,
 };
 
 use crate::camera::Camera;
@@ -19,8 +19,12 @@ const FIT_MARGIN: f32 = 40.0;
 enum PendingAction {
     New,
     Open,
+    ImportGedcom,
     Quit,
 }
+
+/// Most import warnings listed in the status-bar hover text.
+const MAX_WARNINGS_SHOWN: usize = 20;
 
 /// Relationship kind for linking an existing person to the selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +86,9 @@ pub struct LineageApp {
     search_index: usize,
 
     status: String,
+    /// Warnings from the last GEDCOM import, shown in the status bar until
+    /// the document is replaced.
+    import_warnings: Vec<String>,
     error: Option<String>,
     confirm_delete: Option<PersonId>,
     confirm_discard: Option<PendingAction>,
@@ -116,6 +123,7 @@ impl LineageApp {
             search_results: Vec::new(),
             search_index: 0,
             status: "Ready".into(),
+            import_warnings: Vec::new(),
             error: None,
             confirm_delete: None,
             confirm_discard: None,
@@ -144,6 +152,7 @@ impl LineageApp {
         self.layout_dirty = true;
         self.fit_requested = true;
         self.confirm_delete = None;
+        self.import_warnings.clear();
         self.refresh_search();
     }
 
@@ -174,6 +183,86 @@ impl LineageApp {
                 self.status = format!("Opened {} ({n} people)", display_file(path));
             }
             Err(e) => self.error = Some(format!("Could not open {}:\n{e}", path.display())),
+        }
+    }
+
+    fn gedcom_dialog(&self) -> rfd::FileDialog {
+        let mut d = rfd::FileDialog::new().add_filter("GEDCOM", &[GEDCOM_EXTENSION, "GED"]);
+        if let Some(dir) = self.path.as_deref().and_then(Path::parent) {
+            d = d.set_directory(dir);
+        }
+        d
+    }
+
+    fn import_dialog(&mut self) {
+        if let Some(path) = self.gedcom_dialog().set_title("Import GEDCOM").pick_file() {
+            self.import_path(&path);
+        }
+    }
+
+    /// Replaces the document with an imported GEDCOM tree. The result has
+    /// no `.lineage` path and a fresh history, and counts as unsaved so the
+    /// user is asked before it is discarded. On failure nothing changes.
+    fn import_path(&mut self, path: &Path) {
+        match lineage_core::load_gedcom_file(path) {
+            Ok(GedcomImportResult {
+                document, warnings, ..
+            }) => {
+                let n = document.len();
+                self.replace_document(document, None);
+                self.history.mark_unsaved();
+                self.import_warnings = warnings.iter().map(ToString::to_string).collect();
+                self.status = format!("Imported {} ({n} people)", display_file(path));
+                if !warnings.is_empty() {
+                    self.status
+                        .push_str(&format!(" with {} warning(s)", warnings.len()));
+                }
+            }
+            Err(e) => self.error = Some(format!("Could not import {}:\n{e}", path.display())),
+        }
+    }
+
+    fn export_dialog(&mut self) {
+        let stem = self
+            .path
+            .as_deref()
+            .and_then(Path::file_stem)
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Family".into());
+        let Some(mut path) = self
+            .gedcom_dialog()
+            .set_title("Export GEDCOM")
+            .set_file_name(format!("{stem}.{GEDCOM_EXTENSION}"))
+            .save_file()
+        else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension(GEDCOM_EXTENSION);
+        }
+        self.export_to(&path);
+    }
+
+    /// Writes the document as GEDCOM. Does not change the document's path
+    /// or its saved state: an export is a copy, not a save.
+    fn export_to(&mut self, path: &Path) -> bool {
+        if self.path.as_deref().is_some_and(|cur| same_file(path, cur)) {
+            self.error = Some(format!(
+                "Could not export {}:\nthat is the open tree's .lineage file. \
+                 Choose a different file name for the GEDCOM copy.",
+                path.display()
+            ));
+            return false;
+        }
+        match lineage_core::save_gedcom_file(&self.doc, path) {
+            Ok(()) => {
+                self.status = format!("Exported {}", display_file(path));
+                true
+            }
+            Err(e) => {
+                self.error = Some(format!("Could not export {}:\n{e}", path.display()));
+                false
+            }
         }
     }
 
@@ -239,6 +328,7 @@ impl LineageApp {
         match action {
             PendingAction::New => self.new_document(),
             PendingAction::Open => self.open_dialog(),
+            PendingAction::ImportGedcom => self.import_dialog(),
             PendingAction::Quit => self.allow_close = true,
         }
     }
@@ -534,6 +624,20 @@ impl LineageApp {
                 .clicked()
             {
                 self.save_as();
+            }
+            if ui
+                .button("Import GEDCOM…")
+                .on_hover_text("Replace this tree with a GEDCOM 5.5.1 / 7.0 file")
+                .clicked()
+            {
+                self.request(PendingAction::ImportGedcom);
+            }
+            if ui
+                .button("Export GEDCOM…")
+                .on_hover_text("Save a copy as GEDCOM 5.5.1 (.ged)")
+                .clicked()
+            {
+                self.export_dialog();
             }
             ui.separator();
             if ui
@@ -1089,6 +1193,16 @@ impl eframe::App for LineageApp {
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(&self.status);
+                if !self.import_warnings.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "⚠ {} import warning(s)",
+                            self.import_warnings.len()
+                        ))
+                        .color(Color32::from_rgb(230, 170, 40)),
+                    )
+                    .on_hover_text(warnings_summary(&self.import_warnings));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.weak("Drag to pan · Ctrl/Cmd+scroll or pinch to zoom");
                 });
@@ -1120,6 +1234,47 @@ fn candidate_label(p: &lineage_core::Person) -> String {
         format!("Link {} {}", p.id, p.display_name())
     } else {
         format!("Link {} {} ({span})", p.id, p.display_name())
+    }
+}
+
+/// Hover text listing import warnings, capped at [`MAX_WARNINGS_SHOWN`].
+fn warnings_summary(warnings: &[String]) -> String {
+    let mut lines: Vec<String> = warnings
+        .iter()
+        .take(MAX_WARNINGS_SHOWN)
+        .map(|w| format!("• {w}"))
+        .collect();
+    if warnings.len() > MAX_WARNINGS_SHOWN {
+        lines.push(format!("…and {} more", warnings.len() - MAX_WARNINGS_SHOWN));
+    }
+    lines.join("\n")
+}
+
+/// Whether `a` and `b` name the same file, comparing canonical paths (a
+/// missing file is resolved through its parent directory) and, where
+/// supported, the files' identity, so links and case-insensitive spellings
+/// are caught too.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    fn normalize(p: &Path) -> Option<PathBuf> {
+        if let Ok(c) = p.canonicalize() {
+            return Some(c);
+        }
+        let dir = match p.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        Some(dir.canonicalize().ok()?.join(p.file_name()?))
+    }
+    match (normalize(a), normalize(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
     }
 }
 
@@ -1435,6 +1590,171 @@ mod tests {
         app.redo();
         assert_eq!(app.revision, rev);
         assert!(app.doc.is_empty());
+    }
+
+    const SAMPLE_GED: &str = "0 HEAD\n1 GEDC\n2 VERS 5.5.1\n1 CHAR UTF-8\n\
+        0 @P1@ INDI\n1 NAME Ada /Lovelace/\n1 SEX F\n0 @P2@ INDI\n1 NAME Byron\n\
+        0 @F1@ FAM\n1 HUSB @P1@\n1 CHIL @P2@\n0 TRLR\n";
+
+    fn write_ged(tag: &str, text: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "lineage-gedcom-{tag}-{}.{GEDCOM_EXTENSION}",
+            std::process::id()
+        ));
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn import_replaces_tree_as_unsaved_with_fresh_history() {
+        let saved = temp_path("import-src");
+        let ged = write_ged("import", SAMPLE_GED);
+        let (mut app, _) = app_with_person();
+        assert!(app.save_to(&saved));
+        app.add_unconnected();
+        assert!(app.history.can_undo());
+
+        app.import_path(&ged);
+        assert_eq!(app.doc.len(), 2);
+        assert_eq!(app.doc.parents_of(PersonId(2)), vec![PersonId(1)]);
+        assert_eq!(app.path, None, "imported tree has no .lineage file yet");
+        assert!(!app.history.can_undo());
+        assert!(!app.history.can_redo());
+        assert!(app.is_modified(), "imported tree must be saved explicitly");
+        assert_eq!(app.selected, None);
+        assert!(app.status.contains("2 people"), "{}", app.status);
+        assert!(app.status.contains("1 warning"), "{}", app.status);
+        assert_eq!(app.import_warnings.len(), 1);
+        assert!(app.import_warnings[0].contains("INDI.SEX"));
+
+        // Edits are undoable, and undoing back to the import stays unsaved.
+        app.add_unconnected();
+        app.undo();
+        assert!(app.is_modified());
+
+        // The unsaved import guards New; New clears the warnings.
+        app.request(PendingAction::New);
+        assert_eq!(app.confirm_discard, Some(PendingAction::New));
+        app.confirm_discard = None;
+        app.perform(PendingAction::New);
+        assert!(app.import_warnings.is_empty());
+        let _ = std::fs::remove_file(&saved);
+        let _ = std::fs::remove_file(&ged);
+    }
+
+    #[test]
+    fn import_request_respects_unsaved_changes_guard() {
+        let (mut app, _) = app_with_person();
+        assert!(app.is_modified());
+        app.request(PendingAction::ImportGedcom);
+        assert_eq!(app.confirm_discard, Some(PendingAction::ImportGedcom));
+        assert_eq!(app.doc.len(), 1, "nothing replaced before confirmation");
+    }
+
+    #[test]
+    fn failed_import_keeps_document_and_history() {
+        let ged = write_ged(
+            "bad",
+            "0 HEAD\n0 @I1@ INDI\n0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I1@\n",
+        );
+        let (mut app, a) = app_with_person();
+        let before = app.doc.clone();
+        app.import_path(&ged);
+        assert!(app.error.as_deref().unwrap().contains("Could not import"));
+        assert_eq!(app.doc, before);
+        assert_eq!(app.selected, Some(a));
+        assert!(app.history.can_undo());
+        let _ = std::fs::remove_file(&ged);
+    }
+
+    #[test]
+    fn export_writes_gedcom_without_touching_saved_state() {
+        let out = std::env::temp_dir().join(format!(
+            "lineage-gedcom-export-{}.{GEDCOM_EXTENSION}",
+            std::process::id()
+        ));
+        let (mut app, a) = app_with_person();
+        let r = app.mutate(|d| d.add_child(a, PersonData::named("Kid")));
+        app.apply_add(r);
+        assert!(app.export_to(&out));
+        assert!(app.is_modified(), "export is not a save");
+        assert_eq!(app.path, None);
+        assert!(app.status.starts_with("Exported"));
+        let back = lineage_core::load_gedcom_file(&out).unwrap();
+        assert_eq!(back.document, app.doc);
+
+        assert!(!app.export_to(Path::new("/definitely/not/here/x.ged")));
+        assert!(app.error.is_some());
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn export_refuses_to_overwrite_the_open_lineage_file() {
+        let dir = tempfile_dir("export-same");
+        let path = dir.join(format!("family.{FILE_EXTENSION}"));
+        let (mut app, _) = app_with_person();
+        assert!(app.save_to(&path));
+        let original = std::fs::read(&path).unwrap();
+
+        let spellings = [
+            path.clone(),
+            dir.join(".").join(format!("family.{FILE_EXTENSION}")),
+            dir.join("sub")
+                .join("..")
+                .join(format!("family.{FILE_EXTENSION}")),
+        ];
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for target in &spellings {
+            app.error = None;
+            assert!(!app.export_to(target), "{}", target.display());
+            assert!(app.error.as_deref().unwrap().contains("open tree"));
+            assert_eq!(std::fs::read(&path).unwrap(), original, "not overwritten");
+        }
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.ged");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(!app.export_to(&link), "symlink to the open file");
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+        assert!(lineage_core::load(&path).is_ok());
+
+        // A different file in the same folder still exports.
+        app.error = None;
+        let other = dir.join(format!("family.{GEDCOM_EXTENSION}"));
+        assert!(app.export_to(&other));
+        assert!(app.error.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_file_handles_missing_and_relative_paths() {
+        let dir = tempfile_dir("same-file");
+        let a = dir.join("a.ged");
+        assert!(
+            same_file(&a, &dir.join(".").join("a.ged")),
+            "neither exists"
+        );
+        assert!(!same_file(&a, &dir.join("b.ged")));
+        std::fs::write(&a, "x").unwrap();
+        assert!(!same_file(&a, &dir.join("b.ged")), "one exists");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tempfile_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lineage-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn warnings_summary_is_capped() {
+        let w: Vec<String> = (0..25).map(|i| format!("w{i}")).collect();
+        let s = warnings_summary(&w);
+        assert_eq!(s.lines().count(), MAX_WARNINGS_SHOWN + 1);
+        assert!(s.ends_with("…and 5 more"));
+        assert_eq!(warnings_summary(&w[..1]), "• w0");
     }
 
     #[test]

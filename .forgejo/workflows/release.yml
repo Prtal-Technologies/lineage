@@ -73,21 +73,35 @@ jobs:
               fi
               ;;
           esac
+          MINGW_GCC="x86_64-w64-mingw32-gcc"
           if [ "$HOST_OS" = "Linux" ]; then
             SUDO=""
             if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
+            if [ "$TARGET" = "x86_64-pc-windows-gnu" ] && ! command -v "$MINGW_GCC" >/dev/null 2>&1; then
+              # Settle mingw-w64 first, so an unavailable cross-compiler skips this
+              # target before any of the unrelated build dependencies are installed.
+              if ! command -v apt-get >/dev/null 2>&1; then
+                skip "$MINGW_GCC not found and apt-get is unavailable to install mingw-w64."
+              fi
+              $SUDO apt-get update
+              if ! apt-cache show gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 >/dev/null 2>&1; then
+                skip "the gcc-mingw-w64-x86-64/g++-mingw-w64-x86-64 packages are not available from this runner's apt sources."
+              fi
+              if ! $SUDO apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64; then
+                skip "installing mingw-w64 (gcc-mingw-w64-x86-64) failed on this runner."
+              fi
+              if ! command -v "$MINGW_GCC" >/dev/null 2>&1; then
+                skip "mingw-w64 is installed but $MINGW_GCC is not on PATH."
+              fi
+              APT_UPDATED=1
+            fi
             PKGS="build-essential pkg-config curl ca-certificates libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev"
-            $SUDO apt-get update
+            if [ -z "${APT_UPDATED:-}" ]; then $SUDO apt-get update; fi
             # shellcheck disable=SC2086
             $SUDO apt-get install -y --no-install-recommends $PKGS
-            if [ "$TARGET" = "x86_64-pc-windows-gnu" ]; then
-              # A missing mingw-w64 is reported by the check below as a skip.
-              $SUDO apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
-                || echo "::warning::Could not install mingw-w64 on this runner."
-            fi
           fi
-          if [ "$TARGET" = "x86_64-pc-windows-gnu" ] && ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
-            skip "x86_64-w64-mingw32-gcc not found on this $HOST_OS runner; install mingw-w64 to build it."
+          if [ "$TARGET" = "x86_64-pc-windows-gnu" ] && ! command -v "$MINGW_GCC" >/dev/null 2>&1; then
+            skip "$MINGW_GCC not found on this $HOST_OS runner; install mingw-w64 to build it."
           fi
           echo "built=true" >> "$GITHUB_OUTPUT"
 
@@ -288,6 +302,20 @@ jobs:
               if not os.path.isfile(os.path.join("dist", filename)):
                   raise FileNotFoundError(f"Expected artifact not found: dist/{filename}")
 
+          # Every archive name the build matrix can produce for this tag. Recovery covers
+          # all of them, so leftovers from an interrupted run are reconciled even for a
+          # target that was skipped this time. The version mirrors the build job's
+          # byte-wise `tr -c 'A-Za-z0-9._-' '-'` sanitization.
+          allowed = set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+          safe_version = "".join(chr(b) if b in allowed else "-" for b in tag.encode("utf-8"))
+          matrix_archives = [
+              f"lineage-{safe_version}-linux-x64.tar.gz",
+              f"lineage-{safe_version}-windows-x64.zip",
+              f"lineage-{safe_version}-macos-arm64.tar.gz",
+              f"lineage-{safe_version}-macos-x64.tar.gz",
+          ]
+          recovery_names = sorted(set(matrix_archives) | set(artifacts))
+
           def staging(name):
               return f".uploading-{name}"
 
@@ -327,12 +355,13 @@ jobs:
           # Only the managed names below (and their .uploading-/.old- variants) are ever
           # touched; unrelated or manually added assets are preserved.
           #
-          # Recovery from an interrupted earlier run: a leftover .old-<name> is the last
+          # Recovery from an interrupted earlier run (for every matrix archive name plus
+          # SHA256SUMS.txt, built this run or not): a leftover .old-<name> is the last
           # confirmed-good copy, so it is restored over/into <name> (any unconfirmed
           # <name> beside it is removed first), and stale .uploading-<name> copies are
           # deleted.
           assets = list_assets()
-          for filename in artifacts:
+          for filename in recovery_names:
               olds = [a for a in assets if a["name"] == backup(filename)]
               if olds:
                   for a in assets:

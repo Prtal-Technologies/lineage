@@ -246,6 +246,14 @@ impl LineageApp {
     /// Writes the document as GEDCOM. Does not change the document's path
     /// or its saved state: an export is a copy, not a save.
     fn export_to(&mut self, path: &Path) -> bool {
+        if self.path.as_deref().is_some_and(|cur| same_file(path, cur)) {
+            self.error = Some(format!(
+                "Could not export {}:\nthat is the open tree's .lineage file. \
+                 Choose a different file name for the GEDCOM copy.",
+                path.display()
+            ));
+            return false;
+        }
         match lineage_core::save_gedcom_file(&self.doc, path) {
             Ok(()) => {
                 self.status = format!("Exported {}", display_file(path));
@@ -1242,6 +1250,34 @@ fn warnings_summary(warnings: &[String]) -> String {
     lines.join("\n")
 }
 
+/// Whether `a` and `b` name the same file, comparing canonical paths (a
+/// missing file is resolved through its parent directory) and, where
+/// supported, the files' identity, so links and case-insensitive spellings
+/// are caught too.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    fn normalize(p: &Path) -> Option<PathBuf> {
+        if let Ok(c) = p.canonicalize() {
+            return Some(c);
+        }
+        let dir = match p.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        Some(dir.canonicalize().ok()?.join(p.file_name()?))
+    }
+    match (normalize(a), normalize(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
 fn display_file(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1650,6 +1686,66 @@ mod tests {
         assert!(!app.export_to(Path::new("/definitely/not/here/x.ged")));
         assert!(app.error.is_some());
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn export_refuses_to_overwrite_the_open_lineage_file() {
+        let dir = tempfile_dir("export-same");
+        let path = dir.join(format!("family.{FILE_EXTENSION}"));
+        let (mut app, _) = app_with_person();
+        assert!(app.save_to(&path));
+        let original = std::fs::read(&path).unwrap();
+
+        let spellings = [
+            path.clone(),
+            dir.join(".").join(format!("family.{FILE_EXTENSION}")),
+            dir.join("sub")
+                .join("..")
+                .join(format!("family.{FILE_EXTENSION}")),
+        ];
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for target in &spellings {
+            app.error = None;
+            assert!(!app.export_to(target), "{}", target.display());
+            assert!(app.error.as_deref().unwrap().contains("open tree"));
+            assert_eq!(std::fs::read(&path).unwrap(), original, "not overwritten");
+        }
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.ged");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(!app.export_to(&link), "symlink to the open file");
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+        assert!(lineage_core::load(&path).is_ok());
+
+        // A different file in the same folder still exports.
+        app.error = None;
+        let other = dir.join(format!("family.{GEDCOM_EXTENSION}"));
+        assert!(app.export_to(&other));
+        assert!(app.error.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_file_handles_missing_and_relative_paths() {
+        let dir = tempfile_dir("same-file");
+        let a = dir.join("a.ged");
+        assert!(
+            same_file(&a, &dir.join(".").join("a.ged")),
+            "neither exists"
+        );
+        assert!(!same_file(&a, &dir.join("b.ged")));
+        std::fs::write(&a, "x").unwrap();
+        assert!(!same_file(&a, &dir.join("b.ged")), "one exists");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tempfile_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lineage-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]

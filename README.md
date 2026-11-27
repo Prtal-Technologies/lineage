@@ -52,4 +52,6 @@ children). The result is an unsaved tree with a fresh undo history, and any skip
 relationships appear as warnings in the status bar. Files with ancestry cycles or partners who
 are ancestor and descendant are rejected; a child listed in families with more than two
 parents keeps the first two. **Export GEDCOM…** writes a UTF-8 GEDCOM 5.5.1 copy (`.ged`)
-without changing the current file or its saved state.
+without changing the current file or its saved state (it refuses to overwrite the open
+`.lineage` file). Each set of parents becomes one `FAM`; two co-parents who are not partners are
+marked with the `_NOPARTNER` extension tag so re-importing does not make them partners.

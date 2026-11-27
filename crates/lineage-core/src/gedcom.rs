@@ -10,9 +10,9 @@
 //! rejected with a [`GedcomError`].
 //!
 //! Export writes UTF-8 GEDCOM 5.5.1 by default (or 7.0 via
-//! [`export_gedcom_as`]). Export then import reproduces the same document:
-//! people keep their ids through `@I<id>@` cross-references and families
-//! are rebuilt exactly.
+//! [`export_gedcom_as`]). Imported people always get fresh sequential ids
+//! in file order (external xrefs are never trusted as ids), so exporting a
+//! gap-free document and importing it again reproduces it exactly.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -23,7 +23,7 @@ use std::path::Path;
 use thiserror::Error;
 
 use crate::file::write_atomic;
-use crate::model::{Person, PersonData, PersonId, TreeDocument, TreeError};
+use crate::model::{PersonData, PersonId, TreeDocument, TreeError};
 
 /// Conventional GEDCOM file extension (without the dot).
 pub const GEDCOM_EXTENSION: &str = "ged";
@@ -31,6 +31,10 @@ pub const GEDCOM_EXTENSION: &str = "ged";
 /// Maximum bytes of text put on one exported line before wrapping with
 /// `CONC` (5.5.1 limits whole lines to 255 characters).
 const MAX_VALUE_BYTES: usize = 200;
+
+/// Extension tag marking an exported family whose two parents are not
+/// partners in Lineage (they share children only).
+const NOT_PARTNERS_TAG: &str = "_NOPARTNER";
 
 /// GEDCOM dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,8 +424,13 @@ impl Importer {
         }
     }
 
-    fn read_indi(&mut self, indi: &Node, notes: &HashMap<String, String>) -> PersonData {
+    fn read_indi(
+        &mut self,
+        indi: &Node,
+        notes: &HashMap<String, String>,
+    ) -> (PersonData, Vec<Membership>) {
         let mut data = PersonData::default();
+        let mut memberships = Vec::new();
         let (mut name_seen, mut birt_seen, mut deat_seen) = (false, false, false);
         let mut note_parts = Vec::new();
         for c in &indi.children {
@@ -476,26 +485,51 @@ impl Importer {
                         self.skip(&format!("INDI.{}", c.tag), gc);
                     }
                 }
-                // Family membership is rebuilt from FAM records.
+                // Reconciled with the FAM records after all are read.
                 "FAMC" | "FAMS" => {
                     for gc in &c.children {
                         self.skip(&format!("INDI.{}", c.tag), gc);
+                    }
+                    match c.pointer() {
+                        Some("@VOID@") => {}
+                        Some(ptr) => memberships.push(Membership {
+                            as_child: c.tag == "FAMC",
+                            family: ptr.to_owned(),
+                            line: c.line,
+                        }),
+                        None => self.warnings.push(GedcomWarning::UnresolvedPointer {
+                            line: c.line,
+                            pointer: c.raw.clone(),
+                        }),
                     }
                 }
                 _ => self.skip("INDI", c),
             }
         }
         data.notes = note_parts.join("\n\n");
-        data
+        (data, memberships)
     }
+}
+
+/// An INDI-side `FAMC`/`FAMS` link to a family.
+struct Membership {
+    as_child: bool,
+    family: String,
+    line: usize,
 }
 
 struct Family {
     line: usize,
+    xref: Option<String>,
     label: String,
     husb: Option<(String, usize)>,
     wife: Option<(String, usize)>,
     chil: Vec<(String, usize)>,
+    /// Exported by Lineage for co-parents who are not partners.
+    not_partners: bool,
+    /// People naming this family in `FAMS` / `FAMC` (resolved ids).
+    fams_members: Vec<(PersonId, usize)>,
+    famc_members: Vec<(PersonId, usize)>,
 }
 
 /// Turns a GEDCOM name ("John /Smith/") into display form ("John Smith").
@@ -504,15 +538,6 @@ fn clean_name(s: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-/// Person id encoded in an exported xref such as `@I42@`.
-fn xref_id(xref: &str) -> Option<u64> {
-    let digits = xref.strip_prefix("@I")?.strip_suffix('@')?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) || digits.starts_with('0') {
-        return None;
-    }
-    digits.parse().ok().filter(|&n| n > 0)
 }
 
 /// Parses GEDCOM text (5.5.1 or 7.0) into a validated document.
@@ -544,7 +569,7 @@ pub fn import_gedcom(text: &str) -> Result<GedcomImportResult, GedcomError> {
         }
     }
 
-    let mut indis: Vec<(Option<String>, PersonData)> = Vec::new();
+    let mut indis: Vec<(Option<String>, PersonData, Vec<Membership>)> = Vec::new();
     let mut families = Vec::new();
     let mut trailer = false;
     for r in records.iter().skip(1) {
@@ -554,8 +579,8 @@ pub fn import_gedcom(text: &str) -> Result<GedcomImportResult, GedcomError> {
         }
         match r.tag.as_str() {
             "INDI" => {
-                let data = imp.read_indi(r, &notes);
-                indis.push((r.xref.clone(), data));
+                let (data, memberships) = imp.read_indi(r, &notes);
+                indis.push((r.xref.clone(), data, memberships));
             }
             "FAM" => families.push(read_fam(&mut imp, r)),
             "NOTE" | "SNOTE" => {
@@ -574,27 +599,39 @@ pub fn import_gedcom(text: &str) -> Result<GedcomImportResult, GedcomError> {
         imp.warnings.push(GedcomWarning::MissingTrailer);
     }
 
-    // Keep ids from Lineage's own exports (@I<id>@); otherwise number
-    // people in file order.
-    let exported_ids: Option<Vec<u64>> = indis
-        .iter()
-        .map(|(x, _)| x.as_deref().and_then(xref_id))
-        .collect();
-    let ids: Vec<u64> = match exported_ids {
-        Some(v) if v.iter().collect::<HashSet<_>>().len() == v.len() => v,
-        _ => (1..=indis.len() as u64).collect(),
-    };
+    // Fresh sequential ids in file order. External xrefs (even ones that
+    // look like Lineage's own `@I<id>@`) are never used as ids, so an
+    // imported file can never exhaust or skew the id space.
+    let mut doc = TreeDocument::new();
     let mut by_xref: HashMap<String, PersonId> = HashMap::new();
-    let mut people = Vec::with_capacity(indis.len());
-    for ((xref, data), id) in indis.into_iter().zip(ids) {
-        let id = PersonId(id);
+    let mut all_memberships = Vec::new();
+    for (xref, data, memberships) in indis {
+        let id = doc.add_person(data).map_err(|e| GedcomError::InvalidTree {
+            line: 0,
+            reason: e.to_string(),
+        })?;
         if let Some(x) = xref {
             by_xref.insert(x, id);
         }
-        people.push(Person { id, data });
+        all_memberships.extend(memberships.into_iter().map(|m| (id, m)));
     }
-    let mut doc = TreeDocument::from_parts(0, people, Vec::new(), Vec::new())
-        .map_err(|reason| GedcomError::InvalidTree { line: 0, reason })?;
+
+    // Reconcile INDI-side FAMC/FAMS with the FAM records.
+    let fam_index: HashMap<String, usize> = families
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| f.xref.clone().map(|x| (x, i)))
+        .collect();
+    for (id, m) in all_memberships {
+        match fam_index.get(&m.family) {
+            Some(&i) if m.as_child => families[i].famc_members.push((id, m.line)),
+            Some(&i) => families[i].fams_members.push((id, m.line)),
+            None => imp.warnings.push(GedcomWarning::UnresolvedPointer {
+                line: m.line,
+                pointer: m.family,
+            }),
+        }
+    }
 
     for fam in &families {
         link_family(&mut imp, &mut doc, &by_xref, fam)?;
@@ -610,10 +647,14 @@ pub fn import_gedcom(text: &str) -> Result<GedcomImportResult, GedcomError> {
 fn read_fam(imp: &mut Importer, fam: &Node) -> Family {
     let mut f = Family {
         line: fam.line,
+        xref: fam.xref.clone(),
         label: fam.xref.clone().unwrap_or_else(|| "family".into()),
         husb: None,
         wife: None,
         chil: Vec::new(),
+        not_partners: false,
+        fams_members: Vec::new(),
+        famc_members: Vec::new(),
     };
     for c in &fam.children {
         match c.tag.as_str() {
@@ -649,6 +690,7 @@ fn read_fam(imp: &mut Importer, fam: &Node) -> Family {
                     *slot = Some(entry);
                 }
             }
+            NOT_PARTNERS_TAG => f.not_partners = true,
             _ => imp.skip("FAM", c),
         }
     }
@@ -671,8 +713,28 @@ fn link_family(
         }
         id
     };
-    let husb = fam.husb.as_ref().and_then(|p| resolve(imp, p));
-    let wife = fam.wife.as_ref().and_then(|p| resolve(imp, p));
+    let mut husb = fam.husb.as_ref().and_then(|p| resolve(imp, p));
+    let mut wife = fam.wife.as_ref().and_then(|p| resolve(imp, p));
+    // Partners named only by an INDI's FAMS fill the family's empty slots.
+    for &(p, line) in &fam.fams_members {
+        if husb == Some(p) || wife == Some(p) {
+            continue;
+        }
+        if husb.is_none() {
+            husb = Some(p);
+        } else if wife.is_none() {
+            wife = Some(p);
+        } else {
+            imp.warnings.push(GedcomWarning::SkippedLink {
+                line,
+                reason: format!(
+                    "{}: {} is listed as a partner (FAMS) but the family already has two",
+                    fam.label,
+                    display(doc, p)
+                ),
+            });
+        }
+    }
     let mut parents: Vec<PersonId> = Vec::new();
     for p in [husb, wife].into_iter().flatten() {
         if !parents.contains(&p) {
@@ -681,7 +743,7 @@ fn link_family(
     }
     let invalid = |line: usize, reason: String| GedcomError::InvalidTree { line, reason };
 
-    if let (Some(h), Some(w)) = (husb, wife) {
+    if let (Some(h), Some(w), false) = (husb, wife, fam.not_partners) {
         match doc.link_partners(h, w) {
             Ok(()) | Err(TreeError::DuplicateLink) => {}
             Err(TreeError::PartnerIsRelative) => {
@@ -702,10 +764,19 @@ fn link_family(
         }
     }
 
+    // Children from CHIL, then any only named by an INDI's FAMC.
+    let mut children: Vec<(PersonId, usize)> = Vec::new();
     for c in &fam.chil {
-        let Some(child) = resolve(imp, c) else {
-            continue;
-        };
+        if let Some(id) = resolve(imp, c) {
+            children.push((id, c.1));
+        }
+    }
+    children.extend(fam.famc_members.iter().copied());
+    let mut seen = HashSet::new();
+    children.retain(|(id, _)| seen.insert(*id));
+
+    for c in &children {
+        let child = c.0;
         for &parent in &parents {
             let result = doc.link_parent(parent, child);
             let what = format!(
@@ -880,25 +951,22 @@ pub fn export_gedcom(doc: &TreeDocument) -> String {
 /// Serialises `doc` as UTF-8 GEDCOM of the given version. Output is
 /// deterministic.
 pub fn export_gedcom_as(doc: &TreeDocument, version: GedcomVersion) -> String {
-    // Family key: (first parent, partner). A partner pair forms one family
-    // holding their joint children; any other parent gets a one-parent
-    // family, so non-partner co-parents are not turned into partners.
+    // One family per complete parent set: (lower id, other parent). Every
+    // partner pair has a family, even without children. A two-parent set
+    // whose parents are not partners is marked with NOT_PARTNERS_TAG so
+    // importing it does not invent a partnership.
     let mut fams: BTreeMap<(PersonId, Option<PersonId>), Vec<PersonId>> = BTreeMap::new();
     for (a, b) in doc.partner_links() {
         fams.entry((a, Some(b))).or_default();
     }
     for child in doc.person_ids() {
-        match doc.parents_of(child).as_slice() {
-            [] => {}
-            [a, b] if doc.are_partners(*a, *b) => {
-                fams.entry((*a, Some(*b))).or_default().push(child)
-            }
-            ps => {
-                for p in ps {
-                    fams.entry((*p, None)).or_default().push(child);
-                }
-            }
-        }
+        let key = match doc.parents_of(child).as_slice() {
+            [] => continue,
+            [a] => (*a, None),
+            // At most MAX_PARENTS (2) parents, ascending by id.
+            [a, b, ..] => (*a, Some(*b)),
+        };
+        fams.entry(key).or_default().push(child);
     }
     let mut famc: BTreeMap<PersonId, Vec<usize>> = BTreeMap::new();
     let mut fams_of: BTreeMap<PersonId, Vec<usize>> = BTreeMap::new();
@@ -959,6 +1027,9 @@ pub fn export_gedcom_as(doc: &TreeDocument, version: GedcomVersion) -> String {
         w.line(1, None, "HUSB", &format!("@I{}@", a.0));
         if let Some(b) = b {
             w.line(1, None, "WIFE", &format!("@I{}@", b.0));
+        }
+        if b.is_some_and(|b| !doc.are_partners(*a, b)) {
+            w.line(1, None, NOT_PARTNERS_TAG, "Y");
         }
         for c in children {
             w.line(1, None, "CHIL", &format!("@I{}@", c.0));
@@ -1080,10 +1151,11 @@ mod tests {
             assert!(line.len() <= 255, "line too long: {line}");
             assert!(!line.ends_with(' '), "trailing space: {line:?}");
         }
-        // Non-partner co-parents get one-parent families, not a couple.
-        let solo_fams = ged.matches("1 HUSB @I5@\n").count();
-        assert_eq!(solo_fams, 1);
-        assert!(!ged.contains("1 HUSB @I5@\n1 WIFE @I7@"));
+        // One family per parent set: Solo alone (Kid of solo), and Solo
+        // with X (Shared kid), marked as not partners.
+        assert!(ged.contains("0 @F3@ FAM\n1 HUSB @I5@\n1 CHIL @I6@\n0 @F4@ FAM\n"));
+        assert!(ged.contains("0 @F4@ FAM\n1 HUSB @I5@\n1 WIFE @I7@\n1 _NOPARTNER Y\n1 CHIL @I8@\n"));
+        assert!(ged.contains("0 @I8@ INDI\n1 NAME Shared /kid/\n1 FAMC @F4@\n"));
     }
 
     #[test]
@@ -1315,8 +1387,8 @@ mod tests {
         assert_eq!(skipped, 2, "{:?}", r.warnings);
         assert_eq!(
             r.warnings.len(),
-            4,
-            "duplicate CHIL warns again: {:?}",
+            2,
+            "duplicate CHIL is deduplicated: {:?}",
             r.warnings
         );
     }
@@ -1329,6 +1401,96 @@ mod tests {
         let r = import(&ged);
         assert_eq!(r.warnings, vec![]);
         assert_eq!(r.document.partner_links().count(), 1);
+    }
+
+    #[test]
+    fn external_xref_numbers_are_never_used_as_ids() {
+        let ged = format!(
+            "{HEAD551}0 @I18446744073709551615@ INDI\n1 NAME Max\n0 @I7@ INDI\n1 NAME Seven\n\
+             0 @F1@ FAM\n1 HUSB @I18446744073709551615@\n1 CHIL @I7@\n0 TRLR\n"
+        );
+        let mut d = import(&ged).document;
+        assert_eq!(
+            d.person_ids().collect::<Vec<_>>(),
+            vec![PersonId(1), PersonId(2)]
+        );
+        assert_eq!(names(&d), ["Max", "Seven"]);
+        assert_eq!(d.parents_of(PersonId(2)), vec![PersonId(1)]);
+        assert_eq!(d.add_person(PersonData::named("next")), Ok(PersonId(3)));
+    }
+
+    #[test]
+    fn export_groups_families_by_complete_parent_set() {
+        let mut d = TreeDocument::new();
+        let a = d.add_person(PersonData::named("A")).unwrap();
+        let b = d.add_partner(a, PersonData::named("B")).unwrap();
+        let c = d.add_person(PersonData::named("C")).unwrap();
+        let ab = d
+            .add_child_with(a, Some(b), PersonData::named("AB"))
+            .unwrap();
+        let ac = d
+            .add_child_with(a, Some(c), PersonData::named("AC"))
+            .unwrap();
+        let a_only = d
+            .add_child_with(a, None, PersonData::named("A only"))
+            .unwrap();
+        let ac2 = d
+            .add_child_with(c, Some(a), PersonData::named("AC2"))
+            .unwrap();
+        let ged = export_gedcom(&d);
+        assert!(ged.contains("0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I6@\n"));
+        assert!(ged.contains(&format!(
+            "0 @F2@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n1 CHIL @I{}@\n0 @F3@",
+            ab.0
+        )));
+        assert!(ged.contains(&format!(
+            "0 @F3@ FAM\n1 HUSB @I1@\n1 WIFE @I3@\n1 _NOPARTNER Y\n1 CHIL @I{}@\n1 CHIL @I{}@\n",
+            ac.0, ac2.0
+        )));
+        assert_eq!(ged.matches(" FAM\n").count(), 3);
+        let back = import(&ged);
+        assert_eq!(back.warnings, vec![]);
+        assert_eq!(back.document, d);
+        assert!(!back.document.are_partners(a, c));
+        assert_eq!(back.document.parents_of(a_only), vec![a]);
+
+        // Without the marker, a FAM with two parents is a partnership.
+        let plain = ged.replace("1 _NOPARTNER Y\n", "");
+        assert!(import(&plain).document.are_partners(a, c));
+    }
+
+    #[test]
+    fn famc_and_fams_are_reconciled_with_fam_records() {
+        let ged = format!(
+            "{HEAD551}0 @I1@ INDI\n1 FAMS @F1@\n0 @I2@ INDI\n1 FAMS @F1@\n\
+             0 @I3@ INDI\n1 FAMC @F1@\n1 FAMC @F9@\n0 @I4@ INDI\n1 FAMS @F1@\n\
+             0 @F1@ FAM\n1 HUSB @I1@\n0 TRLR\n"
+        );
+        let r = import(&ged);
+        let d = &r.document;
+        assert!(d.are_partners(PersonId(1), PersonId(2)), "FAMS fills WIFE");
+        assert_eq!(
+            d.parents_of(PersonId(3)),
+            vec![PersonId(1), PersonId(2)],
+            "FAMC adds the child"
+        );
+        assert!(d.partners_of(PersonId(4)).is_empty());
+        assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
+        assert_eq!(
+            r.warnings[0],
+            GedcomWarning::UnresolvedPointer {
+                line: 11,
+                pointer: "@F9@".into()
+            }
+        );
+        assert!(matches!(
+            &r.warnings[1],
+            GedcomWarning::SkippedLink { line: 13, reason } if reason.contains("FAMS")
+        ));
+
+        // Consistent FAMC/FAMS (as Lineage exports them) add nothing extra.
+        let d = sample();
+        assert_eq!(import(&export_gedcom(&d)).document, d);
     }
 
     #[test]

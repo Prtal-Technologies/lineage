@@ -300,29 +300,36 @@ jobs:
 
           # Only the managed names below (and their .uploading-/.old- variants) are ever
           # touched; unrelated or manually added assets are preserved.
+          #
+          # Recovery from an interrupted earlier run: a leftover .old-<name> is the last
+          # confirmed-good copy, so it is restored over/into <name> (any unconfirmed
+          # <name> beside it is removed first), and stale .uploading-<name> copies are
+          # deleted.
           assets = list_assets()
-          names = {a["name"] for a in assets}
-          for a in assets:
-              for filename in artifacts:
+          for filename in artifacts:
+              olds = [a for a in assets if a["name"] == backup(filename)]
+              if olds:
+                  for a in assets:
+                      if a["name"] == filename:
+                          print(f"Removing unconfirmed {filename} (id={a['id']}) in favour of {backup(filename)}")
+                          delete_asset(a["id"])
+                  keep, extra = olds[0], olds[1:]
+                  print(f"Restoring {backup(filename)} -> {filename} (id={keep['id']})")
+                  rename_asset(keep["id"], filename)
+                  for a in extra:
+                      delete_asset(a["id"])
+              for a in assets:
                   if a["name"] == staging(filename):
                       print(f"Removing stale staging asset {a['name']} (id={a['id']})")
                       delete_asset(a["id"])
-                  elif a["name"] == backup(filename):
-                      if filename in names:
-                          print(f"Removing stale backup asset {a['name']} (id={a['id']})")
-                          delete_asset(a["id"])
-                      else:
-                          print(f"Restoring stale backup {a['name']} -> {filename} (id={a['id']})")
-                          rename_asset(a["id"], filename)
-                          names.add(filename)
 
           def cleanup_staged(staged):
               for filename, asset_id in staged.items():
                   try:
                       delete_asset(asset_id)
-                      print(f"Cleaned up {staging(filename)} (id={asset_id})", file=sys.stderr)
+                      print(f"Removed staged/promoted copy of {filename} (id={asset_id})", file=sys.stderr)
                   except Exception as cleanup_error:  # keep cleaning the rest
-                      print(f"Could not clean up {staging(filename)} (id={asset_id}): {cleanup_error}", file=sys.stderr)
+                      print(f"Could not remove staged copy of {filename} (id={asset_id}): {cleanup_error}", file=sys.stderr)
 
           # Phase 1: upload every managed asset under its staging name. On any failure,
           # remove what was staged and abort before canonical assets or notes change.
@@ -337,39 +344,49 @@ jobs:
               cleanup_staged(staged)
               raise
 
-          # Phase 2: promote. Each old canonical asset is renamed to .old-<name> first so
-          # it can be restored if the rename of the staged copy fails.
-          pending = dict(staged)
+          # Phases 2+3 form one transaction: back up every existing canonical asset as
+          # .old-<name>, promote every staged asset to <name>, then publish the final
+          # notes. Any error rolls the whole set back; backups are only deleted once the
+          # final release PATCH has succeeded.
+          backups = []  # (asset_id, filename) renamed to .old-<name>
+          promoted = []
           try:
+              current = list_assets()
               for filename in artifacts:
-                  current = [a for a in list_assets() if a["name"] == filename]
                   for a in current:
-                      rename_asset(a["id"], backup(filename))
-                  try:
-                      promoted = rename_asset(staged[filename], filename)
-                  except Exception:
-                      for a in current:
-                          try:
-                              rename_asset(a["id"], filename)
-                              print(f"Restored {filename} (id={a['id']})", file=sys.stderr)
-                          except Exception as restore_error:
-                              print(f"Could not restore {filename} (id={a['id']}) from {backup(filename)}: {restore_error}", file=sys.stderr)
-                      raise
-                  del pending[filename]
-                  for a in current:
-                      delete_asset(a["id"])
-                  print(f"Promoted {filename} -> asset id={promoted['id']} ({promoted.get('browser_download_url', '')})")
+                      if a["name"] == filename:
+                          rename_asset(a["id"], backup(filename))
+                          backups.append((a["id"], filename))
+                          print(f"Backed up {filename} -> {backup(filename)} (id={a['id']})")
+              for filename in artifacts:
+                  rename_asset(staged[filename], filename)
+                  promoted.append(filename)
+                  print(f"Promoted {staging(filename)} -> {filename} (id={staged[filename]})")
+              send_json("PATCH", f"{api_base}/releases/{release_id}", {
+                  "name": release_name,
+                  "body": release_notes,
+                  "draft": False,
+                  "prerelease": is_prerelease,
+              })
           except Exception:
-              print("Promotion failed; release notes were not updated.", file=sys.stderr)
-              cleanup_staged(pending)
+              print("Promotion/publish failed; rolling back all managed assets.", file=sys.stderr)
+              # Removing every staged id also removes any copy already promoted to <name>,
+              # which frees the canonical names for the backups.
+              cleanup_staged(staged)
+              for asset_id, filename in backups:
+                  try:
+                      rename_asset(asset_id, filename)
+                      print(f"Restored {backup(filename)} -> {filename} (id={asset_id})", file=sys.stderr)
+                  except Exception as restore_error:
+                      print(f"Could not restore {backup(filename)} (id={asset_id}); the next run will restore it: {restore_error}", file=sys.stderr)
               raise
 
-          # Phase 3: only now publish the final notes/checksums and clear draft.
-          send_json("PATCH", f"{api_base}/releases/{release_id}", {
-              "name": release_name,
-              "body": release_notes,
-              "draft": False,
-              "prerelease": is_prerelease,
-          })
           print(f"Published release id={release_id} for tag {tag}")
+          for asset_id, filename in backups:
+              try:
+                  delete_asset(asset_id)
+                  print(f"Deleted backup {backup(filename)} (id={asset_id})")
+              except Exception as cleanup_error:
+                  # Release is already published; a leftover backup is reconciled next run.
+                  print(f"Warning: could not delete backup {backup(filename)} (id={asset_id}): {cleanup_error}", file=sys.stderr)
           PY

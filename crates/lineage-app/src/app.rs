@@ -226,6 +226,8 @@ impl LineageApp {
 
     /// Runs `action` now, or asks to discard unsaved changes first.
     fn request(&mut self, action: PendingAction) {
+        // Flush a no-op typing session first so it can't fake unsaved changes.
+        self.end_text_edit();
         if self.is_modified() {
             self.confirm_discard = Some(action);
         } else {
@@ -492,8 +494,12 @@ impl LineageApp {
     }
 
     fn handle_close(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.is_modified()
-        {
+        if !ctx.input(|i| i.viewport().close_requested()) || self.allow_close {
+            return;
+        }
+        // Flush a no-op typing session first so it can't fake unsaved changes.
+        self.end_text_edit();
+        if self.is_modified() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_discard = Some(PendingAction::Quit);
         }
@@ -1300,6 +1306,90 @@ mod tests {
         app.undo();
         assert!(app.is_modified(), "undo past the saved state");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Type a char into a focused field and erase it, without blurring.
+    fn noop_typing_still_focused(app: &mut LineageApp, id: PersonId) {
+        type_into(app, id, TextField::Name, "x");
+        let mut data = app.doc.person(id).unwrap().data.clone();
+        data.name.pop();
+        app.edit_text(id, TextField::Name, data);
+        assert!(app.text_edit.is_some(), "session still open");
+    }
+
+    #[test]
+    fn new_after_noop_typing_does_not_prompt_discard() {
+        let path = temp_path("new-noop");
+        let (mut app, a) = app_with_person();
+        assert!(app.save_to(&path));
+        noop_typing_still_focused(&mut app, a);
+        app.request(PendingAction::New);
+        assert_eq!(app.confirm_discard, None);
+        assert!(app.doc.is_empty(), "New ran without a prompt");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn real_typing_still_prompts_discard() {
+        let path = temp_path("new-real");
+        let (mut app, a) = app_with_person();
+        assert!(app.save_to(&path));
+        type_into(&mut app, a, TextField::Name, "x");
+        app.request(PendingAction::Quit);
+        assert_eq!(app.confirm_discard, Some(PendingAction::Quit));
+        assert!(!app.allow_close);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Runs one egui frame in which the window close button was pressed.
+    fn request_close(app: &mut LineageApp) {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let mut out = ctx.run_ui(input, |_| app.handle_close(&ctx));
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn close_after_noop_typing_does_not_prompt_discard() {
+        let path = temp_path("close-noop");
+        let (mut app, a) = app_with_person();
+        assert!(app.save_to(&path));
+        noop_typing_still_focused(&mut app, a);
+        request_close(&mut app);
+        assert_eq!(app.confirm_discard, None);
+        assert_eq!(app.text_edit, None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn close_after_real_typing_prompts_discard() {
+        let path = temp_path("close-real");
+        let (mut app, a) = app_with_person();
+        assert!(app.save_to(&path));
+        type_into(&mut app, a, TextField::Name, "x");
+        request_close(&mut app);
+        assert_eq!(app.confirm_discard, Some(PendingAction::Quit));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn noop_typing_after_undo_keeps_redo() {
+        let (mut app, a) = app_with_person();
+        type_into(&mut app, a, TextField::Birth, "1900");
+        app.end_text_edit();
+        app.undo();
+        assert!(app.history.can_redo());
+        noop_typing_still_focused(&mut app, a);
+        app.end_text_edit();
+        assert!(app.history.can_redo(), "no-op session preserved redo");
+        app.redo();
+        assert_eq!(app.doc.person(a).unwrap().data.birth, "1900");
     }
 
     #[test]

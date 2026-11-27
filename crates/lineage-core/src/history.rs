@@ -25,6 +25,14 @@ struct Entry {
     generation: u64,
 }
 
+/// What the most recent [`History::record`] discarded, kept so that
+/// [`History::drop_last_if_unchanged`] can put it back.
+#[derive(Debug, Clone, Default)]
+struct Discarded {
+    redo: Vec<Entry>,
+    evicted: Option<Entry>,
+}
+
 /// Result of an undo or redo: the document to show and the selection to use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Restored {
@@ -44,6 +52,9 @@ pub struct History {
     next_generation: u64,
     /// Generation that was last saved (or opened). `None` = never matches.
     saved_generation: Option<u64>,
+    /// Set by `record` while its step is still the newest one; cleared by
+    /// undo/redo. Lets a no-op step be withdrawn without losing anything.
+    last_discarded: Option<Discarded>,
 }
 
 impl Default for History {
@@ -63,6 +74,7 @@ impl History {
             generation: 0,
             next_generation: 1,
             saved_generation: Some(0),
+            last_discarded: None,
         }
     }
 
@@ -110,39 +122,52 @@ impl History {
 
     /// Records that the document is about to change (or just changed) away
     /// from `before`, which was shown with `selection`. Clears redo and drops
-    /// the oldest step when over capacity.
+    /// the oldest step when over capacity; both are remembered until the next
+    /// history operation so [`Self::drop_last_if_unchanged`] can restore them.
     pub fn record(&mut self, before: TreeDocument, selection: Option<PersonId>) {
-        self.redo.clear();
+        let redo = std::mem::take(&mut self.redo);
         self.undo.push_back(Entry {
             doc: before,
             selection,
             generation: self.generation,
         });
-        while self.undo.len() > self.capacity {
-            self.undo.pop_front();
-        }
+        // Capacity is at least 1 and the bound holds before each push, so at
+        // most one entry is evicted here.
+        let evicted = if self.undo.len() > self.capacity {
+            self.undo.pop_front()
+        } else {
+            None
+        };
+        self.last_discarded = Some(Discarded { redo, evicted });
         self.generation = self.fresh_generation();
     }
 
     /// Removes the most recent step if `current` is identical to the state
     /// it would restore — e.g. a text edit that was typed and then erased.
-    /// The generation reverts too, so the modified flag is accurate again.
+    /// Only applies while that step is the one most recently recorded (no
+    /// undo/redo since). The generation reverts, and the redo steps and any
+    /// oldest step that recording discarded are restored, so withdrawing the
+    /// step leaves the history exactly as it was before it was recorded.
     /// Returns true if a step was dropped.
     pub fn drop_last_if_unchanged(&mut self, current: &TreeDocument) -> bool {
-        match self.undo.back() {
-            Some(e) if self.redo.is_empty() && e.doc == *current => {
-                let e = self.undo.pop_back().expect("checked non-empty");
-                self.generation = e.generation;
-                true
-            }
-            _ => false,
+        if self.last_discarded.is_none() || self.undo.back().is_none_or(|e| e.doc != *current) {
+            return false;
         }
+        let discarded = self.last_discarded.take().expect("checked above");
+        let e = self.undo.pop_back().expect("checked above");
+        self.generation = e.generation;
+        if let Some(old) = discarded.evicted {
+            self.undo.push_front(old);
+        }
+        self.redo = discarded.redo;
+        true
     }
 
     /// Steps back. `current`/`selection` describe the state being left so it
     /// can be redone. Returns `None` when there is nothing to undo.
     pub fn undo(&mut self, current: TreeDocument, selection: Option<PersonId>) -> Option<Restored> {
         let entry = self.undo.pop_back()?;
+        self.last_discarded = None;
         self.redo.push(Entry {
             doc: current,
             selection,
@@ -155,6 +180,7 @@ impl History {
     /// nothing to redo.
     pub fn redo(&mut self, current: TreeDocument, selection: Option<PersonId>) -> Option<Restored> {
         let entry = self.redo.pop()?;
+        self.last_discarded = None;
         self.undo.push_back(Entry {
             doc: current,
             selection,
@@ -467,6 +493,82 @@ mod tests {
         assert!(h.drop_last_if_unchanged(&doc));
         assert!(!h.is_modified());
         assert_eq!(h.undo_len(), 1);
+    }
+
+    #[test]
+    fn dropping_noop_step_restores_redo() {
+        let mut h = History::default();
+        let mut doc = TreeDocument::new();
+        let mut sel = None;
+        let a = edit(&mut h, &mut doc, sel, |d| {
+            d.add_person(PersonData::named("A"))
+        })
+        .unwrap();
+        edit(&mut h, &mut doc, sel, |d| {
+            d.add_person(PersonData::named("B"))
+        })
+        .unwrap();
+        let with_b = doc.clone();
+        assert!(undo(&mut h, &mut doc, &mut sel));
+        assert_eq!(h.redo_len(), 1);
+        // Undo, then type a char and erase it before blurring.
+        h.record(doc.clone(), Some(a));
+        assert!(!h.can_redo());
+        doc.person_data_mut(a).unwrap().name.push('x');
+        doc.person_data_mut(a).unwrap().name.pop();
+        assert!(h.drop_last_if_unchanged(&doc));
+        assert_eq!(h.redo_len(), 1, "redo survives a no-op session");
+        assert_eq!(h.undo_len(), 1);
+        assert!(redo(&mut h, &mut doc, &mut sel));
+        assert_eq!(doc, with_b);
+    }
+
+    #[test]
+    fn dropping_noop_step_restores_evicted_oldest_step() {
+        let mut h = History::new(2);
+        let mut doc = TreeDocument::new();
+        let mut sel = None;
+        let start = doc.clone();
+        let a = edit(&mut h, &mut doc, sel, |d| {
+            d.add_person(PersonData::named("A"))
+        })
+        .unwrap();
+        edit(&mut h, &mut doc, sel, |d| {
+            d.add_person(PersonData::named("B"))
+        })
+        .unwrap();
+        assert_eq!(h.undo_len(), 2);
+        h.record(doc.clone(), Some(a));
+        assert_eq!(h.undo_len(), 2, "full: the oldest step was evicted");
+        assert!(h.drop_last_if_unchanged(&doc));
+        assert_eq!(h.undo_len(), 2);
+        while undo(&mut h, &mut doc, &mut sel) {}
+        assert_eq!(doc, start, "evicted step was restored");
+        assert!(!h.is_modified());
+    }
+
+    #[test]
+    fn drop_last_only_applies_to_the_newest_recorded_step() {
+        let mut h = History::default();
+        let mut doc = TreeDocument::new();
+        let mut sel = None;
+        edit(&mut h, &mut doc, sel, |d| {
+            d.add_person(PersonData::named("A"))
+        })
+        .unwrap();
+        edit(&mut h, &mut doc, sel, |d| {
+            d.add_person(PersonData::named("B"))
+        })
+        .unwrap();
+        assert!(undo(&mut h, &mut doc, &mut sel));
+        assert!(undo(&mut h, &mut doc, &mut sel));
+        assert!(redo(&mut h, &mut doc, &mut sel));
+        // Top undo entry's doc differs from current anyway, but even after an
+        // undo/redo the stash is gone, so nothing is ever dropped.
+        let top = doc.clone();
+        assert!(!h.drop_last_if_unchanged(&top));
+        assert_eq!(h.undo_len(), 1);
+        assert_eq!(h.redo_len(), 1);
     }
 
     #[test]

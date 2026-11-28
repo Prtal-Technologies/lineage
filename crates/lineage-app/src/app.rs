@@ -11,12 +11,13 @@ use eframe::egui::{
     Pos2, Rect, Sense, Stroke, StrokeKind,
 };
 use lineage_core::{
-    card, find_relationships, normalize_date, normalize_place, prune_collapsed,
-    scan_duplicates_with, suggest_dates, suggest_places, BranchFocus, CardText, Confidence,
-    DuplicateCandidate, DuplicateScan, ExportFormat, GedcomImportResult, History, MarriageData,
-    NamePart, PersonData, PersonId, PlaceSource, RelationshipPath, RelationshipSummary, Restored,
-    ScanOptions, TreeDocument, TreeError, TreeLayout, TreeLayoutEngine, TreeView,
-    DEFAULT_CANDIDATE_LIMIT, FILE_EXTENSION, GEDCOM_EXTENSION, MAX_PARENTS, MAX_RELATIONSHIP_PATHS,
+    card, find_relationships, modules::dynasty, normalize_date, normalize_place, prune_collapsed,
+    scan_duplicates_with, suggest_dates, suggest_places, BranchFocus, CardFeatures, CardText,
+    Confidence, DuplicateCandidate, DuplicateScan, ExportFormat, ExportOptions, GedcomImportResult,
+    History, MarriageData, ModuleRegistry, ModuleSet, NamePart, PersonData, PersonId, PlaceSource,
+    RelationshipPath, RelationshipSummary, Restored, ScanOptions, TreeDocument, TreeError,
+    TreeLayout, TreeLayoutEngine, TreeView, DEFAULT_CANDIDATE_LIMIT, FILE_EXTENSION,
+    GEDCOM_EXTENSION, MAX_PARENTS, MAX_RELATIONSHIP_PATHS,
 };
 
 use crate::camera::Camera;
@@ -180,6 +181,9 @@ impl TextField {
 pub const AUTO_FORMAT_PLACES_KEY: &str = "lineage.auto_format_places";
 /// Storage key of the "show minimap" setting.
 pub const MINIMAP_KEY: &str = "lineage.show_minimap";
+/// Storage key of the enabled optional modules: their ids, comma
+/// separated (module ids never contain commas).
+pub const MODULES_KEY: &str = "lineage.enabled_modules";
 
 /// Most suggestions shown below a place field.
 const PLACE_SUGGESTION_LIMIT: usize = 8;
@@ -274,10 +278,29 @@ impl FocusMode {
 struct RibbonGroup {
     label: &'static str,
     items: &'static [RibbonItem],
+    /// Shown only while an enabled module provides this capability.
+    requires: Option<lineage_core::Capability>,
 }
 
 const fn group(label: &'static str, items: &'static [RibbonItem]) -> RibbonGroup {
-    RibbonGroup { label, items }
+    RibbonGroup {
+        label,
+        items,
+        requires: None,
+    }
+}
+
+/// A group belonging to an optional module.
+const fn module_group(
+    label: &'static str,
+    requires: lineage_core::Capability,
+    items: &'static [RibbonItem],
+) -> RibbonGroup {
+    RibbonGroup {
+        label,
+        items,
+        requires: Some(requires),
+    }
 }
 
 const HOME_GROUPS: &[RibbonGroup] = &[
@@ -327,8 +350,9 @@ const EXPLORE_GROUPS: &[RibbonGroup] = &[
             RibbonItem::ExpandAll,
         ],
     ),
-    group(
+    module_group(
         "Dynasty",
+        dynasty::RIBBON,
         &[RibbonItem::Succession, RibbonItem::HouseFilter],
     ),
     group("Overview", &[RibbonItem::Action(MenuAction::ToggleMinimap)]),
@@ -347,7 +371,13 @@ const DATA_GROUPS: &[RibbonGroup] = &[
 
 const VIEW_GROUPS: &[RibbonGroup] = &[
     group("Appearance", &[RibbonItem::Action(MenuAction::ToggleTheme)]),
-    group("Preferences", &[RibbonItem::Settings]),
+    group(
+        "Preferences",
+        &[
+            RibbonItem::Settings,
+            RibbonItem::Action(MenuAction::Modules),
+        ],
+    ),
 ];
 
 impl RibbonTab {
@@ -374,6 +404,15 @@ impl RibbonTab {
             RibbonTab::Data => DATA_GROUPS,
             RibbonTab::View => VIEW_GROUPS,
         }
+    }
+
+    /// The groups shown with `modules` enabled: every core group plus
+    /// those of enabled modules, in their declared order.
+    fn visible_groups(self, modules: &ModuleSet) -> Vec<&'static RibbonGroup> {
+        self.groups()
+            .iter()
+            .filter(|g| g.requires.is_none_or(|cap| modules.has(cap)))
+            .collect()
     }
 }
 
@@ -476,6 +515,13 @@ struct RibbonScroll {
     viewport: Rect,
     content_width: f32,
     offset: f32,
+}
+
+/// Where the Modules… dialog drew its switches in the last frame.
+#[cfg(test)]
+#[derive(Debug, Default, Clone)]
+struct ModulesLayout {
+    toggles: Vec<(&'static str, Rect)>,
 }
 
 /// Where the canvas drew its overlays in the last frame, for tests.
@@ -636,6 +682,16 @@ pub struct LineageApp {
     succession_cache: Option<(u64, Arc<SuccessionHighlight>)>,
     /// Whether the overview map sits in the canvas corner.
     show_minimap: bool,
+    /// Every optional module this build knows.
+    module_registry: ModuleRegistry,
+    /// The enabled optional modules (an app preference, never stored in
+    /// a tree).
+    modules: ModuleSet,
+    /// Stored module ids this build does not know, kept so that saving
+    /// preferences does not drop a newer version's choices.
+    unknown_modules: Vec<String>,
+    /// The Modules… dialog is open.
+    show_modules: bool,
     /// World point the camera glides to (a minimap click).
     pan_target: Option<Pos2>,
     #[cfg(test)]
@@ -643,12 +699,15 @@ pub struct LineageApp {
     /// Where the inspector drew the "Ruler / Succession" box, for tests.
     #[cfg(test)]
     ruler_checkbox: Option<Rect>,
+    #[cfg(test)]
+    modules_layout: ModulesLayout,
     #[cfg(target_os = "macos")]
     native_menu: Option<crate::menu::NativeMenu>,
 }
 
 impl LineageApp {
     pub fn new(initial: Option<PathBuf>) -> Self {
+        let registry = ModuleRegistry::builtin();
         let mut app = Self {
             doc: TreeDocument::new(),
             layout: TreeLayout::default(),
@@ -715,11 +774,17 @@ impl LineageApp {
             houses_cache: None,
             succession_cache: None,
             show_minimap: true,
+            modules: registry.defaults().set,
+            module_registry: registry,
+            unknown_modules: Vec::new(),
+            show_modules: false,
             pan_target: None,
             #[cfg(test)]
             canvas_layout: CanvasLayout::default(),
             #[cfg(test)]
             ruler_checkbox: None,
+            #[cfg(test)]
+            modules_layout: ModulesLayout::default(),
             #[cfg(target_os = "macos")]
             native_menu: None,
         };
@@ -1009,7 +1074,10 @@ impl LineageApp {
                  Choose a different file name for the image.",
             );
         }
-        match lineage_core::save_tree_export(&self.doc, path) {
+        let opts = ExportOptions {
+            card: self.card_features(),
+        };
+        match lineage_core::save_tree_export_with(&self.doc, path, opts) {
             Ok(format) => {
                 let n = self.doc.len();
                 self.status = format!(
@@ -1019,7 +1087,7 @@ impl LineageApp {
                     if n == 1 { "person" } else { "people" }
                 );
                 if format != ExportFormat::Svg {
-                    let missing = lineage_core::missing_glyphs(&self.doc);
+                    let missing = lineage_core::missing_glyphs_with(&self.doc, opts);
                     if !missing.is_empty() {
                         let sample: String = missing.iter().take(8).collect();
                         self.status.push_str(&format!(
@@ -1164,6 +1232,73 @@ impl LineageApp {
         self.show_minimap = on;
     }
 
+    // ----- optional modules ---------------------------------------------
+
+    /// Applies the module preference stored under [`MODULES_KEY`]. Unknown
+    /// ids are kept aside (and written back on save); modules that can not
+    /// be enabled are skipped. Never fails.
+    pub fn set_enabled_modules_from_storage(&mut self, stored: &str) {
+        let res = self.module_registry.resolve(stored.split(','));
+        self.apply_modules(res.set);
+        self.unknown_modules = res.unknown;
+    }
+
+    /// The value persisted under [`MODULES_KEY`].
+    pub fn enabled_modules_for_storage(&self) -> String {
+        let mut ids: Vec<&str> = self.modules.ids();
+        ids.extend(self.unknown_modules.iter().map(String::as_str));
+        ids.sort_unstable();
+        ids.dedup();
+        ids.join(",")
+    }
+
+    /// Turns an optional module (and its dependencies, or its dependents
+    /// when turning off) on or off.
+    fn set_module_enabled(&mut self, id: &str, on: bool) {
+        let mut set = self.modules.clone();
+        let name = self
+            .module_registry
+            .get(id)
+            .map_or(id.to_owned(), |d| d.name.to_owned());
+        if on {
+            match self.module_registry.enable(&mut set, id) {
+                Ok(added) if added.is_empty() => return,
+                Ok(_) => self.status = format!("{name} module enabled"),
+                Err(e) => {
+                    self.status = format!("Could not enable {name}: {e}");
+                    return;
+                }
+            }
+        } else {
+            if self.module_registry.disable(&mut set, id).is_empty() {
+                return;
+            }
+            self.status = format!("{name} module disabled");
+        }
+        self.apply_modules(set);
+    }
+
+    /// Switches to `set`, leaving no view state behind that belongs to a
+    /// module that is now off (so nothing hidden keeps filtering or
+    /// highlighting the canvas). The document is never touched.
+    fn apply_modules(&mut self, set: ModuleSet) {
+        self.modules = set;
+        if !self.modules.has(dynasty::HOUSE_FILTER) && self.house_filter.is_some() {
+            self.house_filter = None;
+            self.layout_dirty = true;
+            self.fit_requested = true;
+            self.pan_target = None;
+        }
+        if !self.modules.has(dynasty::SUCCESSION) {
+            self.succession = false;
+        }
+    }
+
+    /// Card decorations of the enabled modules.
+    fn card_features(&self) -> CardFeatures {
+        CardFeatures::from_modules(&self.modules)
+    }
+
     fn toggle_minimap(&mut self) {
         self.show_minimap = !self.show_minimap;
         self.status = if self.show_minimap {
@@ -1277,6 +1412,7 @@ impl LineageApp {
             MenuAction::ToggleMinimap => self.toggle_minimap(),
             MenuAction::ToggleTheme => self.toggle_theme(),
             MenuAction::ToggleAutoFormatPlaces => self.toggle_auto_format_places(),
+            MenuAction::Modules => self.show_modules = true,
         }
     }
 
@@ -1410,7 +1546,9 @@ impl LineageApp {
     /// Shows only `house` (and its members' partners), or every house for
     /// `None`. A view setting: the document and its history are untouched.
     fn set_house_filter(&mut self, house: Option<String>) {
-        let house = house.filter(|h| !h.trim().is_empty());
+        let house = house
+            .filter(|h| !h.trim().is_empty())
+            .filter(|_| self.modules.has(dynasty::HOUSE_FILTER));
         if house == self.house_filter {
             return;
         }
@@ -1426,6 +1564,9 @@ impl LineageApp {
 
     /// Turns the Succession highlight on or off.
     fn toggle_succession(&mut self) {
+        if !self.succession && !self.modules.has(dynasty::SUCCESSION) {
+            return;
+        }
         self.succession = !self.succession;
         self.status = if !self.succession {
             "Succession highlight off".into()
@@ -2546,7 +2687,7 @@ impl LineageApp {
     /// it (each keeps its controls centred), otherwise they keep their
     /// natural size and the surrounding scroll area scrolls.
     fn ribbon_body(&mut self, ui: &mut egui::Ui, pal: &'static Palette, avail: f32) {
-        let groups = self.ribbon.tab.groups();
+        let groups = self.ribbon.tab.visible_groups(&self.modules);
         let button_font = egui::TextStyle::Button.resolve(ui.style());
         let label_font = egui::TextStyle::Small.resolve(ui.style());
         let measure = |text: &str, font: &FontId| {
@@ -2916,10 +3057,19 @@ impl LineageApp {
                     track(&r, TextField::DeathPlace);
                     ui.end_row();
                 });
-            let (ruler_toggle, _ruler_box) = dynasty_fields(ui, &mut data, &houses, &mut track);
-            #[cfg(test)]
-            {
-                self.ruler_checkbox = Some(_ruler_box);
+            let mut ruler_toggle = None;
+            if self.modules.has(dynasty::INSPECTOR) {
+                let (toggle, _ruler_box) = dynasty_fields(ui, &mut data, &houses, &mut track);
+                ruler_toggle = toggle;
+                #[cfg(test)]
+                {
+                    self.ruler_checkbox = Some(_ruler_box);
+                }
+            } else {
+                #[cfg(test)]
+                {
+                    self.ruler_checkbox = None;
+                }
             }
             let mut name_action = None;
             let header = egui::CollapsingHeader::new("Name parts")
@@ -3149,7 +3299,9 @@ impl LineageApp {
         let pal = self.palette();
         painter.rect_filled(canvas, 0.0, pal.canvas_bg);
         let highlight = self.relationship_highlight();
-        let succession = self.succession.then(|| self.succession_highlight());
+        let succession = (self.succession && self.modules.has(dynasty::SUCCESSION))
+            .then(|| self.succession_highlight());
+        let features = self.card_features();
 
         // --- camera requests
         if self.fit_requested && canvas.width() > 1.0 {
@@ -3398,7 +3550,9 @@ impl LineageApp {
             if in_succession.is_some() {
                 self.canvas_layout.succession_cards.push(person.id);
             }
-            if let Some(i) = lineage_core::house_color_index(&person.data.house) {
+            if let Some(i) =
+                lineage_core::house_color_index(&person.data.house).filter(|_| features.dynasty)
+            {
                 let color = pal.house_accents[i];
                 let bar = Rect::from_min_max(
                     r.min,
@@ -3417,7 +3571,7 @@ impl LineageApp {
                 #[cfg(test)]
                 self.canvas_layout.house_bars.push((person.id, bar, color));
             }
-            if person.data.is_ruler {
+            if features.dynasty && person.data.is_ruler {
                 let world = self.layout.rect(person.id).expect("laid out above");
                 let parts = card::crown_parts(world.right(), world.y);
                 let mut bounds = Rect::NOTHING;
@@ -3443,7 +3597,7 @@ impl LineageApp {
                 };
                 // Same lines and offsets as the image exports, fitted to
                 // the card with the widths egui actually draws.
-                let text = card_text(ui.ctx(), person, r.width() / z, z);
+                let text = card_text(ui.ctx(), person, r.width() / z, z, features);
                 painter.text(
                     r.center() + vec2(0.0, text.name_offset() * z),
                     Align2::CENTER_CENTER,
@@ -4239,6 +4393,7 @@ impl LineageApp {
             || self.add_choice.is_some()
             || self.show_warnings
             || self.show_about
+            || self.show_modules
     }
 
     fn has_warnings(&self) -> bool {
@@ -4361,11 +4516,73 @@ impl LineageApp {
         }
     }
 
+    /// The Modules… dialog: every optional module with its version,
+    /// description, dependencies and an on / off switch.
+    fn modules_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_modules {
+            return;
+        }
+        let mut toggles: Vec<(&'static str, bool)> = Vec::new();
+        #[cfg(test)]
+        self.modules_layout.toggles.clear();
+        let modal = egui::Modal::new(egui::Id::unique("modules")).show(ctx, |ui| {
+            ui.set_max_width(440.0);
+            ui.heading("Modules");
+            ui.label(
+                "Optional features. Turning a module off only hides its tools and \
+                 visuals: the information it shows stays in your trees.",
+            );
+            ui.add_space(6.0);
+            for d in self.module_registry.descriptors() {
+                ui.separator();
+                let mut on = self.modules.is_enabled(d.id);
+                let r = ui.checkbox(&mut on, egui::RichText::new(d.name).strong());
+                #[cfg(test)]
+                self.modules_layout.toggles.push((d.id, r.rect));
+                if r.changed() {
+                    toggles.push((d.id, on));
+                }
+                ui.weak(format!("Version {} · {}", d.version, d.id));
+                ui.label(d.description);
+                let deps = if d.dependencies.is_empty() {
+                    "none".to_owned()
+                } else {
+                    d.dependencies
+                        .iter()
+                        .map(|id| self.module_registry.get(id).map_or(*id, |m| m.name))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                ui.weak(format!("Requires: {deps}"));
+                let dependents = self.module_registry.dependents(d.id);
+                if !dependents.is_empty() {
+                    ui.weak(format!("Required by: {}", dependents.join(", ")));
+                }
+            }
+            if !self.unknown_modules.is_empty() {
+                ui.separator();
+                ui.weak(format!(
+                    "Not available in this version (kept for later): {}",
+                    self.unknown_modules.join(", ")
+                ));
+            }
+            ui.add_space(6.0);
+            ui.button("Done").clicked()
+        });
+        for (id, on) in toggles {
+            self.set_module_enabled(id, on);
+        }
+        if modal.inner || modal.should_close() {
+            self.show_modules = false;
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.duplicates_panel(ctx);
         self.relationship_panel(ctx);
         self.warnings_panel(ctx);
         self.about_dialog(ctx);
+        self.modules_dialog(ctx);
         self.add_choice_dialog(ctx);
         if let Some(id) = self.confirm_delete {
             let name = self
@@ -4490,6 +4707,7 @@ impl eframe::App for LineageApp {
         storage.set_string(crate::theme::STORAGE_KEY, self.theme.key().to_owned());
         storage.set_string(AUTO_FORMAT_PLACES_KEY, self.auto_format_places.to_string());
         storage.set_string(MINIMAP_KEY, self.show_minimap.to_string());
+        storage.set_string(MODULES_KEY, self.enabled_modules_for_storage());
     }
 
     /// Only settings (and window geometry) persist, not egui widget state.
@@ -4691,6 +4909,7 @@ fn ribbon_item_icon(item: RibbonItem, theme: Theme) -> RibbonIcon {
             MenuAction::ImportGedcom => RibbonIcon::ImportGedcom,
             MenuAction::ExportGedcom => RibbonIcon::ExportGedcom,
             MenuAction::ToggleMinimap => RibbonIcon::Minimap,
+            MenuAction::Modules => RibbonIcon::Modules,
             MenuAction::ToggleTheme => match theme.toggled() {
                 Theme::Light => RibbonIcon::LightTheme,
                 Theme::Dark => RibbonIcon::DarkTheme,
@@ -4977,6 +5196,7 @@ fn ribbon_item_label(item: RibbonItem, theme: Theme, zoom: f32) -> String {
             MenuAction::ImportGedcom => "Import GEDCOM…".into(),
             MenuAction::ExportGedcom => "Export GEDCOM…".into(),
             MenuAction::ToggleMinimap => "Minimap".into(),
+            MenuAction::Modules => "Modules…".into(),
             MenuAction::ToggleTheme => format!("{} Theme", theme.toggled().label()),
             other => format!("{other:?}"),
         },
@@ -5024,6 +5244,9 @@ fn ribbon_action_hint(action: MenuAction, theme: Theme) -> String {
             "Switch to the {} theme (Shift+Ctrl/Cmd+L)",
             theme.toggled().label().to_lowercase()
         ),
+        MenuAction::Modules => {
+            "Turn optional features such as Dynasty (houses, titles, rulers) on or off".into()
+        }
         _ => String::new(),
     }
 }
@@ -5750,10 +5973,19 @@ fn with_export_extension(path: &Path, format: ExportFormat) -> PathBuf {
 
 /// Card text for `person` on a card `card_w` world units wide, fitted
 /// with the width egui lays the text out at zoom `z`.
-fn card_text(ctx: &egui::Context, person: &lineage_core::Person, card_w: f32, z: f32) -> CardText {
-    CardText::new(person, card_w, &mut |t, size| {
-        drawn_width(ctx, t, size, z) / z
-    })
+fn card_text(
+    ctx: &egui::Context,
+    person: &lineage_core::Person,
+    card_w: f32,
+    z: f32,
+    features: CardFeatures,
+) -> CardText {
+    CardText::with_features(
+        person,
+        card_w,
+        &mut |t, size| drawn_width(ctx, t, size, z) / z,
+        features,
+    )
 }
 
 /// On-screen width in pixels of `text` at world font `size` and zoom `z`.
@@ -5831,7 +6063,7 @@ mod tests {
                 .iter()
                 .map(|&id| {
                     let r = layout.rect(id).unwrap();
-                    let text = card_text(&ctx, d.person(id).unwrap(), r.w, z);
+                    let text = card_text(&ctx, d.person(id).unwrap(), r.w, z, CardFeatures::ALL);
                     // Everything drawn fits the card's padded width on screen.
                     let room = card::text_room(r.w) * z;
                     let lines = [(&text.name, card::NAME_SIZE)]
@@ -8937,7 +9169,7 @@ mod tests {
             Some(release) => assert_eq!(lineage_core::APP_VERSION, release),
             None => {
                 assert_eq!(lineage_core::APP_VERSION, env!("CARGO_PKG_VERSION"));
-                assert_eq!(lineage_core::APP_VERSION, "0.4.1-alpha");
+                assert_eq!(lineage_core::APP_VERSION, "0.4.2-alpha");
             }
         }
         let mut app = LineageApp::new(None);
@@ -9090,7 +9322,7 @@ mod tests {
                 RibbonTab::View,
                 &[
                     ("Appearance", &["Dark Theme"]),
-                    ("Preferences", &["Settings…"]),
+                    ("Preferences", &["Settings…", "Modules…"]),
                 ],
             ),
         ];
@@ -9153,7 +9385,8 @@ mod tests {
         assert_eq!(app.ribbon.tab, RibbonTab::Explore);
         assert_eq!(
             group_labels(&app),
-            ["Analyze", "Focus", "Dynasty", "Overview"]
+            ["Analyze", "Focus", "Overview"],
+            "Dynasty is an opt-in module"
         );
         assert_eq!(
             item_labels(&app),
@@ -9165,10 +9398,14 @@ mod tests {
                 "Descendants",
                 "Lineage",
                 "Expand All",
-                "Succession",
-                "House Filter",
                 "Minimap"
             ]
+        );
+        app.set_module_enabled(dynasty::ID, true);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            group_labels(&app),
+            ["Analyze", "Focus", "Dynasty", "Overview"]
         );
 
         click_tab(&mut app, &ctx, RibbonTab::Data);
@@ -9176,7 +9413,7 @@ mod tests {
 
         click_tab(&mut app, &ctx, RibbonTab::View);
         assert_eq!(group_labels(&app), ["Appearance", "Preferences"]);
-        assert_eq!(item_labels(&app), ["Dark Theme", "Settings…"]);
+        assert_eq!(item_labels(&app), ["Dark Theme", "Settings…", "Modules…"]);
 
         click_tab(&mut app, &ctx, RibbonTab::Home);
         assert_eq!(group_labels(&app), ["File", "Edit", "Navigate"]);
@@ -9240,10 +9477,7 @@ mod tests {
         click_collapse(&mut app, &ctx);
         click_tab(&mut app, &ctx, RibbonTab::Explore);
         assert!(app.ribbon.body_visible(), "another tab expands");
-        assert_eq!(
-            group_labels(&app),
-            ["Analyze", "Focus", "Dynasty", "Overview"]
-        );
+        assert_eq!(group_labels(&app), ["Analyze", "Focus", "Overview"]);
     }
 
     #[test]
@@ -9670,7 +9904,11 @@ mod tests {
                 }
                 let l = &app.ribbon_layout;
                 let body = l.body.expect("body drawn");
-                assert_eq!(l.group_labels.len(), tab.groups().len(), "{tab:?}");
+                assert_eq!(
+                    l.group_labels.len(),
+                    tab.visible_groups(&app.modules).len(),
+                    "{tab:?}"
+                );
                 for ((name, group), (label_name, label)) in l.groups.iter().zip(&l.group_labels) {
                     assert_eq!(name, label_name);
                     let buttons: Vec<Rect> = l
@@ -10393,6 +10631,7 @@ mod tests {
     #[test]
     fn explore_commands_are_reachable_at_the_minimum_width() {
         let (mut app, f) = family_app();
+        app.set_module_enabled(dynasty::ID, true);
         let ctx = egui::Context::default();
         app.selected = Some(f.me);
         app.ribbon.tab = RibbonTab::Explore;
@@ -10545,6 +10784,22 @@ mod tests {
     }
 
     fn dynasty_app() -> (LineageApp, Dynasty) {
+        let (d, people) = dynasty_doc();
+        let mut app = LineageApp::new(None);
+        app.set_module_enabled(dynasty::ID, true);
+        app.replace_document(d, None);
+        (app, people)
+    }
+
+    /// The dynasty tree in an app with the default (Dynasty off) modules.
+    fn dynasty_app_default_modules() -> (LineageApp, Dynasty) {
+        let (d, people) = dynasty_doc();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        (app, people)
+    }
+
+    fn dynasty_doc() -> (TreeDocument, Dynasty) {
         let mut d = TreeDocument::new();
         let king = d.add_person(royal("Alfred", "Wessex", true)).unwrap();
         let prince = d.add_child(king, royal("Edward", "Wessex", false)).unwrap();
@@ -10557,10 +10812,8 @@ mod tests {
         let offa = d.add_person(royal("Offa", "Mercia", true)).unwrap();
         let commoner = d.add_person(PersonData::named("Commoner")).unwrap();
         d.person_data_mut(king).unwrap().title = "King of Wessex".into();
-        let mut app = LineageApp::new(None);
-        app.replace_document(d, None);
         (
-            app,
+            d,
             Dynasty {
                 king,
                 prince,
@@ -10608,6 +10861,7 @@ mod tests {
     #[test]
     fn ruler_checkbox_is_its_own_undo_step() {
         let (mut app, a) = app_with_person();
+        app.set_module_enabled(dynasty::ID, true);
         let ctx = egui::Context::default();
         run_frame(&mut app, &ctx, vec![]);
         let start = app.history.undo_len();
@@ -10851,12 +11105,247 @@ mod tests {
     #[test]
     fn house_filter_is_disabled_without_houses() {
         let (mut app, _) = family_app();
+        app.set_module_enabled(dynasty::ID, true);
         let ctx = egui::Context::default();
         app.ribbon.tab = RibbonTab::Explore;
         run_frame(&mut app, &ctx, vec![]);
         click_item(&mut app, &ctx, "House Filter");
         assert_eq!(app.house_filter, None);
         assert!(app.tree_houses().is_empty());
+    }
+
+    // ----- optional modules ------------------------------------------------
+
+    #[test]
+    fn dynasty_module_is_off_by_default_and_hides_all_its_ui() {
+        let (mut app, d) = dynasty_app_default_modules();
+        assert!(!app.modules.is_enabled(dynasty::ID), "opt-in");
+        app.selected = Some(d.king);
+        app.ribbon.tab = RibbonTab::Explore;
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(group_labels(&app), ["Analyze", "Focus", "Overview"]);
+        assert!(item_rect(&app, "Succession").is_none());
+        assert!(item_rect(&app, "House Filter").is_none());
+        assert!(app.ruler_checkbox.is_none(), "no Dynasty & Title section");
+        let cl = &app.canvas_layout;
+        assert!(cl.house_bars.is_empty(), "no house bars");
+        assert!(cl.crowns.is_empty(), "no crowns");
+        assert!(cl.subtitles.is_empty(), "no title · house lines");
+        // Hidden commands can not be reached another way either.
+        app.toggle_succession();
+        assert!(!app.succession);
+        app.set_house_filter(Some("Wessex".into()));
+        assert_eq!(app.house_filter, None);
+        // The data is still there, only hidden.
+        assert!(data_of(&app, d.king).is_ruler);
+        assert_eq!(data_of(&app, d.king).title, "King of Wessex");
+
+        // Enabling shows everything at once, without a restart.
+        app.set_module_enabled(dynasty::ID, true);
+        assert!(
+            app.status.contains("Dynasty module enabled"),
+            "{}",
+            app.status
+        );
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            group_labels(&app),
+            ["Analyze", "Focus", "Dynasty", "Overview"]
+        );
+        assert!(app.ruler_checkbox.is_some(), "Dynasty & Title section");
+        let cl = &app.canvas_layout;
+        assert!(!cl.house_bars.is_empty());
+        assert!(!cl.crowns.is_empty());
+        assert!(!cl.subtitles.is_empty());
+        click_item(&mut app, &ctx, "Succession");
+        assert!(app.succession);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(!app.canvas_layout.succession_cards.is_empty());
+
+        // And disabling hides it all again.
+        app.set_module_enabled(dynasty::ID, false);
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(group_labels(&app), ["Analyze", "Focus", "Overview"]);
+        let cl = &app.canvas_layout;
+        assert!(cl.house_bars.is_empty() && cl.crowns.is_empty() && cl.subtitles.is_empty());
+        assert!(cl.succession_cards.is_empty());
+        assert_eq!(cl.succession_segments, 0);
+        assert!(app.ruler_checkbox.is_none());
+    }
+
+    #[test]
+    fn disabling_dynasty_clears_an_active_house_filter_and_succession() {
+        let (mut app, d) = dynasty_app();
+        let ctx = egui::Context::default();
+        app.set_house_filter(Some("Mercia".into()));
+        app.toggle_succession();
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(shown(&app), ids(&[d.wife, d.prince, d.offa]));
+        assert!(!app.canvas_layout.succession_cards.is_empty());
+        let (before, undo) = (app.doc.clone(), app.history.undo_len());
+        let modified = app.is_modified();
+
+        app.set_module_enabled(dynasty::ID, false);
+        assert_eq!(app.house_filter, None, "filter dropped");
+        assert!(!app.succession, "highlight dropped");
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(shown(&app).len(), app.doc.len(), "whole tree shown again");
+        assert!(app.canvas_layout.show_all.is_none(), "no stale banner");
+        assert!(app.canvas_layout.succession_cards.is_empty());
+        assert_eq!(app.doc, before, "the tree is untouched");
+        assert_eq!(app.history.undo_len(), undo, "not an undo step");
+        assert_eq!(app.is_modified(), modified);
+
+        // Re-enabling does not bring the old view state back by surprise.
+        app.set_module_enabled(dynasty::ID, true);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.house_filter, None);
+        assert!(!app.succession);
+        assert_eq!(shown(&app).len(), app.doc.len());
+    }
+
+    #[test]
+    fn modules_dialog_opens_from_menu_and_ribbon_and_toggles_dynasty() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        dispatch_frame(&mut app, &ctx, MenuAction::Modules);
+        assert!(app.show_modules);
+        assert!(app.modal_open(), "a modal dialog");
+        run_frame(&mut app, &ctx, vec![]);
+        let toggle = |app: &LineageApp| {
+            app.modules_layout
+                .toggles
+                .iter()
+                .find(|(id, _)| *id == dynasty::ID)
+                .map(|(_, r)| *r)
+                .expect("dialog lists Dynasty")
+        };
+        let r = toggle(&app);
+        click_at(&mut app, &ctx, r.center());
+        assert!(app.modules.is_enabled(dynasty::ID), "ticking enables");
+        assert!(app.show_modules, "dialog stays open");
+        let r = toggle(&app);
+        click_at(&mut app, &ctx, r.center());
+        assert!(!app.modules.is_enabled(dynasty::ID), "unticking disables");
+        press(&mut app, &ctx, Key::Escape, Modifiers::NONE);
+        assert!(!app.show_modules, "Escape closes it");
+
+        app.ribbon.tab = RibbonTab::View;
+        run_frame(&mut app, &ctx, vec![]);
+        click_item(&mut app, &ctx, "Modules…");
+        assert!(app.show_modules, "the ribbon opens it too");
+    }
+
+    #[test]
+    fn module_preference_persists_and_tolerates_unknown_ids() {
+        #[derive(Default)]
+        struct Mem(std::collections::HashMap<String, String>);
+        impl eframe::Storage for Mem {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.to_owned(), value);
+            }
+            fn remove_string(&mut self, key: &str) {
+                self.0.remove(key);
+            }
+            fn flush(&mut self) {}
+        }
+        let mut app = LineageApp::new(None);
+        let mut mem = Mem::default();
+        eframe::App::save(&mut app, &mut mem);
+        assert_eq!(mem.0[MODULES_KEY], "", "nothing enabled by default");
+        app.set_module_enabled(dynasty::ID, true);
+        eframe::App::save(&mut app, &mut mem);
+        assert_eq!(mem.0[MODULES_KEY], "dynasty");
+
+        // A restart reads it back.
+        let mut next = LineageApp::new(None);
+        next.set_enabled_modules_from_storage(&mem.0[MODULES_KEY]);
+        assert!(next.modules.is_enabled(dynasty::ID));
+
+        // Unknown ids (from a newer version) and junk are ignored but kept.
+        let mut other = LineageApp::new(None);
+        other.set_enabled_modules_from_storage(" future-maps ,, dynasty,Bad Id");
+        assert!(other.modules.is_enabled(dynasty::ID));
+        assert_eq!(other.unknown_modules, ["Bad Id", "future-maps"]);
+        let ctx = egui::Context::default();
+        run_frame(&mut other, &ctx, vec![]);
+        eframe::App::save(&mut other, &mut mem);
+        assert_eq!(mem.0[MODULES_KEY], "Bad Id,dynasty,future-maps");
+        other.set_module_enabled(dynasty::ID, false);
+        eframe::App::save(&mut other, &mut mem);
+        assert_eq!(mem.0[MODULES_KEY], "Bad Id,future-maps");
+
+        let mut junk = LineageApp::new(None);
+        junk.set_enabled_modules_from_storage("");
+        assert!(junk.modules.is_empty());
+        junk.set_enabled_modules_from_storage("only-unknown");
+        assert!(junk.modules.is_empty());
+        dispatch_frame(&mut junk, &ctx, MenuAction::Modules);
+        run_frame(&mut junk, &ctx, vec![]);
+    }
+
+    #[test]
+    fn dynasty_fields_survive_open_edit_and_save_while_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, d) = dynasty_doc();
+        let original = dir.path().join(format!("royal.{FILE_EXTENSION}"));
+        lineage_core::save(&doc, &original).unwrap();
+        let original_bytes = std::fs::read(&original).unwrap();
+
+        let mut app = LineageApp::new(None);
+        assert!(!app.modules.is_enabled(dynasty::ID));
+        app.open_path(&original);
+        assert_eq!(app.doc, doc, "loaded as stored");
+        app.selected = Some(d.king);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+
+        // Saving unchanged writes the same bytes.
+        let same = dir.path().join(format!("same.{FILE_EXTENSION}"));
+        assert!(app.save_to(&same));
+        assert_eq!(std::fs::read(&same).unwrap(), original_bytes);
+
+        // Editing other fields of a ruler keeps house, title and ruler.
+        type_into(&mut app, d.king, TextField::Notes, "Burghal Hidage");
+        app.end_text_edit();
+        let edited = dir.path().join(format!("edited.{FILE_EXTENSION}"));
+        assert!(app.save_to(&edited));
+        let back = lineage_core::load(&edited).unwrap();
+        for p in doc.people() {
+            let q = &back.person(p.id).unwrap().data;
+            assert_eq!(
+                (&q.house, &q.title, q.is_ruler),
+                (&p.data.house, &p.data.title, p.data.is_ruler),
+                "{}",
+                p.display_name()
+            );
+        }
+        assert_eq!(back.person(d.king).unwrap().data.notes, "Burghal Hidage");
+    }
+
+    #[test]
+    fn image_exports_follow_the_dynasty_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = dynasty_app_default_modules();
+        let plain = dir.path().join("plain.svg");
+        assert!(app.image_export_to(&plain), "{:?}", app.error);
+        let svg = std::fs::read_to_string(&plain).unwrap();
+        assert!(!svg.contains("house-bar") && !svg.contains("ruler-crown"));
+        assert!(!svg.contains("King of Wessex"));
+        app.set_module_enabled(dynasty::ID, true);
+        let full = dir.path().join("full.svg");
+        assert!(app.image_export_to(&full), "{:?}", app.error);
+        let svg = std::fs::read_to_string(&full).unwrap();
+        assert!(svg.contains("house-bar") && svg.contains("ruler-crown"));
+        assert!(svg.contains("King of Wessex"));
     }
 
     #[test]

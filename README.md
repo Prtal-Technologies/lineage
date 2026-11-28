@@ -112,7 +112,14 @@ reads them back exactly; the export lists them, as other programs see only the n
 Titles / epithets are written as the standard `TITL` (with a `_FULLTITLE` extension when the
 text needs it), and houses and rulers as the Lineage `_HOUSE` / `_RULER Y` extension tags.
 
-Houses, titles and succession: the Inspector's **Dynasty & Title** section holds a **House**
+Optional modules: **View → Modules…** (also on the ribbon's View tab) lists Lineage's optional
+feature modules with their version, description and dependencies, and switches each on or off.
+The choice is an app preference, never stored in a tree; turning a module off only hides its
+tools and visuals, and everything it shows stays in your files. The **Dynasty** module below is
+off by default. See [docs/architecture/modular-engine.md](docs/architecture/modular-engine.md).
+
+Houses, titles and succession (the opt-in **Dynasty** module): the Inspector's **Dynasty &
+Title** section holds a **House**
 (completing the houses already in the tree), a **Title / Epithet**, and a **Ruler / Succession**
 box. Cards of people with a house get a colour-coded accent bar (the same house always gets the
 same colour), rulers get a crown badge, and title and house appear on a line under the name, in

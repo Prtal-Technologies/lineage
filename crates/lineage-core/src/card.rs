@@ -54,6 +54,35 @@ const ELLIPSIS: char = '…';
 /// Width in world units of `text` drawn at font size `size` (world units).
 pub type Measure<'a> = dyn FnMut(&str, f32) -> f32 + 'a;
 
+/// Optional card decorations, switched by feature modules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardFeatures {
+    /// Dynasty visuals: the "title · house" line, the house accent bar
+    /// and the ruler crown (with the name kept clear of it). Off, a card
+    /// shows only the name and dates; the stored fields are untouched.
+    pub dynasty: bool,
+}
+
+impl CardFeatures {
+    /// Every decoration on.
+    pub const ALL: CardFeatures = CardFeatures { dynasty: true };
+    /// Only name and dates.
+    pub const PLAIN: CardFeatures = CardFeatures { dynasty: false };
+
+    /// The decorations the enabled `modules` provide.
+    pub fn from_modules(modules: &crate::modules::ModuleSet) -> Self {
+        CardFeatures {
+            dynasty: modules.has(crate::modules::dynasty::CARD_VISUALS),
+        }
+    }
+}
+
+impl Default for CardFeatures {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
 /// The lines drawn on one card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardText {
@@ -67,17 +96,29 @@ pub struct CardText {
 
 impl CardText {
     /// Builds the card text for `person` on a card `card_w` units wide,
-    /// measuring text with `measure`.
+    /// measuring text with `measure`, with every decoration on.
     pub fn new(person: &Person, card_w: f32, measure: &mut Measure<'_>) -> Self {
+        Self::with_features(person, card_w, measure, CardFeatures::ALL)
+    }
+
+    /// Like [`CardText::new`], showing only the decorations in `features`.
+    pub fn with_features(
+        person: &Person,
+        card_w: f32,
+        measure: &mut Measure<'_>,
+        features: CardFeatures,
+    ) -> Self {
         let room = text_room(card_w);
-        let name_room = if person.data.is_ruler {
+        let name_room = if features.dynasty && person.data.is_ruler {
             (room - 2.0 * RULER_NAME_INSET).max(0.0)
         } else {
             room
         };
         let name = fit(person.display_name(), NAME_SIZE, name_room, measure);
         let dates = date_lines(&person.data.birth, &person.data.death, card_w, measure);
-        let subtitle = subtitle_line(person).map(|s| fit(&s, SUBTITLE_SIZE, room, measure));
+        let subtitle = subtitle_line(person)
+            .filter(|_| features.dynasty)
+            .map(|s| fit(&s, SUBTITLE_SIZE, room, measure));
         Self {
             name,
             dates,
@@ -368,6 +409,22 @@ mod tests {
         let half = fake(&ruler.name, NAME_SIZE) / 2.0;
         let crown_left = W - CROWN_INSET.0 - CROWN_SIZE / 2.0;
         assert!(W / 2.0 + half <= crown_left, "{half}");
+    }
+
+    #[test]
+    fn plain_cards_drop_dynasty_lines_but_keep_name_and_dates() {
+        let p = royal("King of Wessex", "Wessex", true);
+        let full = CardText::with_features(&p, W, &mut fake, CardFeatures::ALL);
+        let plain = CardText::with_features(&p, W, &mut fake, CardFeatures::PLAIN);
+        assert!(full.subtitle.is_some());
+        assert_eq!(plain.subtitle, None);
+        assert_eq!(plain, CardText::new(&royal("", "", false), W, &mut fake));
+        assert_eq!(CardFeatures::default(), CardFeatures::ALL);
+        let none = crate::modules::ModuleSet::empty();
+        assert_eq!(CardFeatures::from_modules(&none), CardFeatures::PLAIN);
+        let r = crate::modules::ModuleRegistry::builtin();
+        let on = r.resolve([crate::modules::dynasty::ID]).set;
+        assert_eq!(CardFeatures::from_modules(&on), CardFeatures::ALL);
     }
 
     #[test]

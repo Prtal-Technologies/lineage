@@ -340,12 +340,38 @@ impl ModuleRegistry {
     /// The enabled modules in initialisation order: dependencies before
     /// dependents, otherwise by id.
     pub fn initialization_order(&self, set: &ModuleSet) -> Vec<&ModuleDescriptor> {
-        let mut order: Vec<&'static str> = Vec::new();
-        for id in &set.enabled {
-            if let Ok(ids) = self.dependency_closure(id) {
-                for m in ids {
-                    if !order.contains(&m) {
-                        order.push(m);
+        // Kahn's algorithm: repeatedly take the smallest id whose enabled
+        // dependencies are all initialised. A `ModuleSet` is always
+        // dependency-consistent and acyclic, so every module is emitted.
+        let nodes: Vec<&ModuleDescriptor> =
+            set.enabled.iter().filter_map(|id| self.get(id)).collect();
+        let mut pending: BTreeMap<&'static str, usize> = nodes
+            .iter()
+            .map(|d| {
+                let deps = d
+                    .dependencies
+                    .iter()
+                    .filter(|dep| set.enabled.contains(*dep))
+                    .count();
+                (d.id, deps)
+            })
+            .collect();
+        let mut ready: BTreeSet<&'static str> = pending
+            .iter()
+            .filter(|(_, n)| **n == 0)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut order = Vec::with_capacity(nodes.len());
+        while let Some(id) = ready.pop_first() {
+            pending.remove(id);
+            order.push(id);
+            for d in &nodes {
+                if d.dependencies.contains(&id) {
+                    if let Some(n) = pending.get_mut(d.id) {
+                        *n -= 1;
+                        if *n == 0 {
+                            ready.insert(d.id);
+                        }
                     }
                 }
             }
@@ -550,6 +576,29 @@ mod tests {
         assert_eq!(order, ["a", "b", "c", "d"]);
         let again = r.resolve(["c", "d"]).set;
         assert_eq!(set, again);
+    }
+
+    #[test]
+    fn initialization_order_breaks_ties_by_id_among_ready_modules() {
+        // a depends on z; b is independent. b and z are ready first, so id
+        // order gives b, z, then a (not depth-first z, a, b).
+        let mut r = ModuleRegistry::new();
+        r.register(module("a", &["z"])).unwrap();
+        r.register(module("b", &[])).unwrap();
+        r.register(module("z", &[])).unwrap();
+        let set = r.resolve(["a", "b", "z"]).set;
+        let order: Vec<_> = r.initialization_order(&set).iter().map(|d| d.id).collect();
+        assert_eq!(order, ["b", "z", "a"]);
+        // Diamond: m needs k and l, both need j; x is independent.
+        let mut r = ModuleRegistry::new();
+        r.register(module("m", &["l", "k"])).unwrap();
+        r.register(module("l", &["j"])).unwrap();
+        r.register(module("k", &["j"])).unwrap();
+        r.register(module("j", &[])).unwrap();
+        r.register(module("x", &[])).unwrap();
+        let set = r.resolve(["m", "x"]).set;
+        let order: Vec<_> = r.initialization_order(&set).iter().map(|d| d.id).collect();
+        assert_eq!(order, ["j", "k", "l", "m", "x"]);
     }
 
     #[test]

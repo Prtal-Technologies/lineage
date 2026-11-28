@@ -6,6 +6,7 @@
 //! This crate has no GUI dependencies so it can be tested and reused
 //! independently of the desktop application.
 
+pub mod card;
 pub mod file;
 pub mod gedcom;
 pub mod history;
@@ -13,6 +14,7 @@ pub mod layout;
 pub mod model;
 pub mod render_export;
 
+pub use card::CardText;
 pub use file::{load, save, write_atomic, FileError, FILE_EXTENSION};
 pub use gedcom::{
     export_gedcom, export_gedcom_as, export_gedcom_report, import_gedcom, load_gedcom_file,

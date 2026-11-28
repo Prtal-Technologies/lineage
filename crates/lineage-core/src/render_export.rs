@@ -26,6 +26,7 @@ use resvg::tiny_skia;
 use resvg::usvg;
 use thiserror::Error;
 
+use crate::card::{CardText, DATE_SIZE, NAME_SIZE};
 use crate::file::write_atomic;
 use crate::layout::{Rect, TreeLayout, TreeLayoutEngine};
 use crate::model::TreeDocument;
@@ -44,8 +45,6 @@ pub const PDF_MARGIN_PT: f32 = 36.0;
 pub const PDF_MAX_PAGE_PT: f32 = 14_400.0;
 
 const FONT_STACK: &str = "Ubuntu, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif";
-const NAME_SIZE: f32 = 14.0;
-const DATE_SIZE: f32 = 11.0;
 const BACKGROUND: &str = "#ffffff";
 const CARD_FILL: &str = "#f3f5f9";
 const CARD_STROKE: &str = "#8e9aab";
@@ -304,8 +303,12 @@ fn parse_svg(svg: &str) -> Result<usvg::Tree, ExportError> {
 pub fn missing_glyphs(doc: &TreeDocument) -> Vec<char> {
     let db = &fonts().options.fontdb;
     let mut chars = std::collections::BTreeSet::new();
-    for (name, dates) in card_texts(doc) {
-        chars.extend(name.chars().chain(dates.chars()));
+    for text in card_texts(doc) {
+        chars.extend(
+            text.name
+                .chars()
+                .chain(text.dates.iter().flat_map(|d| d.chars())),
+        );
     }
     chars
         .into_iter()
@@ -364,18 +367,10 @@ fn is_placeholder_family(name: &str) -> bool {
     n.eq_ignore_ascii_case("LastResort")
 }
 
-/// The (truncated) name and life-span lines of every card.
-fn card_texts(doc: &TreeDocument) -> impl Iterator<Item = (String, String)> + '_ {
+/// The name and date lines of every card.
+fn card_texts(doc: &TreeDocument) -> impl Iterator<Item = CardText> + '_ {
     let w = TreeLayoutEngine::default().config.node_width;
-    doc.people().map(move |p| card_lines(p, w))
-}
-
-fn card_lines(person: &crate::model::Person, card_w: f32) -> (String, String) {
-    // Same per-character budget as the on-screen cards; wide (CJK)
-    // characters count double.
-    let name = truncate(person.display_name(), ((card_w / 7.5) as usize).max(3));
-    let dates = truncate(&person.lifespan(), ((card_w / 6.0) as usize).max(3));
-    (name, dates)
+    doc.people().map(move |p| CardText::new(p, w))
 }
 
 /// Number formatting for SVG geometry: at most two decimals, no `-0`.
@@ -421,33 +416,6 @@ fn xml_escape(s: &str) -> String {
         }
     }
     out
-}
-
-/// Whether `c` is drawn about twice as wide as a Latin letter.
-fn is_wide(c: char) -> bool {
-    matches!(c as u32,
-        0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF
-        | 0x4E00..=0x9FFF | 0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
-        | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x20000..=0x3FFFD)
-}
-
-/// Shortens `s` to `budget` narrow-character widths, ending with `…`.
-fn truncate(s: &str, budget: usize) -> String {
-    let width = |c: char| if is_wide(c) { 2 } else { 1 };
-    if s.chars().map(width).sum::<usize>() <= budget {
-        return s.to_owned();
-    }
-    let mut t = String::new();
-    let mut used = 1; // room for the ellipsis
-    for c in s.chars() {
-        used += width(c);
-        if used > budget {
-            break;
-        }
-        t.push(c);
-    }
-    t.push('…');
-    t
 }
 
 fn line(out: &mut String, (x1, y1): (f32, f32), (x2, y2): (f32, f32)) {
@@ -572,27 +540,22 @@ fn build_svg(doc: &TreeDocument, layout: &TreeLayout, frame: Frame, font: &str) 
             num(r.w - 1.0),
             num(r.h - 1.0)
         ));
-        let (name, lifespan) = card_lines(person, r.w);
+        let text = CardText::new(person, r.w);
         // Baselines placed so each line's x-height is centred on its slot.
-        let name_y = if lifespan.is_empty() {
-            cy + NAME_SIZE * 0.35
-        } else {
-            cy - 9.0 + NAME_SIZE * 0.35
-        };
         s.push_str(&format!(
             "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"{NAME_COLOR}\">{}</text>\n",
             num(cx),
-            num(name_y),
+            num(cy + text.name_offset() + NAME_SIZE * 0.35),
             num(NAME_SIZE),
-            xml_escape(&name)
+            xml_escape(&text.name)
         ));
-        if !lifespan.is_empty() {
+        for (line, dy) in text.dates.iter().zip(text.date_offsets()) {
             s.push_str(&format!(
                 "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"{DATE_COLOR}\">{}</text>\n",
                 num(cx),
-                num(cy + 11.0 + DATE_SIZE * 0.35),
+                num(cy + dy + DATE_SIZE * 0.35),
                 num(DATE_SIZE),
-                xml_escape(&lifespan)
+                xml_escape(line)
             ));
         }
         s.push_str("</g>\n");
@@ -604,6 +567,7 @@ fn build_svg(doc: &TreeDocument, layout: &TreeLayout, frame: Frame, font: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::LayoutConfig;
     use crate::model::PersonData;
 
     fn person(name: &str, birth: &str, death: &str) -> PersonData {
@@ -1171,6 +1135,78 @@ mod tests {
     }
 
     #[test]
+    fn full_birth_and_death_dates_are_not_truncated_in_exports() {
+        let mut d = TreeDocument::new();
+        let a = d
+            .add_person(person("Eleanor", "February 15, 1944", "April 26, 2020"))
+            .unwrap();
+        d.add_partner(
+            a,
+            person("Theodore", "September 28, 1939", "September 28, 2020"),
+        )
+        .unwrap();
+        d.add_person(person("Short", "1944", "2020")).unwrap();
+        let svg = export_tree_svg(&d);
+        let xml = parses(&svg);
+        let texts: Vec<String> = xml
+            .descendants()
+            .filter(|n| n.has_tag_name("text"))
+            .filter_map(|n| n.text().map(str::to_owned))
+            .collect();
+        for want in [
+            "b. February 15, 1944",
+            "d. April 26, 2020",
+            "b. September 28, 1939",
+            "d. September 28, 2020",
+            "1944 – 2020",
+        ] {
+            assert!(
+                texts.iter().any(|t| t == want),
+                "{want:?} missing: {texts:?}"
+            );
+        }
+        assert!(!svg.contains('…'), "nothing is truncated:\n{svg}");
+
+        // Shaped with the real export fonts, every line sits inside its
+        // card with padding to spare, and lines do not overlap.
+        let layout = layout_of(&d);
+        let frame = Frame::padded(layout.bounds, PADDING);
+        let tree = parse_svg(&build_svg(&d, &layout, frame, &fonts().attrs)).unwrap();
+        let people = tree.node_by_id("people").expect("people group");
+        let usvg::Node::Group(people) = people else {
+            panic!("people is a group")
+        };
+        let mut checked = 0;
+        for card in people.children() {
+            let usvg::Node::Group(card) = card else {
+                continue;
+            };
+            let mut rect = None;
+            let mut lines = Vec::new();
+            for c in card.children() {
+                match c {
+                    usvg::Node::Path(p) => rect = Some(p.abs_bounding_box()),
+                    usvg::Node::Text(t) => lines.push(t.abs_bounding_box()),
+                    _ => {}
+                }
+            }
+            let rect = rect.expect("card rectangle");
+            let pad = 6.0 * rect.width() / LayoutConfig::default().node_width;
+            for l in &lines {
+                assert!(l.left() >= rect.left() + pad, "{l:?} in {rect:?}");
+                assert!(l.right() <= rect.right() - pad, "{l:?} in {rect:?}");
+                assert!(l.top() >= rect.top() + pad, "{l:?} in {rect:?}");
+                assert!(l.bottom() <= rect.bottom() - pad, "{l:?} in {rect:?}");
+            }
+            for w in lines.windows(2) {
+                assert!(w[0].bottom() <= w[1].top(), "overlap {w:?}");
+            }
+            checked += lines.len();
+        }
+        assert_eq!(checked, 3 + 2 + 2 + 1);
+    }
+
+    #[test]
     fn missing_glyphs_reports_characters_no_font_has() {
         let mut d = TreeDocument::new();
         // U+0378 is unassigned, so no font can contain it.
@@ -1188,15 +1224,5 @@ mod tests {
         assert_eq!(glyph_counts(&parse_svg(&svg).unwrap()).1, 1);
         assert!(missing_glyphs(&family()).is_empty());
         assert!(missing_glyphs(&TreeDocument::new()).is_empty());
-    }
-
-    #[test]
-    fn wide_characters_count_double_when_truncating() {
-        let name = "山".repeat(30);
-        let t = truncate(&name, 24);
-        assert_eq!(t, format!("{}…", "山".repeat(11)));
-        assert_eq!(truncate("山田", 4), "山田");
-        assert_eq!(truncate("abc", 3), "abc");
-        assert_eq!(truncate("abcd", 3), "ab…");
     }
 }

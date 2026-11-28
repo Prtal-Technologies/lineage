@@ -7,8 +7,8 @@ use eframe::egui::{
     Pos2, Rect, Sense, Stroke, StrokeKind,
 };
 use lineage_core::{
-    ExportFormat, GedcomImportResult, History, PersonData, PersonId, Restored, TreeDocument,
-    TreeLayout, TreeLayoutEngine, FILE_EXTENSION, GEDCOM_EXTENSION, MAX_PARENTS,
+    card, CardText, ExportFormat, GedcomImportResult, History, PersonData, PersonId, Restored,
+    TreeDocument, TreeLayout, TreeLayoutEngine, FILE_EXTENSION, GEDCOM_EXTENSION, MAX_PARENTS,
 };
 
 use crate::camera::Camera;
@@ -1378,8 +1378,8 @@ impl LineageApp {
         // --- nodes
         let hits: std::collections::BTreeSet<PersonId> =
             self.search_results.iter().copied().collect();
-        let name_font = FontId::proportional((14.0 * z).max(1.0));
-        let date_font = FontId::proportional((11.0 * z).max(1.0));
+        let name_font = FontId::proportional((card::NAME_SIZE * z).max(1.0));
+        let date_font = FontId::proportional((card::DATE_SIZE * z).max(1.0));
         let radius = CornerRadius::same((8.0 * z).clamp(0.0, 255.0) as u8);
         let hover_world = resp.hover_pos().map(|p| cam.to_world(canvas, p));
         let hovered = hover_world.and_then(|w| self.layout.hit_test(w.x, w.y));
@@ -1413,25 +1413,21 @@ impl LineageApp {
                 } else {
                     visuals.text_color()
                 };
-                let max_chars = ((r.width() / (7.5 * z)) as usize).max(3);
-                let lifespan = person.lifespan();
-                let name_pos = if lifespan.is_empty() {
-                    r.center()
-                } else {
-                    r.center() - vec2(0.0, 9.0 * z)
-                };
+                // Same lines and offsets as the image exports; the card
+                // text is laid out in world units and scaled by the zoom.
+                let text = CardText::new(person, r.width() / z);
                 painter.text(
-                    name_pos,
+                    r.center() + vec2(0.0, text.name_offset() * z),
                     Align2::CENTER_CENTER,
-                    truncate(person.display_name(), max_chars),
+                    &text.name,
                     name_font.clone(),
                     text_color,
                 );
-                if !lifespan.is_empty() {
+                for (line, dy) in text.dates.iter().zip(text.date_offsets()) {
                     painter.text(
-                        r.center() + vec2(0.0, 11.0 * z),
+                        r.center() + vec2(0.0, dy * z),
                         Align2::CENTER_CENTER,
-                        truncate(&lifespan, max_chars),
+                        line,
                         date_font.clone(),
                         visuals.weak_text_color(),
                     );
@@ -1936,25 +1932,9 @@ fn display_file(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn truncate(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_owned()
-    } else {
-        let mut t: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        t.push('…');
-        t
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn truncate_respects_char_boundaries() {
-        assert_eq!(truncate("short", 10), "short");
-        assert_eq!(truncate("ünïcödé names", 5), "ünïc…");
-    }
 
     #[test]
     fn candidate_label_includes_id() {
@@ -1972,6 +1952,54 @@ mod tests {
             candidate_label(d.person(b).unwrap()),
             "Link #2 Sam (b. 1900)"
         );
+    }
+
+    #[test]
+    fn canvas_cards_show_full_dates_within_the_card() {
+        let mut d = TreeDocument::new();
+        let a = d
+            .add_person(PersonData {
+                name: "Eleanor".into(),
+                birth: "February 15, 1944".into(),
+                death: "April 26, 2020".into(),
+                ..PersonData::default()
+            })
+            .unwrap();
+        let b = d
+            .add_person(PersonData {
+                name: "Theodore".into(),
+                birth: "September 28, 1939".into(),
+                death: "September 28, 2020".into(),
+                ..PersonData::default()
+            })
+            .unwrap();
+        let layout = TreeLayoutEngine::default().layout(&d);
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out.textures_delta.clear();
+        for (id, want) in [
+            (a, ["b. February 15, 1944", "d. April 26, 2020"]),
+            (b, ["b. September 28, 1939", "d. September 28, 2020"]),
+        ] {
+            let r = layout.rect(id).unwrap();
+            for z in [0.5_f32, 1.0, 2.0] {
+                // The canvas builds the text from the on-screen width.
+                let screen_w = r.w * z;
+                let text = CardText::new(d.person(id).unwrap(), screen_w / z);
+                assert_eq!(text.dates, want);
+                let font = FontId::proportional(card::DATE_SIZE * z);
+                for line in &text.dates {
+                    assert!(!line.contains('…'));
+                    let w = ctx.fonts_mut(|f| {
+                        f.layout_no_wrap(line.clone(), font.clone(), Color32::WHITE)
+                            .size()
+                            .x
+                    });
+                    let room = (r.w - 2.0 * card::TEXT_PADDING) * z;
+                    assert!(w <= room, "{line:?} is {w}px, card text room {room}px");
+                }
+            }
+        }
     }
 
     fn app_with_person() -> (LineageApp, PersonId) {

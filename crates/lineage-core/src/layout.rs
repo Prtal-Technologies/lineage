@@ -84,7 +84,7 @@ impl Default for LayoutConfig {
     fn default() -> Self {
         Self {
             node_width: 180.0,
-            node_height: 64.0,
+            node_height: 72.0,
             partner_gap: 30.0,
             sibling_gap: 40.0,
             component_gap: 100.0,
@@ -546,6 +546,33 @@ mod tests {
 
     fn p(n: &str) -> PersonData {
         PersonData::named(n)
+    }
+
+    #[test]
+    fn default_cards_fit_full_birth_and_death_dates() {
+        use crate::card::{date_budget, date_lines, CardText, DATE_SIZE, NAME_SIZE};
+        let c = LayoutConfig::default();
+        // The longest month name, on both lines, fits without truncation.
+        let lines = date_lines("September 28, 1901", "September 28, 2020", c.node_width);
+        assert_eq!(lines, ["b. September 28, 1901", "d. September 28, 2020"]);
+        assert!(date_budget(c.node_width) >= "d. abt. September 28, 2020".len());
+        // Name plus two date lines fit the card height with padding.
+        let mut d = TreeDocument::new();
+        let id = d
+            .add_person(PersonData {
+                name: "Eleanor".into(),
+                birth: "February 15, 1944".into(),
+                death: "April 26, 2020".into(),
+                ..PersonData::default()
+            })
+            .unwrap();
+        let layout = TreeLayoutEngine::default().layout(&d);
+        let r = layout.rect(id).unwrap();
+        let text = CardText::new(d.person(id).unwrap(), r.w);
+        assert_eq!(text.dates, ["b. February 15, 1944", "d. April 26, 2020"]);
+        let top = text.name_offset() - NAME_SIZE / 2.0;
+        let bottom = text.date_offsets()[1] + DATE_SIZE / 2.0;
+        assert!(r.h / 2.0 + top >= 10.0 && r.h / 2.0 - bottom >= 10.0);
     }
 
     fn assert_no_overlap(layout: &TreeLayout) {

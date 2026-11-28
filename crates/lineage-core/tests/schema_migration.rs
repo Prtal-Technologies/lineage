@@ -27,15 +27,19 @@ fn fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// A fixture's text with LF line endings, whatever the checkout did
+/// (Windows runners may convert to CRLF).
 fn fixture(name: &str) -> String {
-    fs::read_to_string(fixture_path(name)).unwrap()
+    fs::read_to_string(fixture_path(name))
+        .unwrap()
+        .replace("\r\n", "\n")
 }
 
 /// Copies a fixture into a fresh temp dir, returning the dir and the copy.
 fn copy_fixture(name: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(name);
-    fs::copy(fixture_path(name), &path).unwrap();
+    fs::write(&path, fixture(name)).unwrap();
     (dir, path)
 }
 

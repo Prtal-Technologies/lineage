@@ -1,0 +1,19 @@
+{
+  "pack_format_version": 1,
+  "id": "regional-historical-sample",
+  "name": "Historical Place Names (sample)",
+  "version": "1.0.0",
+  "category": "gazetteer",
+  "description": "Countries and cities with their historical names and other spellings.",
+  "author": "Lineage tests",
+  "license": "CC0-1.0",
+  "attribution": "Sample compiled for Lineage's tests from general reference facts.",
+  "min_app_version": "0.4.4-alpha",
+  "files": [
+    {
+      "path": "places.json",
+      "sha256": "0712d5541a836dea42f713ff34a5560d62baae42e8f6c3c1685ab0c26d92d795",
+      "size": 1979
+    }
+  ]
+}

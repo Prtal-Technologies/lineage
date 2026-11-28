@@ -7,8 +7,8 @@
 //! Everything here is pure Rust with no I/O; the gazetteer is compiled in
 //! (`gazetteer.txt`), so suggestions work offline and deterministically.
 
-use std::collections::{BTreeMap, HashSet};
-use std::sync::LazyLock;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 
 use crate::fuzzy;
 use crate::model::TreeDocument;
@@ -164,13 +164,45 @@ pub enum PlaceSource {
     Tree { count: usize },
     /// From the embedded offline gazetteer.
     Gazetteer,
+    /// From an enabled gazetteer data pack; [`PlaceSuggestion::pack`] says
+    /// which and what it knows about the place.
+    Pack,
+}
+
+/// A position in decimal degrees (WGS 84): latitude −90 ..= 90 (north
+/// positive), longitude −180 ..= 180 (east positive).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Coordinates {
+    pub lat: f64,
+    pub lon: f64,
+}
+
+/// What a gazetteer pack says about one of its places, beyond its name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackPlace {
+    /// Id of the pack the place came from.
+    pub pack_id: Arc<str>,
+    /// Display name of that pack (for attribution next to suggestions).
+    pub pack_name: Arc<str>,
+    /// The kind of place as the pack calls it (`"city"`, `"county"`, …).
+    pub kind: Option<String>,
+    pub coordinates: Option<Coordinates>,
+    /// Historical names and other spellings that also find the place.
+    pub aliases: Vec<String>,
+    /// A short free-text note (e.g. when it was renamed).
+    pub note: Option<String>,
 }
 
 /// One autocomplete suggestion for a place field.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlaceSuggestion {
     pub text: String,
     pub source: PlaceSource,
+    /// Details of a [`PlaceSource::Pack`] place.
+    pub pack: Option<Arc<PackPlace>>,
+    /// The alias (historical name or other spelling) the query matched,
+    /// when it did not match the place's current name.
+    pub matched_alias: Option<String>,
 }
 
 /// How a candidate matches the query; lower is better.
@@ -467,20 +499,36 @@ fn part_typos(part: &str, query: &[char], budget: usize) -> Option<(usize, Fuzzy
     best
 }
 
+/// Up to `limit` suggestions for a place field containing `query`, from
+/// the tree's places and the bundled base gazetteer only; see
+/// [`suggest_places_with`].
+pub fn suggest_places(
+    query: &str,
+    tree_places: &[(String, usize)],
+    limit: usize,
+) -> Vec<PlaceSuggestion> {
+    suggest_places_with(query, tree_places, &BASE_INDEX, limit)
+}
+
 /// Up to `limit` suggestions for a place field containing `query`.
 ///
 /// Places already in the tree (`tree_places`, as from
-/// [`TreeDocument::distinct_places`]) come first, then gazetteer entries.
+/// [`TreeDocument::distinct_places`]) come first, then gazetteer entries
+/// of `index` (the bundled base gazetteer, plus any gazetteer pack places
+/// it was built with, see [`PlaceIndex::with_base`]).
 /// Within each group a match at the start beats one at the start of a
 /// later word, which beats a part-by-part match (`"chicago, il"`), which
 /// beats one inside a word; tree places then rank by frequency and
-/// gazetteer places by name, then by curation order (for part-by-part and
-/// inner matches, broader jurisdictions first). Matching ignores
-/// case and spacing; entries that differ only by case or spacing are
-/// listed once: tree spellings are merged with their counts summed, shown
-/// as the most frequent spelling, and a gazetteer entry matching a tree
-/// place is dropped. An entry equal to the query itself is left out. An
-/// empty query suggests nothing.
+/// gazetteer places by name, then by curation order (pack places before
+/// base places; for part-by-part and inner matches, broader jurisdictions
+/// first). A gazetteer place also matches through its aliases (historical
+/// names, other spellings): `"constantinople"` suggests
+/// `"Istanbul, Turkey"`, reported in [`PlaceSuggestion::matched_alias`].
+/// Matching ignores case and spacing; entries that differ only by case or
+/// spacing are listed once: tree spellings are merged with their counts
+/// summed, shown as the most frequent spelling, and a gazetteer entry
+/// matching a tree place is dropped. An entry equal to the query itself
+/// is left out. An empty query suggests nothing.
 ///
 /// When those matches number fewer than `limit` (and the query is not
 /// oversized), places that match with a few typos ([`fuzzy_match`]: `"chicgao"`, `"springfeild, il"`,
@@ -489,9 +537,10 @@ fn part_typos(part: &str, query: &[char], budget: usize) -> Option<(usize, Fuzzy
 /// place's own name over a word of it, its start, or a broader part, then
 /// as above (frequency for tree places; for the gazetteer, broader
 /// jurisdictions first when a broader part matched, then name).
-pub fn suggest_places(
+pub fn suggest_places_with(
     query: &str,
     tree_places: &[(String, usize)],
+    index: &PlaceIndex,
     limit: usize,
 ) -> Vec<PlaceSuggestion> {
     let query = match_key(query);
@@ -527,28 +576,16 @@ pub fn suggest_places(
     }
     tree.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(b.2)));
 
-    // Name matches list alphabetically by the place's own name; looser
-    // matches put broader jurisdictions first ("tx" → Texas, then cities).
-    let mut gazetteer: Vec<(MatchKind, usize, &str, usize, &str)> = Vec::new();
-    for (index, entry) in gazetteer_entries().iter().enumerate() {
-        if let Some(kind) = match_kind(&entry.key, &query) {
-            if !seen.contains(&entry.key) {
-                let depth = if kind >= MatchKind::Segments {
-                    entry.depth
-                } else {
-                    0
-                };
-                gazetteer.push((kind, depth, entry.name(), index, &entry.text));
-            }
-        }
-    }
+    let exact = index.exact_matches(&query, &seen, limit.saturating_sub(tree.len()));
+    let mut gazetteer: Vec<(MatchKind, usize, &str, usize, usize)> = exact
+        .iter()
+        .map(|(&entry, &(kind, _, depth, name, key))| (kind, depth, name, entry, key))
+        .collect();
     gazetteer.sort_unstable();
 
     // Typo-tolerant fallback, only when the exact matches leave room.
-    // (typos and hit, count, text) and (typos and hit, depth, name,
-    // curation index, text), like the exact groups above.
     let mut fuzzy_tree: Vec<(FuzzyRank, usize, &str)> = Vec::new();
-    let mut fuzzy_gazetteer: Vec<(FuzzyRank, usize, &str, usize, &str)> = Vec::new();
+    let mut fuzzy_gazetteer: Vec<(FuzzyRank, usize, &str, usize, usize)> = Vec::new();
     if tree.len() + gazetteer.len() < limit && fuzzy_query_ok(&query) {
         for (key, &(total, _, place)) in &grouped {
             if seen.contains(key.as_str()) {
@@ -560,46 +597,36 @@ pub fn suggest_places(
             }
         }
         fuzzy_tree.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(b.2)));
-        for (index, entry) in gazetteer_entries().iter().enumerate() {
-            if seen.contains(&entry.key) || match_kind(&entry.key, &query).is_some() {
-                continue;
-            }
-            if let Some(rank) = fuzzy_match(&entry.key, &query) {
-                let depth = if rank.1 == FuzzyHit::Jurisdiction {
-                    entry.depth
-                } else {
-                    0
-                };
-                fuzzy_gazetteer.push((rank, depth, entry.name(), index, &entry.text));
-            }
-        }
+        fuzzy_gazetteer = index
+            .fuzzy_matches(&query, &seen, &exact)
+            .into_iter()
+            .map(|(entry, (rank, _, depth, name, key))| (rank, depth, name, entry, key))
+            .collect();
         fuzzy_gazetteer.sort_unstable();
     }
 
+    let tree_suggestion = |(count, text): (usize, &str)| PlaceSuggestion {
+        text: text.to_owned(),
+        source: PlaceSource::Tree { count },
+        pack: None,
+        matched_alias: None,
+    };
     tree.into_iter()
-        .map(|(_, count, text)| PlaceSuggestion {
-            text: text.to_owned(),
-            source: PlaceSource::Tree { count },
-        })
-        .chain(gazetteer.into_iter().map(|(.., text)| PlaceSuggestion {
-            text: text.to_owned(),
-            source: PlaceSource::Gazetteer,
-        }))
+        .map(|(_, count, text)| tree_suggestion((count, text)))
+        .chain(
+            gazetteer
+                .into_iter()
+                .map(|(.., entry, key)| index.suggestion(entry, key)),
+        )
         .chain(
             fuzzy_tree
                 .into_iter()
-                .map(|(_, count, text)| PlaceSuggestion {
-                    text: text.to_owned(),
-                    source: PlaceSource::Tree { count },
-                }),
+                .map(|(_, count, text)| tree_suggestion((count, text))),
         )
         .chain(
             fuzzy_gazetteer
                 .into_iter()
-                .map(|(.., text)| PlaceSuggestion {
-                    text: text.to_owned(),
-                    source: PlaceSource::Gazetteer,
-                }),
+                .map(|(.., entry, key)| index.suggestion(entry, key)),
         )
         .take(limit)
         .collect()
@@ -608,41 +635,362 @@ pub fn suggest_places(
 /// The embedded gazetteer source; see the format notes at its top.
 const GAZETTEER_DATA: &str = include_str!("gazetteer.txt");
 
-/// One gazetteer place with its precomputed match key.
-struct GazetteerEntry {
-    text: String,
-    key: String,
-    /// Byte length of the first part of `key` (the place's own name).
-    name_len: usize,
-    /// Number of jurisdiction levels (1 for a country).
-    depth: usize,
+/// One place to put in a [`PlaceIndex`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaceRecord {
+    /// The canonical place, in full jurisdictions, most specific first.
+    pub text: String,
+    /// Other names that find it. An alias without a comma replaces the
+    /// place's own name (`"Leningrad"` for `"Saint Petersburg, Russia"`
+    /// matches as `"Leningrad, Russia"`); one with commas is a complete
+    /// alternative place (`"Bytown, Canada West"`).
+    pub aliases: Vec<String>,
+    pub pack: Option<Arc<PackPlace>>,
 }
 
-impl GazetteerEntry {
+/// One indexed place.
+struct IndexedPlace {
+    text: String,
+    /// Match key of `text`.
+    key: String,
+    pack: Option<Arc<PackPlace>>,
+}
+
+/// One searchable name of an indexed place: its canonical text or an alias.
+struct IndexedKey {
+    key: String,
+    entry: u32,
+    /// Byte length of the first part of `key` (the place's own name).
+    name_len: u32,
+    /// Number of jurisdiction levels (1 for a country).
+    depth: u32,
+    /// [`letter_mask`] of `key`.
+    mask: u64,
+    /// The alias as written, for alias keys.
+    alias: Option<String>,
+}
+
+impl IndexedKey {
     fn name(&self) -> &str {
-        &self.key[..self.name_len]
+        &self.key[..self.name_len as usize]
     }
 }
 
-fn gazetteer_entries() -> &'static [GazetteerEntry] {
-    static ENTRIES: LazyLock<Vec<GazetteerEntry>> = LazyLock::new(|| {
-        parse_gazetteer(GAZETTEER_DATA)
-            .expect("embedded gazetteer is well-formed")
-            .into_iter()
-            .map(|text| {
-                let key = match_key(&text);
-                let name_len = key.find(", ").unwrap_or(key.len());
-                let depth = key.matches(", ").count() + 1;
-                GazetteerEntry {
-                    text,
-                    key,
-                    name_len,
-                    depth,
+/// Best match of one place across its keys: how it matched, whether
+/// through an alias, depth, name, key index.
+type Hit<'a, K> = (K, bool, usize, &'a str, usize);
+
+/// A searchable set of gazetteer places: the bundled base gazetteer
+/// ([`PlaceIndex::base`]), optionally with gazetteer pack places in front
+/// ([`PlaceIndex::with_base`]).
+///
+/// Every key (canonical name or alias) is indexed by each of its word
+/// starts in one sorted array, so prefix, word-prefix and part-by-part
+/// matches are found by binary search instead of a scan; a scan for
+/// matches inside words only runs when those leave free slots. The typo
+/// pass skips every key that lacks more of the query's letters than the
+/// query's typo budget allows (a cheap, exact pre-filter).
+pub struct PlaceIndex {
+    entries: Vec<IndexedPlace>,
+    keys: Vec<IndexedKey>,
+    /// (key, byte offset) of every word start, sorted by the key's suffix
+    /// from there.
+    words: Vec<(u32, u32)>,
+    pack_entries: usize,
+}
+
+impl std::fmt::Debug for PlaceIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlaceIndex")
+            .field("entries", &self.entries.len())
+            .field("pack_entries", &self.pack_entries)
+            .field("keys", &self.keys.len())
+            .finish()
+    }
+}
+
+/// A 64-bit signature of the letters and digits in `s` (a match key):
+/// ASCII letters and digits have a bit each, other alphanumeric
+/// characters share the remaining bits by code point. A query letter whose
+/// bit is missing is certainly missing from `s`.
+fn letter_mask(s: &str) -> u64 {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .fold(0, |m, c| m | 1 << char_bit(c))
+}
+
+fn char_bit(c: char) -> u32 {
+    match c {
+        'a'..='z' => c as u32 - 'a' as u32,
+        '0'..='9' => 26 + c as u32 - '0' as u32,
+        _ => 36 + c as u32 % 28,
+    }
+}
+
+static BASE_TEXTS: LazyLock<Vec<String>> =
+    LazyLock::new(|| parse_gazetteer(GAZETTEER_DATA).expect("embedded gazetteer is well-formed"));
+
+static BASE_INDEX: LazyLock<Arc<PlaceIndex>> = LazyLock::new(|| {
+    Arc::new(PlaceIndex::new(BASE_TEXTS.iter().map(|text| PlaceRecord {
+        text: text.clone(),
+        aliases: Vec::new(),
+        pack: None,
+    })))
+});
+
+impl PlaceIndex {
+    /// Indexes `records` in order. Records whose text is empty or equal
+    /// (ignoring case and spacing) to an earlier one are dropped, as are
+    /// aliases equal to the place itself or repeated.
+    pub fn new(records: impl IntoIterator<Item = PlaceRecord>) -> Self {
+        let mut index = PlaceIndex {
+            entries: Vec::new(),
+            keys: Vec::new(),
+            words: Vec::new(),
+            pack_entries: 0,
+        };
+        let mut primary = HashSet::new();
+        for record in records {
+            let text = record
+                .text
+                .split(',')
+                .map(collapse_whitespace)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let key = match_key(&text);
+            if key.is_empty() || !primary.insert(key.clone()) {
+                continue;
+            }
+            let Ok(entry) = u32::try_from(index.entries.len()) else {
+                break;
+            };
+            index.push_key(key.clone(), entry, None);
+            let rest = &key[key.find(", ").unwrap_or(key.len())..];
+            let mut own = HashSet::from([key.clone()]);
+            for alias in &record.aliases {
+                let shown = alias
+                    .split(',')
+                    .map(collapse_whitespace)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let alias_key = if alias.contains(',') {
+                    match_key(&shown)
+                } else {
+                    format!("{}{rest}", match_key(&shown))
+                };
+                if shown.is_empty() || !own.insert(alias_key.clone()) {
+                    continue;
                 }
-            })
-            .collect()
-    });
-    &ENTRIES
+                index.push_key(alias_key, entry, Some(shown));
+            }
+            if record.pack.is_some() {
+                index.pack_entries += 1;
+            }
+            index.entries.push(IndexedPlace {
+                text,
+                key,
+                pack: record.pack,
+            });
+        }
+        let keys = &index.keys;
+        index.words.sort_unstable_by(|&(a, i), &(b, j)| {
+            keys[a as usize].key[i as usize..].cmp(&keys[b as usize].key[j as usize..])
+        });
+        index
+    }
+
+    /// `records` (typically gazetteer pack places) followed by the bundled
+    /// base gazetteer, so a pack place replaces an identical base place.
+    pub fn with_base(records: impl IntoIterator<Item = PlaceRecord>) -> Self {
+        let base = BASE_TEXTS.iter().map(|text| PlaceRecord {
+            text: text.clone(),
+            aliases: Vec::new(),
+            pack: None,
+        });
+        Self::new(records.into_iter().chain(base))
+    }
+
+    /// The bundled base gazetteer, built once on first use.
+    pub fn base() -> Arc<PlaceIndex> {
+        BASE_INDEX.clone()
+    }
+
+    /// Number of places.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Number of places that came from gazetteer packs.
+    pub fn pack_len(&self) -> usize {
+        self.pack_entries
+    }
+
+    /// Every place, in index order.
+    pub fn texts(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.entries.iter().map(|e| e.text.as_str())
+    }
+
+    /// The pack details of the place written `text` (compared ignoring
+    /// case and spacing), if it came from a gazetteer pack.
+    pub fn pack_place(&self, text: &str) -> Option<&Arc<PackPlace>> {
+        let key = match_key(text);
+        self.word_range(&key)
+            .iter()
+            .map(|&(k, _)| &self.keys[k as usize])
+            .find(|k| k.alias.is_none() && k.key == key)
+            .and_then(|k| self.entries[k.entry as usize].pack.as_ref())
+    }
+
+    fn push_key(&mut self, key: String, entry: u32, alias: Option<String>) {
+        let Ok(k) = u32::try_from(self.keys.len()) else {
+            return;
+        };
+        let mut prev_alnum = false;
+        for (i, c) in key.char_indices() {
+            if !prev_alnum {
+                if let Ok(i) = u32::try_from(i) {
+                    self.words.push((k, i));
+                }
+            }
+            prev_alnum = c.is_alphanumeric();
+        }
+        let name_len = key.find(", ").unwrap_or(key.len());
+        self.keys.push(IndexedKey {
+            name_len: u32::try_from(name_len).unwrap_or(0),
+            depth: u32::try_from(key.matches(", ").count() + 1).unwrap_or(u32::MAX),
+            mask: letter_mask(&key),
+            key,
+            entry,
+            alias,
+        });
+    }
+
+    /// Word starts whose suffix starts with `prefix`.
+    fn word_range(&self, prefix: &str) -> &[(u32, u32)] {
+        let suffix = |&(k, i): &(u32, u32)| &self.keys[k as usize].key[i as usize..];
+        let start = self.words.partition_point(|w| suffix(w) < prefix);
+        let len = self.words[start..].partition_point(|w| suffix(w).starts_with(prefix));
+        &self.words[start..start + len]
+    }
+
+    fn suggestion(&self, entry: usize, key: usize) -> PlaceSuggestion {
+        let e = &self.entries[entry];
+        PlaceSuggestion {
+            text: e.text.clone(),
+            source: if e.pack.is_some() {
+                PlaceSource::Pack
+            } else {
+                PlaceSource::Gazetteer
+            },
+            pack: e.pack.clone(),
+            matched_alias: self.keys[key].alias.clone(),
+        }
+    }
+
+    fn consider_exact<'a>(
+        &'a self,
+        k: usize,
+        query: &str,
+        seen: &HashSet<String>,
+        best: &mut HashMap<usize, Hit<'a, MatchKind>>,
+    ) {
+        let key = &self.keys[k];
+        let entry = key.entry as usize;
+        if seen.contains(&self.entries[entry].key) {
+            return;
+        }
+        if let Some(kind) = match_kind(&key.key, query) {
+            let depth = if kind >= MatchKind::Segments {
+                key.depth as usize
+            } else {
+                0
+            };
+            let hit = (kind, key.alias.is_some(), depth, key.name(), k);
+            best.entry(entry)
+                .and_modify(|b| *b = (*b).min(hit))
+                .or_insert(hit);
+        }
+    }
+
+    /// Places matching `query` exactly (see [`match_kind`]), by their best
+    /// key. Every prefix, word-prefix and part-by-part match is found
+    /// through the word index; matches inside a word are only looked for
+    /// (by a scan) when the others number fewer than `needed`, since they
+    /// rank after all of them.
+    fn exact_matches(
+        &self,
+        query: &str,
+        seen: &HashSet<String>,
+        needed: usize,
+    ) -> HashMap<usize, Hit<'_, MatchKind>> {
+        let mut best = HashMap::new();
+        if needed == 0 {
+            return best;
+        }
+        // A part-by-part match starts its first part at a word start of
+        // the candidate, as it typed or as its abbreviation's expansion.
+        let first = query.split(", ").next().unwrap_or(query);
+        for prefix in std::iter::once(first).chain(expand_abbreviation(first)) {
+            for &(k, _) in self.word_range(prefix) {
+                self.consider_exact(k as usize, query, seen, &mut best);
+            }
+        }
+        let strong = best.values().filter(|h| h.0 < MatchKind::Substring).count();
+        if strong < needed {
+            for k in 0..self.keys.len() {
+                self.consider_exact(k, query, seen, &mut best);
+            }
+        }
+        best
+    }
+
+    /// Places (not in `seen` or `exact`) matching `query` with typos, by
+    /// their best key.
+    fn fuzzy_matches(
+        &self,
+        query: &str,
+        seen: &HashSet<String>,
+        exact: &HashMap<usize, Hit<'_, MatchKind>>,
+    ) -> HashMap<usize, Hit<'_, FuzzyRank>> {
+        // Each typo leaves at most one of the query's letters out of the
+        // candidate; abbreviations match their expansion, so their own
+        // letters prove nothing.
+        let (mut mask, mut budget) = (0u64, 0usize);
+        for q in query.split(", ") {
+            budget += fuzzy::max_typos(q.chars().count());
+            if expand_abbreviation(q).is_none() {
+                mask |= letter_mask(q);
+            }
+        }
+        let mut best: HashMap<usize, Hit<'_, FuzzyRank>> = HashMap::new();
+        for (k, key) in self.keys.iter().enumerate() {
+            let entry = key.entry as usize;
+            if (mask & !key.mask).count_ones() as usize > budget
+                || exact.contains_key(&entry)
+                || seen.contains(&self.entries[entry].key)
+            {
+                continue;
+            }
+            if let Some(rank) = fuzzy_match(&key.key, query) {
+                let depth = if rank.1 == FuzzyHit::Jurisdiction {
+                    key.depth as usize
+                } else {
+                    0
+                };
+                let hit = (rank, key.alias.is_some(), depth, key.name(), k);
+                best.entry(entry)
+                    .and_modify(|b| *b = (*b).min(hit))
+                    .or_insert(hit);
+            }
+        }
+        best
+    }
 }
 
 /// Every place of the compiled-in offline gazetteer, in curation order:
@@ -655,7 +1003,7 @@ fn gazetteer_entries() -> &'static [GazetteerEntry] {
 /// `"London, Greater London, England, United Kingdom"`,
 /// `"Toronto, Ontario, Canada"`.
 pub fn gazetteer() -> impl ExactSizeIterator<Item = &'static str> {
-    gazetteer_entries().iter().map(|e| e.text.as_str())
+    BASE_TEXTS.iter().map(String::as_str)
 }
 
 /// Expands the line-based gazetteer source into full place names.
@@ -1311,5 +1659,75 @@ mod tests {
         assert!(suggest_places(&pasted, &[], 8).is_empty());
         let pasted = "chicgao, ".repeat(20_000);
         assert!(suggest_places(&pasted, &[], 8).is_empty());
+    }
+
+    #[test]
+    fn indexed_search_finds_exactly_what_a_full_scan_finds() {
+        let index = PlaceIndex::with_base([PlaceRecord {
+            text: "Istanbul, Turkey".to_owned(),
+            aliases: vec![
+                "Constantinople".to_owned(),
+                "Bytown, Canada West".to_owned(),
+            ],
+            pack: None,
+        }]);
+        let queries = [
+            "s",
+            "spring",
+            "springfield, il",
+            "il",
+            "us",
+            "gb",
+            "chicago, il",
+            "york",
+            "ork",
+            "new y",
+            "county",
+            "dublin, ireland",
+            "constant",
+            "bytown, can",
+            "chicgao",
+            "illnois",
+            "springfeild, il",
+            "constantinopel",
+            "hicgao",
+            "x",
+            "st.",
+            "-on",
+            "upon",
+            "gdańsk",
+            "münchen",
+            "zürich",
+            "turkey",
+        ];
+        for q in queries {
+            let q = match_key(q);
+            let seen = HashSet::from([q.clone()]);
+            fn top<'a>(
+                hits: &HashMap<usize, Hit<'a, MatchKind>>,
+            ) -> Vec<(MatchKind, usize, &'a str, usize, usize)> {
+                let mut v: Vec<_> = hits
+                    .iter()
+                    .map(|(&e, &(kind, _, depth, name, key))| (kind, depth, name, e, key))
+                    .collect();
+                v.sort_unstable();
+                v.truncate(8);
+                v
+            }
+            let full = index.exact_matches(&q, &seen, usize::MAX);
+            assert_eq!(top(&index.exact_matches(&q, &seen, 8)), top(&full), "{q}");
+            // The letter pre-filter never drops a typo match.
+            let fuzzy = index.fuzzy_matches(&q, &seen, &full);
+            let brute: HashSet<usize> = index
+                .keys
+                .iter()
+                .filter(|k| {
+                    let e = k.entry as usize;
+                    !full.contains_key(&e) && fuzzy_match(&k.key, &q).is_some()
+                })
+                .map(|k| k.entry as usize)
+                .collect();
+            assert_eq!(fuzzy.keys().copied().collect::<HashSet<_>>(), brute, "{q}");
+        }
     }
 }

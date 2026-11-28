@@ -28,9 +28,10 @@ code, and Lineage never downloads them on its own.
 | `localization` | `Localization` |
 | `historical-reference-datasets` | `HistoricalReferenceDatasets` |
 
-This release ships the manager and UI; features consume packs through
-`PackManager::active_in(category)` and `PackManager::read_file(id, path)` (which re-verifies the
-file's SHA-256 on every read).
+Features consume packs through `PackManager::active_in(category)` and
+`PackManager::read_file(id, path)` (which re-verifies the file's SHA-256 on every read). The first
+consumer is place autocomplete, which reads `gazetteer` packs (v0.4.4-alpha); their data format
+is described in [gazetteer-packs.md](gazetteer-packs.md).
 
 ## Manifest format (`pack_format_version` 1)
 

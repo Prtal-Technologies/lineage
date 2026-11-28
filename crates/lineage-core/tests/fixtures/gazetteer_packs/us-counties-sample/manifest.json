@@ -1,0 +1,24 @@
+{
+  "pack_format_version": 1,
+  "id": "us-counties-sample",
+  "name": "US Counties & Places (sample)",
+  "version": "1.0.0",
+  "category": "gazetteer",
+  "description": "A small sample of US counties and populated places with their county, state and country.",
+  "author": "Lineage tests",
+  "license": "CC0-1.0",
+  "attribution": "Sample compiled for Lineage's tests from public-domain US Census Bureau Gazetteer facts.",
+  "min_app_version": "0.4.4-alpha",
+  "files": [
+    {
+      "path": "README.md",
+      "sha256": "ac6506a9bd8b1accc8a14c44cdaa553aa9ba013b946b2a3ee93be6841dd1cd05",
+      "size": 75
+    },
+    {
+      "path": "places.json",
+      "sha256": "2cc5663d781ecb395d34abd09c540838f6b7d5a986841c9e4feeb59fe835d5de",
+      "size": 2384
+    }
+  ]
+}

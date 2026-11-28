@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui::{
@@ -12,12 +12,13 @@ use eframe::egui::{
 };
 use lineage_core::{
     card, find_relationships, modules::dynasty, normalize_date, normalize_place, prune_collapsed,
-    scan_duplicates_with, suggest_dates, suggest_places, BranchFocus, CardFeatures, CardText,
-    Confidence, DuplicateCandidate, DuplicateScan, ExportFormat, ExportOptions, GedcomImportResult,
-    History, MarriageData, ModuleRegistry, ModuleSet, NamePart, PackIssue, PackManager, PackStatus,
-    PackStore, PersonData, PersonId, PlaceSource, RelationshipPath, RelationshipSummary, Restored,
-    ScanOptions, TreeDocument, TreeError, TreeLayout, TreeLayoutEngine, TreeView,
-    DEFAULT_CANDIDATE_LIMIT, FILE_EXTENSION, GEDCOM_EXTENSION, MAX_PARENTS, MAX_RELATIONSHIP_PATHS,
+    scan_duplicates_with, suggest_dates, suggest_places_with, BranchFocus, CardFeatures, CardText,
+    Confidence, DuplicateCandidate, DuplicateScan, ExportFormat, ExportOptions, GazetteerCache,
+    GazetteerLoad, GedcomImportResult, History, MarriageData, ModuleRegistry, ModuleSet, NamePart,
+    PackIssue, PackManager, PackStatus, PackStore, PersonData, PersonId, PlaceIndex, PlaceSource,
+    PlaceSuggestion, RelationshipPath, RelationshipSummary, Restored, ScanOptions, TreeDocument,
+    TreeError, TreeLayout, TreeLayoutEngine, TreeView, DEFAULT_CANDIDATE_LIMIT, FILE_EXTENSION,
+    GEDCOM_EXTENSION, MAX_PARENTS, MAX_RELATIONSHIP_PATHS,
 };
 
 use crate::camera::Camera;
@@ -199,6 +200,55 @@ const DATE_SUGGESTION_LIMIT: usize = 6;
 
 /// Distinct places of the tree with counts, shared with the popup closure.
 type TreePlaces = Arc<Vec<(String, usize)>>;
+
+/// The last place query and its suggestions. egui asks for suggestions on
+/// every frame a place field has focus; with large gazetteer packs that
+/// would repeat the same search each frame.
+type PlaceMemo = Option<(String, Vec<PlaceSuggestion>)>;
+
+/// Everything a place field's popup needs: the tree's places, the place
+/// index (base gazetteer plus enabled gazetteer packs) and the memo, valid
+/// for exactly this pair (a new pair starts a new memo).
+struct PlaceCompleter {
+    tree: TreePlaces,
+    index: Arc<PlaceIndex>,
+    memo: Arc<Mutex<PlaceMemo>>,
+}
+
+impl PlaceCompleter {
+    fn suggest(&self, query: &str) -> Vec<PlaceSuggestion> {
+        let mut memo = self.memo.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((q, s)) = memo.as_ref() {
+            if q == query {
+                return s.clone();
+            }
+        }
+        let s = suggest_places_with(query, &self.tree, &self.index, PLACE_SUGGESTION_LIMIT);
+        *memo = Some((query.to_owned(), s.clone()));
+        s
+    }
+}
+
+/// Popup description of a place suggestion: tree count, or for a
+/// gazetteer pack place the alias it matched, its kind and the pack.
+fn place_suggestion_description(s: &PlaceSuggestion) -> Option<String> {
+    match s.source {
+        PlaceSource::Tree { count } => Some(format!("{count}× in tree")),
+        PlaceSource::Gazetteer => None,
+        PlaceSource::Pack => {
+            let pack = s.pack.as_ref()?;
+            let parts: Vec<String> = s
+                .matched_alias
+                .as_ref()
+                .map(|a| format!("as “{a}”"))
+                .into_iter()
+                .chain(pack.kind.clone())
+                .chain(std::iter::once(pack.pack_name.to_string()))
+                .collect();
+            Some(parts.join(" · "))
+        }
+    }
+}
 
 /// Widget id of the ribbon search field.
 fn search_id() -> egui::Id {
@@ -539,6 +589,8 @@ struct PacksLayout {
     removes: Vec<(String, Rect)>,
     /// Status line of each pack.
     statuses: Vec<(String, String)>,
+    /// Place-data line of each enabled gazetteer pack.
+    gazetteer: Vec<(String, String)>,
     install: Option<Rect>,
     choose_dir: Option<Rect>,
     confirm_remove: Option<Rect>,
@@ -646,6 +698,13 @@ pub struct LineageApp {
     link_cache: Option<(LinkCacheKey, Vec<PersonId>)>,
     /// (revision, distinct places) for place autocomplete.
     places_cache: Option<(u64, TreePlaces)>,
+    /// Enabled gazetteer packs, loaded on the first place query (or when
+    /// the Data Packs… dialog shows them) and reloaded when they change.
+    gazetteer: GazetteerCache,
+    /// Suggestion memo of the current (tree places, place index) pair.
+    place_memo: Option<(TreePlaces, Arc<PlaceIndex>, Arc<Mutex<PlaceMemo>>)>,
+    /// The gazetteer load whose pack errors were last reported.
+    gazetteer_reported: Option<Arc<GazetteerLoad>>,
     /// Normalise a place field's text when it loses focus after an edit.
     auto_format_places: bool,
 
@@ -786,6 +845,9 @@ impl LineageApp {
             revision: 0,
             link_cache: None,
             places_cache: None,
+            gazetteer: GazetteerCache::new(),
+            place_memo: None,
+            gazetteer_reported: None,
             auto_format_places: true,
             theme: Theme::default(),
             theme_applied: None,
@@ -1417,6 +1479,9 @@ impl LineageApp {
             .store()
             .recover()
             .and_then(|_| self.packs.refresh());
+        // Re-read gazetteer packs on next use: files may have been repaired
+        // without any manifest change.
+        self.gazetteer.invalidate();
         if let Err(e) = result {
             self.pack_message = Some(format!("Could not read the data packs folder: {e}"));
         }
@@ -1991,6 +2056,43 @@ impl LineageApp {
                 places
             }
         }
+    }
+
+    /// The gazetteer of the enabled gazetteer packs (the built-in one when
+    /// there are none), loading it if the packs changed. A pack that can not
+    /// be read is left out and reported once in the status bar.
+    fn place_gazetteer(&mut self) -> Arc<GazetteerLoad> {
+        let load = self.gazetteer.get(&self.packs);
+        let reported = self
+            .gazetteer_reported
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(r, &load));
+        if !reported {
+            if let Some(f) = load.errors.first() {
+                self.status = format!(
+                    "Gazetteer pack “{}” could not be used ({}); place suggestions use the \
+                     other packs and the built-in gazetteer",
+                    f.name, f.error
+                );
+            }
+            self.gazetteer_reported = Some(load.clone());
+        }
+        load
+    }
+
+    /// Tree places, place index and suggestion memo for place fields.
+    fn place_completer(&mut self) -> PlaceCompleter {
+        let tree = self.tree_places();
+        let index = self.place_gazetteer().index.clone();
+        let memo = match &self.place_memo {
+            Some((t, i, memo)) if Arc::ptr_eq(t, &tree) && Arc::ptr_eq(i, &index) => memo.clone(),
+            _ => {
+                let memo = Arc::new(Mutex::new(None));
+                self.place_memo = Some((tree.clone(), index.clone(), memo.clone()));
+                memo
+            }
+        };
+        PlaceCompleter { tree, index, memo }
     }
 
     /// Closes the typing session, dropping its step if nothing changed.
@@ -3212,7 +3314,7 @@ impl LineageApp {
             clear_text_undo(ui.ctx(), &self.doc.partners_of(id));
         }
 
-        let places = self.tree_places();
+        let places = self.place_completer();
         let houses = self.tree_houses();
         // Edit a copy so the pre-edit document is still intact when the
         // first keystroke of a session records its undo step.
@@ -3455,7 +3557,7 @@ impl LineageApp {
     ) -> Option<(PersonId, TextField, MarriageData)> {
         // Edit a copy, as for the person fields above.
         let mut data = self.doc.marriage(id, partner)?.clone();
-        let places = self.tree_places();
+        let places = self.place_completer();
         let mut edited = None;
         ui.indent(("marriage", partner), |ui| {
             egui::Grid::new(("marriage_fields", partner))
@@ -4803,6 +4905,12 @@ impl LineageApp {
         {
             self.packs_layout = PacksLayout::default();
         }
+        // Place counts and load problems of enabled gazetteer packs.
+        let gazetteer = (!self
+            .packs
+            .active_in(lineage_core::PackCategory::Gazetteer)
+            .is_empty())
+        .then(|| self.place_gazetteer());
         // Leave room for the modal's frame at the minimum window size.
         let screen = ctx.content_rect();
         let max_height = (screen.height() - 150.0).max(120.0);
@@ -4918,6 +5026,21 @@ impl LineageApp {
                             ui.visuals().warn_fg_color
                         };
                         ui.colored_label(color, text);
+                        if let Some((text, ok)) = gazetteer
+                            .as_deref()
+                            .filter(|_| self.packs.is_active(&p.id))
+                            .and_then(|g| gazetteer_status_line(g, &p.id))
+                        {
+                            #[cfg(test)]
+                            self.packs_layout
+                                .gazetteer
+                                .push((p.id.clone(), text.clone()));
+                            if ok {
+                                ui.weak(text);
+                            } else {
+                                ui.colored_label(ui.visuals().warn_fg_color, text);
+                            }
+                        }
                         if self.confirm_pack_remove.as_deref() == Some(p.id.as_str()) {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label("Delete this pack from the folder?");
@@ -5668,6 +5791,30 @@ fn pack_status_line(packs: &PackManager, p: &lineage_core::InstalledPack) -> (St
     }
 }
 
+/// What place suggestions get from an enabled gazetteer pack: its place
+/// count and dataset versions, or why it was left out (and `false`).
+fn gazetteer_status_line(load: &GazetteerLoad, id: &str) -> Option<(String, bool)> {
+    if let Some(e) = load.error(id) {
+        return Some((
+            format!("⚠ Place data not used: {e} — place suggestions fall back to the built-in gazetteer"),
+            false,
+        ));
+    }
+    let info = load.info(id)?;
+    let mut line = format!(
+        "{} place{} in place suggestions",
+        info.entries,
+        if info.entries == 1 { "" } else { "s" }
+    );
+    for d in &info.datasets {
+        line.push_str(&format!(" · Dataset: {} {}", d.name, d.version));
+        if let Some(src) = &d.source {
+            line.push_str(&format!(" ({src})"));
+        }
+    }
+    Some((line, true))
+}
+
 /// Tooltip of a ribbon button, naming its shortcut.
 fn ribbon_action_hint(action: MenuAction, theme: Theme) -> String {
     match action {
@@ -5968,7 +6115,7 @@ fn place_field(
     ui: &mut egui::Ui,
     text: &mut String,
     field: TextField,
-    places: &[(String, usize)],
+    places: &PlaceCompleter,
 ) -> egui::Response {
     let output = egui::CompletionPopup::new(field.widget_id())
         // The whole text before the cursor is the query.
@@ -5983,15 +6130,15 @@ fn place_field(
                 if query.word_range.end.0 != query.text.chars().count() {
                     return Vec::new();
                 }
-                suggest_places(query.text, places, PLACE_SUGGESTION_LIMIT)
+                places
+                    .suggest(query.text)
                     .into_iter()
                     .map(|s| {
+                        let description = place_suggestion_description(&s);
                         let suggestion = egui::Suggestion::new(s.text);
-                        match s.source {
-                            PlaceSource::Tree { count } => {
-                                suggestion.description(format!("{count}× in tree"))
-                            }
-                            PlaceSource::Gazetteer => suggestion,
+                        match description {
+                            Some(d) => suggestion.description(d),
+                            None => suggestion,
                         }
                     })
                     .collect()
@@ -9018,10 +9165,10 @@ mod tests {
 
         // Fuzzy suggestions come straight from the core.
         assert_eq!(
-            suggest_places("Illnois", &[], 1)[0].text,
+            lineage_core::suggest_places("Illnois", &[], 1)[0].text,
             "Illinois, United States"
         );
-        assert!(suggest_places("chix", &[], PLACE_SUGGESTION_LIMIT).is_empty());
+        assert!(lineage_core::suggest_places("chix", &[], PLACE_SUGGESTION_LIMIT).is_empty());
 
         let (mut app, a) = app_with_person();
         let ctx = egui::Context::default();
@@ -9625,7 +9772,7 @@ mod tests {
             Some(release) => assert_eq!(lineage_core::APP_VERSION, release),
             None => {
                 assert_eq!(lineage_core::APP_VERSION, env!("CARGO_PKG_VERSION"));
-                assert_eq!(lineage_core::APP_VERSION, "0.4.3-alpha");
+                assert_eq!(lineage_core::APP_VERSION, "0.4.4-alpha");
             }
         }
         let mut app = LineageApp::new(None);
@@ -12272,5 +12419,208 @@ mod tests {
         run_frame(&mut app, &ctx, vec![]);
         assert_eq!(data_of(&app, d.grandson).house, "Wessex");
         assert_eq!(shown(&app).len(), app.doc.len());
+    }
+
+    // ----- gazetteer packs -------------------------------------------------
+
+    /// Copies a gazetteer fixture pack of lineage-core into `parent` (with
+    /// LF line endings, which its checksums are of).
+    fn gazetteer_fixture(parent: &Path, id: &str) -> PathBuf {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../lineage-core/tests/fixtures/gazetteer_packs")
+            .join(id);
+        let dir = parent.join(format!("src-{id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let text = std::fs::read_to_string(entry.path())
+                .unwrap()
+                .replace("\r\n", "\n");
+            std::fs::write(dir.join(entry.file_name()), text).unwrap();
+        }
+        dir
+    }
+
+    fn place_texts(app: &mut LineageApp, query: &str) -> Vec<String> {
+        app.place_completer()
+            .suggest(query)
+            .into_iter()
+            .map(|s| s.text)
+            .collect()
+    }
+
+    #[test]
+    fn enabled_gazetteer_packs_feed_place_autocomplete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, a) = app_with_person();
+        app.set_default_pack_dir(Some(tmp.path().join("store")));
+        app.install_pack_from(&gazetteer_fixture(tmp.path(), "regional-historical-sample"));
+        let id = "regional-historical-sample";
+        assert!(app.packs.get(id).unwrap().status.is_usable());
+        let spb = "Saint Petersburg, Russia".to_owned();
+        assert!(
+            !place_texts(&mut app, "leningr").contains(&spb),
+            "not enabled yet"
+        );
+        assert_eq!(app.gazetteer.load_count(), 0, "nothing loaded");
+
+        app.set_pack_enabled(id, true);
+        assert_eq!(place_texts(&mut app, "leningr")[0], spb);
+        assert_eq!(app.gazetteer.load_count(), 1);
+        let s = app.place_completer().suggest("constantinople");
+        assert_eq!(s[0].text, "Istanbul, Turkey");
+        assert_eq!(
+            place_suggestion_description(&s[0]).as_deref(),
+            Some("as “Constantinople” · city · Historical Place Names (sample)")
+        );
+
+        // End to end through the place field: type an old name, Tab accepts
+        // the current one.
+        let ctx = egui::Context::default();
+        app.selected = Some(a);
+        typed_place(&mut app, &ctx, TextField::BirthPlace, "leningr");
+        assert!(
+            popup_rect(&ctx, TextField::BirthPlace).is_some(),
+            "popup open"
+        );
+        press(&mut app, &ctx, Key::Tab, Modifiers::NONE);
+        assert_eq!(birth_place(&app, a), "Saint Petersburg, Russia");
+        // Frames do not reload the pack.
+        for _ in 0..3 {
+            run_frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.gazetteer.load_count(), 1);
+
+        // Disabling falls back to the built-in gazetteer at once.
+        app.set_pack_enabled(id, false);
+        assert!(!place_texts(&mut app, "leningr").contains(&spb));
+        assert_eq!(
+            place_texts(&mut app, "saint petersb")[0],
+            "Saint Petersburg, Russia",
+            "the base gazetteer still has the current name"
+        );
+        app.set_pack_enabled(id, true);
+        let gdansk = "Gdańsk, Pomeranian Voivodeship, Poland".to_owned();
+        assert_eq!(place_texts(&mut app, "danzig")[0], gdansk);
+        // Removing it too.
+        app.remove_pack(id);
+        assert!(!place_texts(&mut app, "danzig").contains(&gdansk));
+    }
+
+    #[test]
+    fn broken_gazetteer_packs_fall_back_with_a_clear_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let mut app = LineageApp::new(None);
+        app.set_default_pack_dir(Some(store.clone()));
+        app.install_pack_from(&gazetteer_fixture(tmp.path(), "us-counties-sample"));
+        app.install_pack_from(&gazetteer_fixture(tmp.path(), "regional-historical-sample"));
+        app.set_pack_enabled("us-counties-sample", true);
+        app.set_pack_enabled("regional-historical-sample", true);
+
+        // The dialog shows what each pack adds.
+        let ctx = egui::Context::default();
+        dispatch_frame(&mut app, &ctx, MenuAction::DataPacks);
+        settle_packs(&mut app, &ctx);
+        let line = |app: &LineageApp, id: &str| {
+            app.packs_layout
+                .gazetteer
+                .iter()
+                .find(|(i, _)| i == id)
+                .map(|(_, l)| l.clone())
+        };
+        assert_eq!(
+            line(&app, "us-counties-sample").as_deref(),
+            Some(
+                "11 places in place suggestions · Dataset: US Census Gazetteer (sample) 2023.1 \
+                 (US Census Bureau Gazetteer Files (public domain))"
+            )
+        );
+        assert!(line(&app, "regional-historical-sample")
+            .unwrap()
+            .starts_with("10 places"));
+
+        // Valid pack, unreadable place data: suggestions keep working
+        // without it and the problem is reported once.
+        let data = br#"{"gazetteer_format": 7, "entries": []}"#;
+        let src = tmp.path().join("src-future");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("places.json"), data).unwrap();
+        std::fs::write(
+            src.join("manifest.json"),
+            format!(
+                r#"{{"pack_format_version": 1, "id": "future-gazetteer", "name": "Future places",
+                    "version": "1.0.0", "category": "gazetteer", "author": "Tests",
+                    "license": "CC0-1.0", "files": [{{"path": "places.json",
+                    "sha256": "{}", "size": {}}}]}}"#,
+                lineage_core::sha256_hex(data),
+                data.len()
+            ),
+        )
+        .unwrap();
+        app.install_pack_from(&src);
+        app.set_pack_enabled("future-gazetteer", true);
+        assert!(app.packs.is_active("future-gazetteer"));
+        assert_eq!(
+            place_texts(&mut app, "ottumwa")[0],
+            "Ottumwa, Wapello County, Iowa, United States"
+        );
+        assert!(
+            app.status
+                .contains("Gazetteer pack “Future places” could not be used")
+                && app.status.contains("format 7"),
+            "{}",
+            app.status
+        );
+        app.status.clear();
+        place_texts(&mut app, "ottumw");
+        assert!(app.status.is_empty(), "reported once");
+        settle_packs(&mut app, &ctx);
+        let warn = line(&app, "future-gazetteer").unwrap();
+        assert!(
+            warn.starts_with("⚠ Place data not used") && warn.contains("built-in gazetteer"),
+            "{warn}"
+        );
+
+        // A damaged installed file: the re-scan disables the pack, the
+        // other suggestions stay.
+        std::fs::write(store.join("us-counties-sample/places.json"), b"{}").unwrap();
+        app.refresh_packs();
+        assert!(!app.packs.is_active("us-counties-sample"));
+        assert!(!place_texts(&mut app, "ottumwa")
+            .iter()
+            .any(|t| t.contains("Wapello")));
+        assert_eq!(place_texts(&mut app, "reval")[0], "Tallinn, Estonia");
+        assert_eq!(
+            place_texts(&mut app, "chicago, il")[0],
+            "Chicago, Cook County, Illinois, United States"
+        );
+    }
+
+    #[test]
+    fn refreshing_packs_retries_a_gazetteer_pack_that_failed_to_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let mut app = LineageApp::new(None);
+        app.set_default_pack_dir(Some(store.clone()));
+        let id = "regional-historical-sample";
+        app.install_pack_from(&gazetteer_fixture(tmp.path(), id));
+        app.set_pack_enabled(id, true);
+        let file = store.join(id).join("places.json");
+        let good = std::fs::read(&file).unwrap();
+
+        // Damaged after the scan, before the first place lookup.
+        std::fs::write(&file, b"{}").unwrap();
+        let tallinn = "Tallinn, Estonia".to_owned();
+        assert!(!place_texts(&mut app, "reval").contains(&tallinn));
+        assert!(app.status.contains("could not be used"), "{}", app.status);
+
+        // Repaired with the original bytes: same manifest, same signature,
+        // but the re-scan (as the dialog's Refresh does) reads it again.
+        std::fs::write(&file, &good).unwrap();
+        app.refresh_packs();
+        assert!(app.packs.is_active(id));
+        assert_eq!(place_texts(&mut app, "reval")[0], tallinn);
+        assert!(app.place_gazetteer().errors.is_empty());
     }
 }

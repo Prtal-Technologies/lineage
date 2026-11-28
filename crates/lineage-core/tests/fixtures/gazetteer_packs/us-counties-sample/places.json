@@ -1,0 +1,108 @@
+{
+  "gazetteer_format": 1,
+  "dataset": {
+    "name": "US Census Gazetteer (sample)",
+    "version": "2023.1",
+    "source": "US Census Bureau Gazetteer Files (public domain)",
+    "published": "2023-09-01"
+  },
+  "entries": [
+    {
+      "name": "Wapello County",
+      "kind": "county",
+      "admin1": "Iowa",
+      "country": "United States",
+      "lat": 41.0306,
+      "lon": -92.4093
+    },
+    {
+      "name": "Ottumwa",
+      "kind": "city",
+      "admin2": "Wapello County",
+      "admin1": "Iowa",
+      "country": "United States",
+      "lat": 41.02,
+      "lon": -92.4113
+    },
+    {
+      "name": "Eldon",
+      "kind": "city",
+      "admin2": "Wapello County",
+      "admin1": "Iowa",
+      "country": "United States"
+    },
+    {
+      "name": "Tuscola County",
+      "kind": "county",
+      "admin1": "Michigan",
+      "country": "United States"
+    },
+    {
+      "name": "Caro",
+      "kind": "city",
+      "admin2": "Tuscola County",
+      "admin1": "Michigan",
+      "country": "United States",
+      "lat": 43.4911,
+      "lon": -83.3969
+    },
+    {
+      "name": "Springfield",
+      "kind": "city",
+      "admin2": "Sangamon County",
+      "admin1": "Illinois",
+      "country": "United States",
+      "lat": 39.799,
+      "lon": -89.644
+    },
+    {
+      "name": "Springfield",
+      "kind": "town",
+      "admin2": "Windsor County",
+      "admin1": "Vermont",
+      "country": "United States",
+      "lat": 43.2984,
+      "lon": -72.4823
+    },
+    {
+      "name": "Springfield",
+      "kind": "township",
+      "admin2": "Delaware County",
+      "admin1": "Pennsylvania",
+      "country": "United States"
+    },
+    {
+      "name": "Miami-Dade County",
+      "kind": "county",
+      "admin1": "Florida",
+      "country": "United States",
+      "aliases": [
+        "Dade County"
+      ],
+      "note": "Named Dade County until 1997"
+    },
+    {
+      "name": "Manhattan",
+      "kind": "borough",
+      "admin2": "New York County",
+      "admin1": "New York",
+      "country": "United States",
+      "aliases": [
+        "New Amsterdam"
+      ],
+      "lat": 40.7831,
+      "lon": -73.9712
+    },
+    {
+      "name": "Sainte Genevieve",
+      "kind": "city",
+      "admin2": "Sainte Genevieve County",
+      "admin1": "Missouri",
+      "country": "United States",
+      "aliases": [
+        "Ste. Genevieve",
+        "St. Genevieve"
+      ]
+    }
+  ]
+}

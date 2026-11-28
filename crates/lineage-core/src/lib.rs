@@ -8,8 +8,8 @@
 
 /// Lineage's version, shown in the About dialog and written to GEDCOM
 /// `HEAD.SOUR.VERS`. Release builds bake in the tag's version by setting
-/// `LINEAGE_RELEASE_VERSION` at compile time (e.g. `0.3.4-alpha` for tag
-/// `v0.3.4-alpha`); otherwise, or if it is empty, it is the crate version.
+/// `LINEAGE_RELEASE_VERSION` at compile time (e.g. `0.3.5-alpha` for tag
+/// `v0.3.5-alpha`); otherwise, or if it is empty, it is the crate version.
 pub const APP_VERSION: &str = match option_env!("LINEAGE_RELEASE_VERSION") {
     Some(v) if !v.is_empty() => v,
     _ => env!("CARGO_PKG_VERSION"),
@@ -17,6 +17,7 @@ pub const APP_VERSION: &str = match option_env!("LINEAGE_RELEASE_VERSION") {
 
 pub mod card;
 pub mod dates;
+pub mod duplicates;
 pub mod file;
 mod fuzzy;
 pub mod gedcom;
@@ -29,6 +30,7 @@ pub mod render_export;
 
 pub use card::CardText;
 pub use dates::{normalize_date, suggest_dates, DateHint, DateSuggestion};
+pub use duplicates::{find_duplicate_candidates, Confidence, DuplicateCandidate};
 pub use file::{
     backup_path, load, load_backup, load_or_recover, recover_from_backup, save, write_atomic,
     BackupRecovery, FileError, LoadOutcome, BACKUP_SUFFIX, FILE_EXTENSION,

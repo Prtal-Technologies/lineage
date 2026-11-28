@@ -441,10 +441,19 @@ impl Importer {
                     }
                     let phrase = child(c, "PHRASE");
                     let full = child(c, FULL_DATE_TAG);
+                    // Only the first PHRASE / exact-date extension is read.
+                    for tag in ["PHRASE", FULL_DATE_TAG] {
+                        for extra in c.children.iter().filter(|g| g.tag == tag).skip(1) {
+                            self.warnings.push(GedcomWarning::ExtraValue {
+                                line: extra.line,
+                                path: format!("{path}.DATE.{tag}"),
+                            });
+                        }
+                    }
                     let d = match full {
                         // Exact Lineage text wins; the standard forms beside
                         // it are its lossy rendering.
-                        Some(f) => f.text.clone(),
+                        Some(f) => unescape_extension(&f.text),
                         None => {
                             let d = date_from_parts(&c.text, phrase.map(|p| p.text.as_str()));
                             if let Some(p) = phrase {
@@ -520,23 +529,33 @@ impl Importer {
                             "SPFX" => parts.push((2, gc)),
                             "SURN" => parts.push((3, gc)),
                             "NSFX" => parts.push((4, gc)),
+                            FULL_NAME_TAG if full.is_some() => {
+                                self.warnings.push(GedcomWarning::ExtraValue {
+                                    line: gc.line,
+                                    path: format!("INDI.NAME.{FULL_NAME_TAG}"),
+                                })
+                            }
                             FULL_NAME_TAG => full = Some(gc),
                             _ => self.skip("INDI.NAME", gc),
                         }
                     }
                     parts.sort_by_key(|(rank, _)| *rank);
                     if let Some(f) = full {
-                        data.name = f.text.clone();
+                        data.name = unescape_extension(&f.text);
                     } else if data.name.is_empty() {
                         let joined: Vec<&str> =
                             parts.iter().map(|(_, n)| n.text.as_str()).collect();
                         data.name = clean_name(&joined.join(" "));
                     } else {
-                        // Pieces already spelled out in the NAME text are
-                        // duplicates; any others are lost, so say so.
+                        // Pieces spelled out in the NAME text as whole words
+                        // are duplicates; any others are lost, so say so.
+                        let name_tokens = name_tokens_of(&data.name);
                         for (_, piece) in &parts {
                             let text = clean_name(&piece.text);
-                            if !text.is_empty() && !data.name.contains(&text) {
+                            let piece_tokens = name_tokens_of(&text);
+                            if !piece_tokens.is_empty()
+                                && !contains_run(&name_tokens, &piece_tokens)
+                            {
                                 self.warnings.push(GedcomWarning::DiscardedValue {
                                     line: piece.line,
                                     path: format!("INDI.NAME.{}", piece.tag),
@@ -619,6 +638,59 @@ struct Family {
     /// People naming this family in `FAMS` / `FAMC` (resolved ids).
     fams_members: Vec<(PersonId, usize)>,
     famc_members: Vec<(PersonId, usize)>,
+}
+
+/// Case-folded words of a name; commas (GEDCOM's list separator in name
+/// pieces) separate words too.
+fn name_tokens_of(s: &str) -> Vec<String> {
+    s.split(|c: char| c.is_whitespace() || c == ',' || c == '/')
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Whether `needle` occurs as a contiguous run of whole words in `hay`.
+fn contains_run(hay: &[String], needle: &[String]) -> bool {
+    needle.len() <= hay.len() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Escapes text for the exact-value extension tags: `\` → `\\` and a
+/// carriage return → `\r`, so CR/CRLF survive GEDCOM's line handling
+/// (line feeds are carried by `CONT`).
+fn escape_extension(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Reverses [`escape_extension`]; `\n` is also accepted. An unknown or
+/// trailing backslash escape is kept literally.
+fn unescape_extension(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('r') => out.push('\r'),
+            Some('n') => out.push('\n'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// The Lineage date for a `DATE` value and optional `PHRASE`: the value
@@ -1004,7 +1076,7 @@ impl Writer {
         if read_back == date {
             return None;
         }
-        self.text(level + 1, FULL_DATE_TAG, date);
+        self.text(level + 1, FULL_DATE_TAG, &escape_extension(date));
         Some(read_back)
     }
 }
@@ -1153,7 +1225,7 @@ pub fn export_gedcom_report(doc: &TreeDocument, version: GedcomVersion) -> Gedco
             lossy.push(format!("{} name is only whitespace and is left out", p.id));
         }
         if !exact_name {
-            w.text(2, FULL_NAME_TAG, raw_name);
+            w.text(2, FULL_NAME_TAG, &escape_extension(raw_name));
             lossy.push(format!(
                 "{} name {:?} is written as {:?} for other programs",
                 p.id, raw_name, read_back
@@ -1837,6 +1909,94 @@ mod tests {
         // FORM's own children are covered by the GEDC.FORM entry being
         // accepted; Lineage's own header produces no warnings at all.
         assert_eq!(import(&export_gedcom(&sample())).warnings, vec![]);
+    }
+
+    #[test]
+    fn name_pieces_must_match_whole_words() {
+        let ged = format!(
+            "{HEAD551}0 @A@ INDI\n1 NAME Andrew /Smith/\n2 NPFX Drew\n2 NSFX smith\n\
+             0 @B@ INDI\n1 NAME Prof. Dr. Ann /Lee/\n2 NPFX Prof., Dr.\n2 NSFX Ann Lee\n\
+             0 @C@ INDI\n1 NAME Ann /Lee/\n2 NPFX Dr. Ann\n0 TRLR\n"
+        );
+        let r = import(&ged);
+        assert_eq!(
+            r.warnings,
+            vec![
+                GedcomWarning::DiscardedValue {
+                    line: 7,
+                    path: "INDI.NAME.NPFX".into(),
+                    value: "Drew".into()
+                },
+                GedcomWarning::DiscardedValue {
+                    line: 15,
+                    path: "INDI.NAME.NPFX".into(),
+                    value: "Dr. Ann".into()
+                },
+            ],
+            "case-insensitive whole-word runs count as present"
+        );
+    }
+
+    #[test]
+    fn extra_date_phrases_and_extensions_are_reported() {
+        let ged = format!(
+            "{HEAD70}0 @I1@ INDI\n1 BIRT\n2 DATE\n3 PHRASE first\n3 PHRASE second\n\
+             1 DEAT\n2 DATE 1900\n3 _FULLDATE 1900 \n3 _FULLDATE other\n\
+             1 NAME A\n2 _FULLNAME A \n2 _FULLNAME B\n0 TRLR\n"
+        );
+        let r = import(&ged);
+        let p = r.document.person(PersonId(1)).unwrap();
+        assert_eq!(p.data.birth, "first");
+        assert_eq!(p.data.death, "1900 ");
+        assert_eq!(p.data.name, "A ");
+        assert_eq!(
+            r.warnings,
+            vec![
+                GedcomWarning::ExtraValue {
+                    line: 8,
+                    path: "INDI.BIRT.DATE.PHRASE".into()
+                },
+                GedcomWarning::ExtraValue {
+                    line: 12,
+                    path: "INDI.DEAT.DATE._FULLDATE".into()
+                },
+                GedcomWarning::ExtraValue {
+                    line: 15,
+                    path: "INDI.NAME._FULLNAME".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn carriage_returns_and_backslashes_round_trip_exactly() {
+        let mut d = TreeDocument::new();
+        for (name, birth) in [
+            ("Carriage\rReturn", "c.\r\n1850"),
+            ("Win\r\nLine\r\n", "\r1850"),
+            ("back\\slash \\r not a CR", "1850\\r"),
+            ("trailing\\", "BET 1850\rAND 1860"),
+        ] {
+            d.add_person(PersonData {
+                name: name.into(),
+                birth: birth.into(),
+                ..PersonData::default()
+            })
+            .unwrap();
+        }
+        for version in [GedcomVersion::V551, GedcomVersion::V70] {
+            let ged = export_gedcom_as(&d, version);
+            assert!(!ged.contains('\r'), "{version:?}: no raw CR in output");
+            let r = import(&ged);
+            assert_eq!(r.warnings, vec![], "{version:?}");
+            assert_eq!(r.document, d, "{version:?}");
+            // Also through CRLF line endings on disk.
+            let r = import(&ged.replace('\n', "\r\n"));
+            assert_eq!(r.document, d, "{version:?} CRLF file");
+        }
+        assert!(export_gedcom(&d).contains("2 _FULLNAME Carriage\\rReturn\n"));
+        assert_eq!(unescape_extension("a\\q\\"), "a\\q\\");
+        assert_eq!(unescape_extension(&escape_extension("x\\r\r")), "x\\r\r");
     }
 
     fn awkward() -> TreeDocument {

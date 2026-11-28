@@ -36,7 +36,7 @@ use thiserror::Error;
 
 use crate::file::write_atomic;
 use crate::model::{MarriageData, PersonData, PersonId, TreeDocument, TreeError};
-use crate::names::{NamePart, NameParts};
+use crate::names::{complete_gedcom_parts, NamePart, NameParts};
 
 /// Conventional GEDCOM file extension (without the dot).
 pub const GEDCOM_EXTENSION: &str = "ged";
@@ -586,7 +586,8 @@ impl Importer {
     /// Reads a `NAME` structure: the display name (the exact
     /// [`FULL_NAME_TAG`] text if present, else the `NAME` value without its
     /// slashes, else the pieces joined) and the `NPFX` / `GIVN` / `SPFX` /
-    /// `SURN` / `NSFX` pieces as structured name parts.
+    /// `SURN` / `NSFX` pieces as structured name parts, any piece not
+    /// supplied being taken from the `NAME` value.
     fn read_name(&mut self, node: &Node) -> (String, NameParts) {
         let mut parts = NameParts::default();
         let mut seen: Vec<NamePart> = Vec::new();
@@ -617,10 +618,12 @@ impl Importer {
                 _ => self.skip("INDI.NAME", gc),
             }
         }
+        // Pieces not supplied are completed from the NAME value, so a
+        // partial structure still has its given names and surname.
         let parts = if parts.is_empty() {
             NameParts::default()
         } else {
-            parts.normalized()
+            complete_gedcom_parts(&node.text, &parts)
         };
         let name = match full {
             Some(f) => self.read_extension(f, "INDI.NAME"),
@@ -2073,7 +2076,7 @@ mod tests {
             parts,
             [
                 np("Dr.", "John", "", "Smith", "Jr."),
-                np("Dr.", "", "", "", "III"),
+                np("Dr.", "Ann", "", "Lee", "III"),
                 np("Rev.", "Jo", "", "Doe", "Sr."),
                 NameParts::default(),
             ]
@@ -2085,6 +2088,76 @@ mod tests {
             d.data.structured_name(),
             np("", "Jan", "van der", "Berg", "")
         );
+    }
+
+    #[test]
+    fn partial_name_pieces_import_edit_and_export_551_and_70() {
+        for (head, version) in [(HEAD551, GedcomVersion::V551), (HEAD70, GedcomVersion::V70)] {
+            let ged = format!(
+                "{head}0 @I1@ INDI\n1 NAME John /Smith/\n2 NPFX Dr.\n\
+                 0 @I2@ INDI\n1 NAME Jan /van der Berg/ Jr.\n2 SURN Berg\n\
+                 0 @I3@ INDI\n1 NAME Mary Ann /Lee/\n2 GIVN Mary Ann\n2 NSFX PhD\n0 TRLR\n"
+            );
+            // Import: the missing parts come from the NAME value.
+            let r = import(&ged);
+            assert_eq!(r.warnings, vec![], "{version:?}");
+            assert_eq!(
+                names(&r.document),
+                ["John Smith", "Jan van der Berg Jr.", "Mary Ann Lee"]
+            );
+            let parts: Vec<NameParts> = r
+                .document
+                .people()
+                .map(|p| p.data.name_parts.clone())
+                .collect();
+            assert_eq!(
+                parts,
+                [
+                    np("Dr.", "John", "", "Smith", ""),
+                    np("", "Jan", "van der", "Berg", "Jr."),
+                    np("", "Mary Ann", "", "Lee", "PhD"),
+                ],
+                "{version:?}"
+            );
+
+            // Unchanged export writes complete NAME values and pieces and
+            // reads back identically.
+            let text = export_gedcom_as(&r.document, version);
+            assert!(
+                text.contains(
+                    "1 NAME Dr. John /Smith/\n2 _FULLNAME John Smith\n2 NPFX Dr.\n2 GIVN John\n\
+                 2 SURN Smith\n"
+                ),
+                "{text}"
+            );
+            assert!(
+                text.contains(
+                    "1 NAME Jan /van der Berg/ Jr.\n2 GIVN Jan\n2 SPFX van der\n2 SURN Berg\n\
+                 2 NSFX Jr.\n"
+                ),
+                "{text}"
+            );
+            assert_eq!(import(&text).document, r.document, "{version:?}");
+
+            // Editing one part keeps the others and the rest of the name.
+            let mut d = r.document.clone();
+            d.person_data_mut(PersonId(1))
+                .unwrap()
+                .set_name_part(NamePart::Prefix, "Prof.");
+            let p = d.person(PersonId(1)).unwrap();
+            assert_eq!(p.data.name, "Prof. John Smith");
+            assert!(p.data.name_parts_match_name());
+            let text = export_gedcom_as(&d, version);
+            assert!(
+                text.contains(
+                    "1 NAME Prof. John /Smith/\n2 NPFX Prof.\n2 GIVN John\n2 SURN Smith\n"
+                ),
+                "{text}"
+            );
+            let back = import(&text);
+            assert_eq!(back.warnings, vec![]);
+            assert_eq!(back.document, d, "{version:?}");
+        }
     }
 
     #[test]

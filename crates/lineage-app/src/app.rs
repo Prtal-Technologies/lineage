@@ -3026,6 +3026,35 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_partial_imported_name_part_keeps_the_name() {
+        let dir = tempfile_dir("partial-names");
+        let path = dir.join("partial.ged");
+        std::fs::write(
+            &path,
+            "0 HEAD\n1 GEDC\n2 VERS 7.0\n0 @I1@ INDI\n1 NAME John /Smith/\n2 NPFX Dr.\n0 TRLR\n",
+        )
+        .unwrap();
+        let mut app = LineageApp::new(None);
+        app.import_path(&path);
+        let a = PersonId(1);
+        assert_eq!(name_part(&app, a, NamePart::Given), "John");
+        assert_eq!(name_part(&app, a, NamePart::Surname), "Smith");
+        assert_eq!(name_part(&app, a, NamePart::Prefix), "Dr.");
+        let start = app.history.undo_len();
+        type_into(&mut app, a, TextField::NamePart(NamePart::Prefix), " h.c.");
+        app.end_text_edit();
+        assert_eq!(app.history.undo_len(), start + 1);
+        assert_eq!(app.doc.person(a).unwrap().data.name, "Dr. h.c. John Smith");
+        let out = dir.join("out.ged");
+        assert!(app.export_to(&out));
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.contains("1 NAME Dr. h.c. John /Smith/\n2 NPFX Dr. h.c.\n2 GIVN John\n"));
+        app.undo();
+        assert_eq!(app.doc.person(a).unwrap().data.name, "John Smith");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn structured_names_survive_gedcom_export_and_import() {
         let (mut app, a) = app_with_person();
         type_into(

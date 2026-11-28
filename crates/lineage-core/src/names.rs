@@ -431,6 +431,119 @@ fn parse_inverted(surname: &str, given: &str, suffixes: &[String]) -> NameParts 
     parts
 }
 
+/// Completes the explicit pieces of a GEDCOM `NAME` structure (`NPFX`,
+/// `GIVN`, `SPFX`, `SURN`, `NSFX`; empty means "not supplied") with the
+/// parts implied by its `NAME` value, so a partial structure such as
+/// `NAME John /Smith/` + `NPFX Dr.` gives "Dr." / "John" / "Smith".
+///
+/// Supplied pieces are kept as they are. The value is split at its
+/// slashes into the text before the surname (prefix and given names), the
+/// surname (particle and surname) and the text after it (suffix); a value
+/// without slashes is split as [`parse_name`] would. Words already covered
+/// by a supplied piece (case-insensitive, whole words) are removed first,
+/// and only the words left over fill the parts that were not supplied.
+pub fn complete_gedcom_parts(value: &str, supplied: &NameParts) -> NameParts {
+    let mut out = supplied.normalized();
+    let mut regions = slash_regions(value);
+    if regions.len() == 1 {
+        regions = slash_regions(&parse_name(&regions[0].join(" ")).gedcom_value());
+    }
+    // Remove each supplied piece from the first region holding it.
+    for part in NamePart::ALL {
+        let needle = piece_keys(out.get(part));
+        if needle.is_empty() {
+            continue;
+        }
+        for region in regions.iter_mut() {
+            let keys: Vec<String> = region.iter().map(|t| token_key(t)).collect();
+            if let Some(i) = keys.windows(needle.len()).position(|w| w == needle) {
+                region.drain(i..i + needle.len());
+                break;
+            }
+        }
+    }
+    let missing = |out: &NameParts, p: NamePart| out.get(p).is_empty();
+    match regions.as_slice() {
+        [before, surname, after] => {
+            // Prefix and given names.
+            let (pfx, givn) = (
+                missing(&out, NamePart::Prefix),
+                missing(&out, NamePart::Given),
+            );
+            if pfx && givn {
+                let n = before.iter().take_while(|t| is_prefix(t)).count();
+                out.prefix = before[..n].join(" ");
+                out.given = before[n..].join(" ");
+            } else if pfx {
+                out.prefix = before.join(" ");
+            } else if givn {
+                out.given = before.join(" ");
+            }
+            // Surname particle and surname.
+            let (spfx, surn) = (
+                missing(&out, NamePart::SurnamePrefix),
+                missing(&out, NamePart::Surname),
+            );
+            if spfx && surn {
+                let mut n = 0;
+                while n + 1 < surname.len() && is_particle(&surname[n]) {
+                    n += 1;
+                }
+                out.surname_prefix = surname[..n].join(" ");
+                out.surname = surname[n..].join(" ");
+            } else if spfx {
+                out.surname_prefix = surname.join(" ");
+            } else if surn {
+                out.surname = surname.join(" ");
+            }
+            if missing(&out, NamePart::Suffix) {
+                out.suffix = after.join(" ");
+            }
+        }
+        [all] => {
+            let parsed = parse_name(&all.join(" "));
+            for p in NamePart::ALL {
+                if missing(&out, p) {
+                    *out.get_mut(p) = parsed.get(p).to_owned();
+                }
+            }
+        }
+        _ => unreachable!("slash_regions gives one or three regions"),
+    }
+    out
+}
+
+/// Words of a GEDCOM `NAME` value: one region without slashes, else the
+/// text before, between and after the first pair of slashes (an unclosed
+/// slash runs to the end; later slashes count as spaces).
+fn slash_regions(value: &str) -> Vec<Vec<String>> {
+    let words = |s: &str| -> Vec<String> { s.split_whitespace().map(str::to_owned).collect() };
+    let mut it = value.splitn(3, '/');
+    let before = it.next().unwrap_or("");
+    match it.next() {
+        None => vec![words(before)],
+        Some(surname) => {
+            let after = it.next().unwrap_or("").replace('/', " ");
+            vec![words(before), words(surname), words(&after)]
+        }
+    }
+}
+
+/// Comparison key of one word: lower case, without list commas.
+fn token_key(token: &str) -> String {
+    token.trim_matches(',').to_lowercase()
+}
+
+/// Comparison keys of a piece's words; commas and slashes separate words
+/// as they do in (exported) `NAME` values.
+fn piece_keys(piece: &str) -> Vec<String> {
+    piece
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '/')
+        .filter(|w| !w.is_empty())
+        .map(token_key)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,5 +694,86 @@ mod tests {
             serde_json::from_str::<NameParts>("{}").unwrap(),
             NameParts::default()
         );
+    }
+
+    #[test]
+    fn partial_gedcom_pieces_are_completed_from_the_name_value() {
+        let c = complete_gedcom_parts;
+        let only = |part: NamePart, v: &str| {
+            let mut p = NameParts::default();
+            *p.get_mut(part) = v.into();
+            p
+        };
+        let cases = [
+            // Prefix outside the NAME text.
+            (
+                "John /Smith/",
+                only(NamePart::Prefix, "Dr."),
+                parts("Dr.", "John", "", "Smith", ""),
+            ),
+            // Prefix and suffix inside it.
+            (
+                "Dr. Ann /Lee/ III",
+                parts("Dr.", "", "", "", "III"),
+                parts("Dr.", "Ann", "", "Lee", "III"),
+            ),
+            (
+                "Dr. Jan /van der Berg/ Jr.",
+                only(NamePart::Given, "Jan"),
+                parts("Dr.", "Jan", "van der", "Berg", "Jr."),
+            ),
+            (
+                "Jan /van der Berg/",
+                only(NamePart::Surname, "Berg"),
+                parts("", "Jan", "van der", "Berg", ""),
+            ),
+            (
+                "Jan /van der Berg/",
+                only(NamePart::SurnamePrefix, "van der"),
+                parts("", "Jan", "van der", "Berg", ""),
+            ),
+            // No slashes: split like a display name.
+            (
+                "John Smith",
+                only(NamePart::Given, "John"),
+                parts("", "John", "", "Smith", ""),
+            ),
+            (
+                "Dr. III",
+                parts("Dr.", "", "", "", "III"),
+                parts("Dr.", "", "", "", "III"),
+            ),
+            // Pieces written as lists or with slashes still match.
+            (
+                "Prof. Dr. Ann /Lee/",
+                only(NamePart::Prefix, "Prof., Dr."),
+                parts("Prof., Dr.", "Ann", "", "Lee", ""),
+            ),
+            (
+                "AC DC /Band/",
+                only(NamePart::Given, "AC/DC"),
+                parts("", "AC/DC", "", "Band", ""),
+            ),
+            // Case-insensitive; an unclosed slash runs to the end.
+            (
+                "john /Smith",
+                only(NamePart::Given, "John"),
+                parts("", "John", "", "Smith", ""),
+            ),
+            ("", only(NamePart::Given, "Jo"), parts("", "Jo", "", "", "")),
+        ];
+        for (value, supplied, want) in cases {
+            assert_eq!(c(value, &supplied), want, "{value:?} + {supplied:?}");
+        }
+        // Every exported override comes back as itself.
+        for p in [
+            parts("", "Sir Isaac", "", "", ""),
+            parts("Dr.", "", "", "", "III"),
+            parts("", "", "van", "", ""),
+            parts("Dr.", "Jan", "van der", "Berg", "Jr."),
+            parts("", "Jr.", "", "Smith", ""),
+        ] {
+            assert_eq!(c(&p.gedcom_value(), &p), p, "{p:?}");
+        }
     }
 }

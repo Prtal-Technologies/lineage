@@ -557,12 +557,14 @@ impl LineageApp {
             ));
             return false;
         }
+        // Close any typing session (auto-formatting a place field inside its
+        // step) before writing, so the file holds what the inspector will
+        // show and later keystrokes start a new step that marks the
+        // document modified again.
+        self.end_text_edit_on_blur();
         match lineage_core::save(&self.doc, path) {
             Ok(()) => {
                 self.path = Some(path.to_path_buf());
-                // Close any typing session so later keystrokes start a new
-                // undo step and correctly mark the document modified again.
-                self.end_text_edit();
                 self.history.mark_saved();
                 self.status = format!("Saved {}", display_file(path));
                 true
@@ -576,8 +578,9 @@ impl LineageApp {
 
     /// Runs `action` now, or asks to discard unsaved changes first.
     fn request(&mut self, action: PendingAction) {
-        // Flush a no-op typing session first so it can't fake unsaved changes.
-        self.end_text_edit();
+        // Flush the typing session first (formatting a place field) so a
+        // no-op session can't fake unsaved changes.
+        self.end_text_edit_on_blur();
         if self.is_modified() {
             self.confirm_discard = Some(action);
         } else {
@@ -730,7 +733,7 @@ impl LineageApp {
 
     /// Runs a document mutation, recording an undo step if it succeeds.
     fn mutate<T, E>(&mut self, f: impl FnOnce(&mut TreeDocument) -> Result<T, E>) -> Result<T, E> {
-        self.end_text_edit();
+        self.end_text_edit_on_blur();
         let before = self.doc.clone();
         let r = f(&mut self.doc);
         if r.is_ok() {
@@ -740,19 +743,37 @@ impl LineageApp {
     }
 
     /// Opens a typing session for `field` of `id` unless it is already the
-    /// open one; opening records one undo step for the whole session.
-    fn begin_text_edit(&mut self, id: PersonId, field: TextField) {
-        if self.text_edit != Some((id, field)) {
-            self.end_text_edit();
-            self.history.record(self.doc.clone(), self.selected);
-            self.text_edit = Some((id, field));
+    /// open one; opening records one undo step for the whole session. A
+    /// previous session is finished as if its field lost focus (a place is
+    /// auto-formatted in that session's step); returns that session.
+    fn begin_text_edit(&mut self, id: PersonId, field: TextField) -> Option<(PersonId, TextField)> {
+        if self.text_edit == Some((id, field)) {
+            return None;
         }
+        let previous = self.text_edit;
+        self.end_text_edit_on_blur();
+        self.history.record(self.doc.clone(), self.selected);
+        self.text_edit = Some((id, field));
+        previous
     }
 
     /// Applies an inspector text edit. The first change in a field opens a
     /// session and records one undo step; further keystrokes extend it.
-    fn edit_text(&mut self, id: PersonId, field: TextField, data: PersonData) {
-        self.begin_text_edit(id, field);
+    fn edit_text(&mut self, id: PersonId, field: TextField, mut data: PersonData) {
+        // `data` was copied before the previous session was finished: keep
+        // that field's (possibly auto-formatted) value from the document.
+        if let Some((prev_id, prev)) = self.begin_text_edit(id, field) {
+            if prev_id == id && prev != field {
+                if let (Some(cur), Some(slot)) = (
+                    self.doc
+                        .person(id)
+                        .and_then(|p| person_field(&p.data, prev)),
+                    person_field_mut(&mut data, prev),
+                ) {
+                    *slot = cur.clone();
+                }
+            }
+        }
         if self.doc.update_person(id, data).is_ok() {
             self.revision += 1;
             self.refresh_search();
@@ -766,9 +787,17 @@ impl LineageApp {
         id: PersonId,
         partner: PersonId,
         field: TextField,
-        data: MarriageData,
+        mut data: MarriageData,
     ) {
-        self.begin_text_edit(id, field);
+        // As in `edit_text`: keep the place just auto-formatted when the
+        // date of the same partnership starts a session in the same frame.
+        if let Some((prev_id, prev)) = self.begin_text_edit(id, field) {
+            if prev_id == id && prev == TextField::MarriagePlace(partner) && prev != field {
+                if let Some(cur) = self.doc.marriage(id, partner) {
+                    data.place = cur.place.clone();
+                }
+            }
+        }
         if self.doc.set_marriage(id, partner, data).is_ok() {
             self.revision += 1;
         }
@@ -1161,8 +1190,9 @@ impl LineageApp {
         if !ctx.input(|i| i.viewport().close_requested()) || self.allow_close {
             return;
         }
-        // Flush a no-op typing session first so it can't fake unsaved changes.
-        self.end_text_edit();
+        // Flush the typing session first (formatting a place field) so a
+        // no-op session can't fake unsaved changes.
+        self.end_text_edit_on_blur();
         if self.is_modified() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_discard = Some(PendingAction::Quit);
@@ -2197,6 +2227,31 @@ impl LineageApp {
 fn is_gedcom_path(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         e.eq_ignore_ascii_case(GEDCOM_EXTENSION) || e.eq_ignore_ascii_case("gedcom")
+    })
+}
+
+/// The text of a person's own inspector field.
+fn person_field(data: &PersonData, field: TextField) -> Option<&String> {
+    Some(match field {
+        TextField::Name => &data.name,
+        TextField::Birth => &data.birth,
+        TextField::BirthPlace => &data.birth_place,
+        TextField::Death => &data.death,
+        TextField::DeathPlace => &data.death_place,
+        TextField::Notes => &data.notes,
+        TextField::MarriageDate(_) | TextField::MarriagePlace(_) => return None,
+    })
+}
+
+fn person_field_mut(data: &mut PersonData, field: TextField) -> Option<&mut String> {
+    Some(match field {
+        TextField::Name => &mut data.name,
+        TextField::Birth => &mut data.birth,
+        TextField::BirthPlace => &mut data.birth_place,
+        TextField::Death => &mut data.death,
+        TextField::DeathPlace => &mut data.death_place,
+        TextField::Notes => &mut data.notes,
+        TextField::MarriageDate(_) | TextField::MarriagePlace(_) => return None,
     })
 }
 
@@ -3793,6 +3848,103 @@ mod tests {
         type_into(&mut app, a, TextField::Notes, "  lower  case ");
         app.end_text_edit_on_blur();
         assert_eq!(app.doc.person(a).unwrap().data.notes, "  lower  case ");
+    }
+
+    #[test]
+    fn save_while_typing_a_place_formats_it_inside_the_typing_step() {
+        let (mut app, a) = app_with_person();
+        let start = app.history.undo_len();
+        type_into(&mut app, a, TextField::BirthPlace, "leeds ,  england");
+        let path = temp_path("place-save");
+        assert!(app.save_to(&path));
+        assert_eq!(birth_place(&app, a), "Leeds, England");
+        let saved = lineage_core::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            saved.person(a).unwrap().data.birth_place,
+            "Leeds, England",
+            "the file holds the formatted place"
+        );
+        assert!(
+            !app.is_modified(),
+            "formatting is saved, not a pending change"
+        );
+        assert_eq!(
+            app.history.undo_len(),
+            start + 1,
+            "typing + format = one step"
+        );
+        app.undo();
+        assert_eq!(birth_place(&app, a), "");
+    }
+
+    #[test]
+    fn new_and_close_confirmation_format_the_focused_place_first() {
+        let (mut app, a) = app_with_person();
+        let start = app.history.undo_len();
+        type_into(&mut app, a, TextField::DeathPlace, "york");
+        app.request(PendingAction::New);
+        assert_eq!(app.confirm_discard, Some(PendingAction::New));
+        assert_eq!(app.doc.person(a).unwrap().data.death_place, "York");
+        assert_eq!(app.history.undo_len(), start + 1);
+        app.confirm_discard = None;
+
+        let b = app
+            .mutate(|d| d.add_partner(a, PersonData::named("B")))
+            .unwrap();
+        let start = app.history.undo_len();
+        type_marriage(&mut app, a, TextField::MarriagePlace(b), "ely");
+        request_close(&mut app);
+        assert_eq!(app.confirm_discard, Some(PendingAction::Quit));
+        assert_eq!(app.doc.marriage(a, b).unwrap().place, "Ely");
+        assert_eq!(app.history.undo_len(), start + 1);
+    }
+
+    #[test]
+    fn switching_fields_in_one_frame_keeps_the_formatted_place() {
+        let (mut app, a) = app_with_person();
+        let start = app.history.undo_len();
+        type_into(&mut app, a, TextField::BirthPlace, "leeds");
+        // The inspector copied the person before the place session was
+        // finished: that copy still holds the unformatted place.
+        let mut stale = app.doc.person(a).unwrap().data.clone();
+        stale.name.push('X');
+        app.edit_text(a, TextField::Name, stale);
+        let data = &app.doc.person(a).unwrap().data;
+        assert_eq!(data.birth_place, "Leeds", "formatted, not overwritten");
+        assert!(data.name.ends_with('X'));
+        assert_eq!(app.history.undo_len(), start + 2, "one step per field");
+        app.undo();
+        let data = &app.doc.person(a).unwrap().data;
+        assert_eq!(data.birth_place, "Leeds");
+        assert!(!data.name.ends_with('X'));
+        app.undo();
+        assert_eq!(birth_place(&app, a), "");
+
+        // Same for a partnership's place followed by its date.
+        let b = app
+            .mutate(|d| d.add_partner(a, PersonData::named("B")))
+            .unwrap();
+        type_marriage(&mut app, a, TextField::MarriagePlace(b), "ely");
+        let mut stale = app.doc.marriage(a, b).unwrap().clone();
+        stale.date.push('1');
+        app.edit_marriage(a, b, TextField::MarriageDate(b), stale);
+        let m = app.doc.marriage(a, b).unwrap();
+        assert_eq!((m.place.as_str(), m.date.as_str()), ("Ely", "1"));
+    }
+
+    #[test]
+    fn switching_fields_through_the_ui_formats_the_place_left() {
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::DeathPlace, "zzqx  town");
+        // Click-free switch: focus another field and type in the same frame.
+        ctx.memory_mut(|m| m.request_focus(TextField::Notes.widget_id()));
+        run_frame(&mut app, &ctx, vec![egui::Event::Text("n".into())]);
+        run_frame(&mut app, &ctx, vec![]);
+        let data = &app.doc.person(a).unwrap().data;
+        assert_eq!(data.death_place, "Zzqx Town");
+        assert_eq!(data.notes, "n");
     }
 
     #[test]

@@ -212,7 +212,9 @@ fn match_kind(candidate: &str, query: &str) -> Option<MatchKind> {
 /// Within each group a match at the start beats one at the start of a
 /// later word, which beats one inside a word; tree places then rank by
 /// frequency. Matching ignores case and spacing; entries that differ only
-/// by case or spacing are listed once (the tree's spelling wins), and an
+/// by case or spacing are listed once: tree spellings are merged with
+/// their counts summed, shown as the most frequent spelling, and a
+/// gazetteer entry matching a tree place is dropped. An
 /// entry equal to the query itself is left out. An empty query suggests
 /// nothing.
 pub fn suggest_places(
@@ -226,12 +228,28 @@ pub fn suggest_places(
     }
     let mut seen = HashSet::from([query.clone()]);
 
-    let mut tree: Vec<(MatchKind, usize, &str)> = Vec::new();
+    // Spellings that differ only by case or spacing are one place: sum
+    // their counts and show the most frequent spelling (ties: the
+    // lexicographically smallest), independent of input order.
+    let mut grouped: BTreeMap<String, (usize, usize, &str)> = BTreeMap::new();
     for (place, count) in tree_places {
         let key = match_key(place);
+        if key.is_empty() {
+            continue;
+        }
+        let place = place.trim();
+        let entry = grouped.entry(key).or_insert((0, 0, place));
+        entry.0 += count;
+        if *count > entry.1 || (*count == entry.1 && place < entry.2) {
+            entry.1 = *count;
+            entry.2 = place;
+        }
+    }
+    let mut tree: Vec<(MatchKind, usize, &str)> = Vec::new();
+    for (key, (total, _, place)) in grouped {
         if let Some(kind) = match_kind(&key, &query) {
             if seen.insert(key) {
-                tree.push((kind, *count, place.trim()));
+                tree.push((kind, total, place));
             }
         }
     }
@@ -737,6 +755,39 @@ mod tests {
         // Gazetteer only, prefix first.
         let s = suggest_places("chi", &[], 3);
         assert_eq!(texts(&s), ["Chicago, Illinois, USA", "Chile", "China"]);
+    }
+
+    #[test]
+    fn tree_spelling_variants_aggregate_counts_before_ranking() {
+        let tree = vec![
+            ("Leeds, England".to_owned(), 3),
+            ("leeds,england".to_owned(), 1),
+            ("LEEDS ,  ENGLAND".to_owned(), 2),
+            ("Leicester, England".to_owned(), 5),
+        ];
+        let s = suggest_places("le", &tree, 10);
+        // 3 + 1 + 2 = 6 beats Leicester's 5; the most frequent spelling shows.
+        assert_eq!(s[0].text, "Leeds, England");
+        assert_eq!(s[0].source, PlaceSource::Tree { count: 6 });
+        assert_eq!(s[1].text, "Leicester, England");
+        assert_eq!(
+            s.iter()
+                .filter(|s| s.text.eq_ignore_ascii_case("leeds, england"))
+                .count(),
+            1,
+            "variants and the gazetteer entry are merged: {s:?}"
+        );
+        // Order of the input does not change the representative.
+        let mut reversed = tree.clone();
+        reversed.reverse();
+        assert_eq!(suggest_places("le", &reversed, 10), s);
+        // Equal counts: the smallest spelling is the representative.
+        let tie = vec![("york".to_owned(), 1), ("York".to_owned(), 1)];
+        assert_eq!(suggest_places("yo", &tie, 1)[0].text, "York");
+        assert_eq!(
+            suggest_places("yo", &tie, 1)[0].source,
+            PlaceSource::Tree { count: 2 }
+        );
     }
 
     #[test]

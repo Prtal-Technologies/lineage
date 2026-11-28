@@ -65,8 +65,9 @@ Adding a child to someone with partners or co-parents, or adding a second parent
 co-parent to use (or none) and whether to also link the parents as partners.
 The inspector also edits birth and death places and, under each partner, the marriage date
 and place (each an undoable step; cards on the canvas still show only name and dates).
-While typing a place, a popup suggests places already used in the tree (most frequent first)
-and matches from a small built-in offline gazetteer; Up/Down select, Enter/Tab or a click
+While typing a place, a popup suggests places already used in the tree first (best match —
+start of the place, then start of a word, then anywhere — then most frequent, with spelling
+variants merged), followed by matches from a small built-in offline gazetteer; Up/Down select, Enter/Tab or a click
 accepts, Escape hides it. Leaving a place field tidies its spacing and capitalises
 all-lower-case parts (`chicago ,il` → `Chicago, IL`) as part of the same undo step; turn this
 off with Settings → Auto-format places in the toolbar or View → Auto-format Places on macOS.

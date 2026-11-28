@@ -1505,7 +1505,9 @@ pub fn export_gedcom_report(doc: &TreeDocument, version: GedcomVersion) -> Gedco
             w.event(1, tag, &subject, date, place, &mut lossy);
         }
         let title = &p.data.title;
-        if !title.trim().is_empty() {
+        if !title.is_empty() {
+            // A whitespace-only title is written as an empty `TITL` whose
+            // exact text is in the extension, so Lineage reads it back.
             let norm = title.split_whitespace().collect::<Vec<_>>().join(" ");
             w.text(1, "TITL", &norm);
             if norm != *title {
@@ -1515,8 +1517,6 @@ pub fn export_gedcom_report(doc: &TreeDocument, version: GedcomVersion) -> Gedco
                     p.id, title, norm
                 ));
             }
-        } else if !title.is_empty() {
-            lossy.push(format!("{} title is only whitespace and is left out", p.id));
         }
         if !p.data.house.is_empty() {
             w.extension(1, HOUSE_TAG, &p.data.house);
@@ -3144,5 +3144,36 @@ mod tests {
         assert!(r.warnings.iter().any(
             |w| matches!(w, GedcomWarning::UnsupportedTag { path, .. } if path == "INDI.TITL.DATE")
         ));
+    }
+
+    #[test]
+    fn whitespace_only_titles_round_trip_551_and_70() {
+        let mut d = TreeDocument::new();
+        let a = d
+            .add_person(PersonData {
+                name: "Blank".into(),
+                title: "  ".into(),
+                ..PersonData::default()
+            })
+            .unwrap();
+        d.add_person(PersonData {
+            name: "Tabbed".into(),
+            title: "\t\n ".into(),
+            ..PersonData::default()
+        })
+        .unwrap();
+        for version in [GedcomVersion::V551, GedcomVersion::V70] {
+            let export = export_gedcom_report(&d, version);
+            let ged = &export.text;
+            assert!(
+                ged.contains("1 TITL\n2 _FULLTITLE   \n"),
+                "{version:?}: {ged}"
+            );
+            assert!(export.lossy.iter().any(|l| l.contains(&a.to_string())));
+            let r = import(ged);
+            assert_eq!(r.warnings, vec![], "{version:?}");
+            assert_eq!(r.document, d, "{version:?}");
+            assert_eq!(export_gedcom_report(&r.document, version), export);
+        }
     }
 }

@@ -1457,9 +1457,18 @@ impl LineageApp {
                 }
             }
         }
+        let house_changed = self
+            .doc
+            .person(id)
+            .is_some_and(|p| p.data.house != data.house);
         if self.doc.update_person(id, data).is_ok() {
             self.revision += 1;
             self.refresh_search();
+            // An active house filter decides who is shown, so a house edit
+            // must recompute the view (and drop a filter left empty).
+            if house_changed && self.house_filter.is_some() {
+                self.layout_dirty = true;
+            }
         }
     }
 
@@ -3359,7 +3368,7 @@ impl LineageApp {
                         Align2::CENTER_CENTER,
                         sub,
                         subtitle_font.clone(),
-                        pal.weak_text,
+                        subtitle_color(pal, selected),
                     );
                     #[cfg(test)]
                     self.canvas_layout
@@ -4932,6 +4941,17 @@ fn collapse_badge_rect(card: Rect, zoom: f32, chars: usize) -> Rect {
     let h = (18.0 * zoom).clamp(14.0, 22.0);
     let w = h.max(h * 0.5 + chars as f32 * h * 0.42);
     Rect::from_center_size(card.center_bottom(), vec2(w, h))
+}
+
+/// Colour of a card's small "title · house" line: muted, except on a
+/// selected card, whose tinted fill needs the stronger selected text
+/// colour to keep WCAG AA (4.5:1) contrast at that size.
+fn subtitle_color(pal: &Palette, selected: bool) -> Color32 {
+    if selected {
+        pal.selected_text
+    } else {
+        pal.weak_text
+    }
 }
 
 /// Fill, text and outline of a collapse badge.
@@ -10557,5 +10577,71 @@ mod tests {
             assert!(crate::theme::contrast(pal.crown, pal.card_fill) >= 3.0);
             assert!(!app.canvas_layout.succession_cards.is_empty());
         }
+    }
+
+    #[test]
+    fn subtitle_colour_is_readable_on_every_card_state() {
+        for theme in [Theme::Light, Theme::Dark] {
+            let pal = theme.palette();
+            for (fill, selected, what) in [
+                (pal.card_fill, false, "plain"),
+                (pal.card_hover, false, "hovered"),
+                (pal.card_selected, true, "selected"),
+            ] {
+                let c = crate::theme::contrast(subtitle_color(pal, selected), fill);
+                assert!(c >= 4.5, "{theme:?} {what} subtitle: {c:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn typing_a_house_refreshes_an_active_house_filter() {
+        let (mut app, d) = dynasty_app();
+        let ctx = egui::Context::default();
+        app.set_house_filter(Some("Mercia".into()));
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(shown(&app), ids(&[d.wife, d.prince, d.offa]));
+        // The commoner joins Mercia by typing: shown at once.
+        type_into(&mut app, d.commoner, TextField::House, "Mercia");
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(shown(&app).contains(&d.commoner), "new member shown");
+        app.end_text_edit();
+        // Undo / redo of the typing update the filtered view too.
+        app.undo();
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(!shown(&app).contains(&d.commoner), "undo hides again");
+        app.redo();
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(shown(&app).contains(&d.commoner), "redo shows again");
+        // Renaming a member out of the house hides them (and their
+        // married-in partner if no other member holds them).
+        type_into(&mut app, d.offa, TextField::House, "x");
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(!shown(&app).contains(&d.offa), "renamed member hidden");
+        app.end_text_edit();
+        assert_eq!(app.house_filter.as_deref(), Some("Mercia"));
+    }
+
+    #[test]
+    fn renaming_the_last_member_clears_the_house_filter() {
+        let (mut app, d) = dynasty_app();
+        let ctx = egui::Context::default();
+        app.set_house_filter(Some("Wessex".into()));
+        run_frame(&mut app, &ctx, vec![]);
+        for id in [d.king, d.prince, d.grandson] {
+            let mut data = data_of(&app, id);
+            data.house = "Normandy".into();
+            app.edit_text(id, TextField::House, data);
+            app.end_text_edit();
+            run_frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.house_filter, None, "filter dropped once empty");
+        assert!(app.status.contains("Wessex"), "{}", app.status);
+        assert_eq!(shown(&app).len(), app.doc.len(), "everyone shown");
+        // Undo brings Wessex back, but the filter stays off.
+        app.undo();
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(data_of(&app, d.grandson).house, "Wessex");
+        assert_eq!(shown(&app).len(), app.doc.len());
     }
 }

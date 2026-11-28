@@ -49,7 +49,9 @@ impl FileError {
         match self {
             FileError::Io(e) => e.kind() != io::ErrorKind::NotFound,
             FileError::Json(_) | FileError::NotLineage | FileError::Invalid(_) => true,
-            FileError::UnsupportedVersion(_) => false,
+            // Only a version above ours is a newer Lineage; anything else
+            // (from_json never produces it) would be damage.
+            FileError::UnsupportedVersion(v) => *v <= FORMAT_VERSION,
         }
     }
 }
@@ -134,7 +136,11 @@ pub fn from_json(json: &str) -> Result<TreeDocument, FileError> {
         return Err(FileError::NotLineage);
     }
     let repr: FileRepr = serde_json::from_value(value)?;
-    if repr.version == 0 || repr.version > FORMAT_VERSION {
+    // Versions start at 1, so 0 can only be damage, never a newer Lineage.
+    if repr.version == 0 {
+        return Err(FileError::Invalid("format version 0 is not valid".into()));
+    }
+    if repr.version > FORMAT_VERSION {
         return Err(FileError::UnsupportedVersion(repr.version));
     }
     TreeDocument::from_parts(
@@ -175,18 +181,17 @@ pub fn save(doc: &TreeDocument, path: &Path) -> Result<(), FileError> {
 }
 
 /// Copies the current contents of `path` to its backup when they are a
-/// Lineage tree (of any version). Returns whether a backup was written.
+/// readable Lineage tree, or one from a newer Lineage (not damage).
+/// Returns whether a backup was written.
 fn preserve_backup(path: &Path) -> io::Result<bool> {
     let previous = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
-    let is_tree = std::str::from_utf8(&previous).is_ok_and(|text| {
-        matches!(
-            from_json(text),
-            Ok(_) | Err(FileError::UnsupportedVersion(_))
-        )
+    let is_tree = std::str::from_utf8(&previous).is_ok_and(|text| match from_json(text) {
+        Ok(_) => true,
+        Err(e) => !e.is_recoverable(),
     });
     if !is_tree {
         return Ok(false);
@@ -469,6 +474,43 @@ mod tests {
         fs::write(&path, future).unwrap();
         save(&sample(), &path).unwrap();
         assert_eq!(fs::read_to_string(backup_path(&path)).unwrap(), future);
+    }
+
+    #[test]
+    fn format_version_zero_is_damage_not_a_newer_file() {
+        let zero = r#"{"format":"lineage","version":0,"people":[{"id":1,"name":"A"}]}"#;
+        let err = from_json(zero).unwrap_err();
+        assert!(matches!(err, FileError::Invalid(_)), "{err:?}");
+        assert!(err.is_recoverable());
+        assert!(FileError::UnsupportedVersion(0).is_recoverable());
+        assert!(!FileError::UnsupportedVersion(FORMAT_VERSION + 1).is_recoverable());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("family.lineage");
+        let v1 = sample();
+        save(&v1, &path).unwrap();
+        save(&v1, &path).unwrap(); // backup = v1
+        fs::write(&path, zero).unwrap();
+
+        // Opening recovers from the backup.
+        match load_or_recover(&path).unwrap() {
+            LoadOutcome::Recovered {
+                recovery,
+                primary_error,
+            } => {
+                assert_eq!(recovery.document, v1);
+                assert!(matches!(primary_error, FileError::Invalid(_)));
+            }
+            other => panic!("expected recovery, got {other:?}"),
+        }
+
+        // Saving over it keeps the good backup instead of copying the
+        // damaged file over it.
+        let mut v2 = v1.clone();
+        v2.add_person(PersonData::named("Fixed")).unwrap();
+        save(&v2, &path).unwrap();
+        assert_eq!(load(&path).unwrap(), v2);
+        assert_eq!(load_backup(&path).unwrap(), v1);
     }
 
     #[test]

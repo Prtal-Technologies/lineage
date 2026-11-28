@@ -56,6 +56,13 @@ jobs:
           TARGETS: ${{ matrix.targets }}
         run: |
           set -euo pipefail
+          # Tagged releases bake the tag's version (v0.3.4-alpha -> 0.3.4-alpha)
+          # into the binary (About dialog, GEDCOM HEAD.SOUR.VERS) without
+          # editing Cargo.toml / Cargo.lock.
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            export LINEAGE_RELEASE_VERSION="${GITHUB_REF_NAME#v}"
+            echo "Release version: $LINEAGE_RELEASE_VERSION"
+          fi
           for TARGET in $TARGETS; do
             echo "::group::cargo build --target $TARGET"
             cargo build --locked --release -p lineage-app --target "$TARGET"

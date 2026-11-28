@@ -6,6 +6,15 @@
 //! This crate has no GUI dependencies so it can be tested and reused
 //! independently of the desktop application.
 
+/// Lineage's version, shown in the About dialog and written to GEDCOM
+/// `HEAD.SOUR.VERS`. Release builds bake in the tag's version by setting
+/// `LINEAGE_RELEASE_VERSION` at compile time (e.g. `0.3.4-alpha` for tag
+/// `v0.3.4-alpha`); otherwise, or if it is empty, it is the crate version.
+pub const APP_VERSION: &str = match option_env!("LINEAGE_RELEASE_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 pub mod card;
 pub mod dates;
 pub mod file;
@@ -20,7 +29,10 @@ pub mod render_export;
 
 pub use card::CardText;
 pub use dates::{normalize_date, suggest_dates, DateHint, DateSuggestion};
-pub use file::{load, save, write_atomic, FileError, FILE_EXTENSION};
+pub use file::{
+    backup_path, load, load_backup, load_or_recover, recover_from_backup, save, write_atomic,
+    BackupRecovery, FileError, LoadOutcome, BACKUP_SUFFIX, FILE_EXTENSION,
+};
 pub use gedcom::{
     export_gedcom, export_gedcom_as, export_gedcom_report, import_gedcom, load_gedcom_file,
     save_gedcom_file, GedcomError, GedcomExport, GedcomImportResult, GedcomVersion, GedcomWarning,

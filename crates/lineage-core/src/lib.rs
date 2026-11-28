@@ -23,6 +23,6 @@ pub use history::{resolve_selection, History, Restored, DEFAULT_HISTORY_CAPACITY
 pub use layout::{Junction, LayoutConfig, NodeLayout, Rect, TreeLayout, TreeLayoutEngine};
 pub use model::{Person, PersonData, PersonId, TreeDocument, TreeError, MAX_PARENTS};
 pub use render_export::{
-    export_tree, export_tree_pdf, export_tree_png, export_tree_svg, save_tree_export, ExportError,
-    ExportFormat,
+    export_tree, export_tree_pdf, export_tree_png, export_tree_svg, missing_glyphs,
+    save_tree_export, ExportError, ExportFormat,
 };

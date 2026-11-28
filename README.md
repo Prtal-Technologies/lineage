@@ -65,12 +65,15 @@ them partners. Names or dates GEDCOM cannot hold verbatim (a literal `/`, line b
 whitespace) are written in normalised form plus `_FULLNAME`/`_FULLDATE` extensions so Lineage
 reads them back exactly; the export lists them, as other programs see only the normalised form.
 
-Image export: **Export Image / PDF…** saves the whole tree (every person card with name and
-birth–death dates, partner lines and parent→children connectors) as an SVG, PNG or PDF; the
-format follows the chosen extension (`.png` if none is given). Like Export GEDCOM it is a copy:
-the current file and its saved state are unchanged, and it refuses to overwrite the open
-`.lineage` file or the imported `.ged` file. PNGs render at 2× for crisp text, scaled down to at
-most 16384 px per side and 40 megapixels for very large trees; PDFs are a single vector page sized
-to the tree plus a 0.5-inch margin (scaled down to the 200-inch PDF page limit if needed). PNG and
-PDF text uses an embedded font (Ubuntu Light, covering Latin, Greek and Cyrillic), so output is
-identical on every machine; SVG text uses the viewer's fonts. Files are written atomically.
+Image export: the **Export Image / PDF** menu offers **Export PNG…**, **Export SVG…** and
+**Export PDF…**, each saving the whole tree (every person card with name and birth–death dates,
+partner lines and parent→children connectors). A file name typed without an extension gets the
+chosen format's extension; an explicit `.png`/`.svg`/`.pdf` extension decides the format. Like
+Export GEDCOM it is a copy: the current file and its saved state are unchanged, and it refuses to
+overwrite the open `.lineage` file or the imported `.ged` file. PNGs render at 2× for crisp text,
+scaled down to at most 16384 px per side and 40 megapixels for very large trees; PDFs are a single
+vector page sized to the tree plus a 0.5-inch margin (scaled down to the 200-inch PDF page limit
+if needed). PNG and PDF text uses an embedded font (Ubuntu Light: Latin, Greek, Cyrillic), so such
+names look identical on every machine; other scripts (CJK, Hangul, Arabic, …) fall back to the
+fonts installed on the system, and the status bar lists any character no font can draw. SVG text
+uses the viewer's fonts. Files are written atomically.

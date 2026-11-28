@@ -7,9 +7,12 @@
 //! single vector page produced by `svg2pdf`. All three are pure Rust, so
 //! no C/C++ toolchain is needed on any platform.
 //!
-//! The PNG and PDF renderers use an embedded font (Ubuntu Light, shipped
-//! with egui) so the output does not depend on the fonts installed on the
-//! machine. The SVG names a font list that viewers resolve themselves.
+//! The PNG and PDF renderers draw text with an embedded font (Ubuntu
+//! Light, shipped with egui, covering Latin, Greek and Cyrillic), so that
+//! text looks the same on every machine. Characters it lacks (CJK, Arabic,
+//! Devanagari, …) fall back to the fonts installed on the system;
+//! [`missing_glyphs`] lists any character no font can draw. The SVG names a
+//! font list that viewers resolve themselves.
 //!
 //! Output size is capped: PNGs never exceed [`PNG_MAX_SIDE`] pixels on a
 //! side or [`PNG_MAX_PIXELS`] in total, and PDF pages never exceed
@@ -138,7 +141,12 @@ pub fn export_tree_svg(doc: &TreeDocument) -> String {
     } else {
         Frame::padded(layout.bounds, PADDING)
     };
-    build_svg(doc, &layout, frame)
+    build_svg(
+        doc,
+        &layout,
+        frame,
+        &format!("font-family=\"{FONT_STACK}\""),
+    )
 }
 
 /// Renders the complete tree as PNG bytes, at [`PNG_SCALE`] pixels per
@@ -150,7 +158,7 @@ pub fn export_tree_png(doc: &TreeDocument) -> Result<Vec<u8>, ExportError> {
     } else {
         Frame::padded(layout.bounds, PADDING)
     };
-    let tree = parse_svg(&build_svg(doc, &layout, frame))?;
+    let tree = parse_svg(&build_svg(doc, &layout, frame, &fonts().attrs))?;
     let (w, h, scale) = png_size(frame.page_w, frame.page_h);
     let mut pixmap = tiny_skia::Pixmap::new(w, h).ok_or(ExportError::Raster(w, h))?;
     resvg::render(
@@ -173,7 +181,7 @@ pub fn export_tree_pdf(doc: &TreeDocument) -> Result<Vec<u8>, ExportError> {
     } else {
         pdf_frame(layout.bounds)
     };
-    let tree = parse_svg(&build_svg(doc, &layout, frame))?;
+    let tree = parse_svg(&build_svg(doc, &layout, frame, &fonts().attrs))?;
     svg2pdf::to_pdf(
         &tree,
         svg2pdf::ConversionOptions::default(),
@@ -238,42 +246,119 @@ fn pdf_frame(bounds: Rect) -> Frame {
     }
 }
 
-fn usvg_options() -> &'static usvg::Options<'static> {
-    static OPTIONS: OnceLock<usvg::Options<'static>> = OnceLock::new();
-    OPTIONS.get_or_init(|| {
+/// Font setup shared by the PNG and PDF renderers.
+struct Fonts {
+    options: usvg::Options<'static>,
+    /// `font-family`/`font-weight` attributes selecting the embedded face.
+    attrs: String,
+}
+
+/// The embedded face first (so Latin text is identical everywhere), then
+/// the system's fonts as per-character fallbacks for other scripts.
+fn fonts() -> &'static Fonts {
+    static FONTS: OnceLock<Fonts> = OnceLock::new();
+    FONTS.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();
         db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(
             epaint_default_fonts::UBUNTU_LIGHT,
         )));
-        let family = db
+        let (family, weight) = db
             .faces()
             .next()
-            .and_then(|f| f.families.first())
-            .map(|(name, _)| name.clone())
-            .unwrap_or_else(|| "Ubuntu".into());
+            .and_then(|f| Some((f.families.first()?.0.clone(), f.weight.0)))
+            .unwrap_or_else(|| ("Ubuntu".into(), 300));
+        db.load_system_fonts();
         db.set_sans_serif_family(family.clone());
         db.set_serif_family(family.clone());
         db.set_monospace_family(family.clone());
         db.set_cursive_family(family.clone());
         db.set_fantasy_family(family.clone());
-        usvg::Options {
-            font_family: family,
-            fontdb: Arc::new(db),
-            ..usvg::Options::default()
+        let attrs = format!(
+            "font-family=\"&apos;{}&apos;\" font-weight=\"{weight}\"",
+            xml_escape(&family)
+        );
+        Fonts {
+            options: usvg::Options {
+                font_family: family,
+                fontdb: Arc::new(db),
+                ..usvg::Options::default()
+            },
+            attrs,
         }
     })
 }
 
 fn parse_svg(svg: &str) -> Result<usvg::Tree, ExportError> {
-    usvg::Tree::from_str(svg, usvg_options()).map_err(|e| ExportError::Svg(e.to_string()))
+    usvg::Tree::from_str(svg, &fonts().options).map_err(|e| ExportError::Svg(e.to_string()))
 }
 
-/// Number formatting for SVG attributes: at most two decimals, no `-0`.
+/// Characters shown on the tree's cards that no available font (embedded
+/// or installed) can draw, ascending. PNG and PDF exports show these as
+/// empty boxes; the SVG leaves them to the viewer's fonts.
+pub fn missing_glyphs(doc: &TreeDocument) -> Vec<char> {
+    let db = &fonts().options.fontdb;
+    let mut chars = std::collections::BTreeSet::new();
+    for (name, dates) in card_texts(doc) {
+        chars.extend(name.chars().chain(dates.chars()));
+    }
+    chars
+        .into_iter()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .filter(|&c| {
+            !db.faces().filter(|f| !is_placeholder_font(f)).any(|f| {
+                db.with_face_data(f.id, |data, index| {
+                    ttf_parser::Face::parse(data, index)
+                        .ok()
+                        .and_then(|face| face.glyph_index(c))
+                        .is_some()
+                })
+                .unwrap_or(false)
+            })
+        })
+        .collect()
+}
+
+/// Catch-all fonts (macOS ".LastResort") map every code point to a
+/// placeholder box, so they do not count as covering a character.
+fn is_placeholder_font(face: &usvg::fontdb::FaceInfo) -> bool {
+    face.families.iter().any(|(name, _)| {
+        let n: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
+        n.eq_ignore_ascii_case("LastResort")
+    })
+}
+
+/// The (truncated) name and life-span lines of every card.
+fn card_texts(doc: &TreeDocument) -> impl Iterator<Item = (String, String)> + '_ {
+    let w = TreeLayoutEngine::default().config.node_width;
+    doc.people().map(move |p| card_lines(p, w))
+}
+
+fn card_lines(person: &crate::model::Person, card_w: f32) -> (String, String) {
+    // Same per-character budget as the on-screen cards; wide (CJK)
+    // characters count double.
+    let name = truncate(person.display_name(), ((card_w / 7.5) as usize).max(3));
+    let dates = truncate(&person.lifespan(), ((card_w / 6.0) as usize).max(3));
+    (name, dates)
+}
+
+/// Number formatting for SVG geometry: at most two decimals, no `-0`.
 fn num(v: f32) -> String {
-    let r = (v * 100.0).round() / 100.0;
-    let r = if r == 0.0 { 0.0 } else { r };
-    let s = format!("{r:.2}");
-    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    num_prec(v, 2)
+}
+
+/// Number formatting for transforms, where scales can be tiny: six decimals.
+fn num6(v: f32) -> String {
+    num_prec(v, 6)
+}
+
+fn num_prec(v: f32, decimals: usize) -> String {
+    let s = format!("{:.*}", decimals, f64::from(v));
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" || s.is_empty() {
+        "0".to_owned()
+    } else {
+        s.to_owned()
+    }
 }
 
 /// Escapes text for XML content and attribute values, dropping characters
@@ -295,14 +380,31 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-fn truncate(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_owned()
-    } else {
-        let mut t: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        t.push('…');
-        t
+/// Whether `c` is drawn about twice as wide as a Latin letter.
+fn is_wide(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF | 0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x20000..=0x3FFFD)
+}
+
+/// Shortens `s` to `budget` narrow-character widths, ending with `…`.
+fn truncate(s: &str, budget: usize) -> String {
+    let width = |c: char| if is_wide(c) { 2 } else { 1 };
+    if s.chars().map(width).sum::<usize>() <= budget {
+        return s.to_owned();
     }
+    let mut t = String::new();
+    let mut used = 1; // room for the ellipsis
+    for c in s.chars() {
+        used += width(c);
+        if used > budget {
+            break;
+        }
+        t.push(c);
+    }
+    t.push('…');
+    t
 }
 
 fn line(out: &mut String, (x1, y1): (f32, f32), (x2, y2): (f32, f32)) {
@@ -315,7 +417,8 @@ fn line(out: &mut String, (x1, y1): (f32, f32), (x2, y2): (f32, f32)) {
     ));
 }
 
-fn build_svg(doc: &TreeDocument, layout: &TreeLayout, frame: Frame) -> String {
+/// `font` is the attribute text selecting the typeface for all text.
+fn build_svg(doc: &TreeDocument, layout: &TreeLayout, frame: Frame, font: &str) -> String {
     let (pw, ph) = (num(frame.page_w), num(frame.page_h));
     let mut s = String::new();
     s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -334,7 +437,7 @@ fn build_svg(doc: &TreeDocument, layout: &TreeLayout, frame: Frame) -> String {
 
     if layout.nodes.is_empty() {
         s.push_str(&format!(
-            "<text x=\"{}\" y=\"{}\" font-family=\"{FONT_STACK}\" font-size=\"16\" \
+            "<text x=\"{}\" y=\"{}\" {font} font-size=\"16\" \
              fill=\"{DATE_COLOR}\" text-anchor=\"middle\">This tree is empty</text>\n",
             num(frame.page_w / 2.0),
             num(frame.page_h / 2.0 + 5.5)
@@ -344,11 +447,11 @@ fn build_svg(doc: &TreeDocument, layout: &TreeLayout, frame: Frame) -> String {
     }
 
     s.push_str(&format!(
-        "<g transform=\"matrix({} 0 0 {} {} {})\">\n",
-        num(frame.scale),
-        num(frame.scale),
-        num(frame.tx),
-        num(frame.ty)
+        "<g id=\"tree\" transform=\"matrix({} 0 0 {} {} {})\">\n",
+        num6(frame.scale),
+        num6(frame.scale),
+        num6(frame.tx),
+        num6(frame.ty)
     ));
 
     // Connectors first so cards sit on top of them.
@@ -410,7 +513,7 @@ fn build_svg(doc: &TreeDocument, layout: &TreeLayout, frame: Frame) -> String {
     s.push_str("</g>\n");
 
     s.push_str(&format!(
-        "<g id=\"people\" font-family=\"{FONT_STACK}\" text-anchor=\"middle\">\n"
+        "<g id=\"people\" {font} text-anchor=\"middle\">\n"
     ));
     for person in doc.people() {
         let Some(r) = layout.rect(person.id) else {
@@ -426,10 +529,7 @@ fn build_svg(doc: &TreeDocument, layout: &TreeLayout, frame: Frame) -> String {
             num(r.w - 1.0),
             num(r.h - 1.0)
         ));
-        let lifespan = person.lifespan();
-        // Same per-character budget as the on-screen cards.
-        let name_chars = ((r.w / 7.5) as usize).max(3);
-        let date_chars = ((r.w / 6.0) as usize).max(3);
+        let (name, lifespan) = card_lines(person, r.w);
         // Baselines placed so each line's x-height is centred on its slot.
         let name_y = if lifespan.is_empty() {
             cy + NAME_SIZE * 0.35
@@ -441,7 +541,7 @@ fn build_svg(doc: &TreeDocument, layout: &TreeLayout, frame: Frame) -> String {
             num(cx),
             num(name_y),
             num(NAME_SIZE),
-            xml_escape(&truncate(person.display_name(), name_chars))
+            xml_escape(&name)
         ));
         if !lifespan.is_empty() {
             s.push_str(&format!(
@@ -449,7 +549,7 @@ fn build_svg(doc: &TreeDocument, layout: &TreeLayout, frame: Frame) -> String {
                 num(cx),
                 num(cy + 11.0 + DATE_SIZE * 0.35),
                 num(DATE_SIZE),
-                xml_escape(&truncate(&lifespan, date_chars))
+                xml_escape(&lifespan)
             ));
         }
         s.push_str("</g>\n");
@@ -781,6 +881,136 @@ mod tests {
         assert_eq!(num(1.0), "1");
         assert_eq!(num(1.5), "1.5");
         assert_eq!(num(-0.001), "0");
-        assert_eq!(num(2.125), "2.13");
+        assert_eq!(num(2.126), "2.13");
+        assert_eq!(num6(0.003256), "0.003256");
+        assert_eq!(num6(-0.0000001), "0");
+        assert_eq!(num6(-1234.5), "-1234.5");
+    }
+
+    /// Parses the SVG fed to the PDF renderer and returns the page size and
+    /// the absolute bounds of the drawn cards.
+    fn pdf_svg_geometry(d: &TreeDocument) -> ((f32, f32), usvg::Rect) {
+        let layout = layout_of(d);
+        let frame = pdf_frame(layout.bounds);
+        let svg = build_svg(d, &layout, frame, &fonts().attrs);
+        let tree = parse_svg(&svg).unwrap();
+        let people = tree.node_by_id("people").expect("people group");
+        let b = people.abs_bounding_box();
+        ((tree.size().width(), tree.size().height()), b)
+    }
+
+    #[test]
+    fn oversized_pdf_content_fills_the_page_inside_the_margins() {
+        // ~440k units wide: the PDF scale is ~0.03, which two-decimal
+        // rounding would distort by several percent.
+        let d = doc_of(2000);
+        let ((pw, ph), b) = pdf_svg_geometry(&d);
+        assert!(pw <= PDF_MAX_PAGE_PT + 0.01, "{pw}");
+        let tol = 1.0;
+        assert!((b.left() - PDF_MARGIN_PT).abs() < tol, "left {}", b.left());
+        assert!((b.top() - PDF_MARGIN_PT).abs() < tol, "top {}", b.top());
+        assert!(
+            (b.right() - (pw - PDF_MARGIN_PT)).abs() < tol,
+            "right {} vs {pw}",
+            b.right()
+        );
+        assert!(
+            (b.bottom() - (ph - PDF_MARGIN_PT)).abs() < tol,
+            "bottom {} vs {ph}",
+            b.bottom()
+        );
+
+        // A tree needing a scale below 0.005 still maps onto the page.
+        let layout = layout_of(&doc_of(20_000));
+        let frame = pdf_frame(layout.bounds);
+        assert!(frame.scale < 0.005, "{}", frame.scale);
+        let svg = build_svg(&doc_of(20_000), &layout, frame, &fonts().attrs);
+        assert!(svg.contains(&format!("matrix({} 0 0", num6(frame.scale))));
+        assert_ne!(num6(frame.scale), "0");
+    }
+
+    #[test]
+    fn multilingual_names_are_escaped_shaped_and_exported() {
+        let mut d = TreeDocument::new();
+        let a = d
+            .add_person(person("山田 太郎 Taro", "1900", "1970"))
+            .unwrap();
+        d.add_partner(a, person("Zoë Ñúñez & Ἀθηνᾶ", "1905", ""))
+            .unwrap();
+        d.add_child(a, PersonData::named("김민준 / Иван")).unwrap();
+
+        let svg = export_tree_svg(&d);
+        let xml = parses(&svg);
+        let texts: Vec<&str> = xml
+            .descendants()
+            .filter(|n| n.has_tag_name("text"))
+            .filter_map(|n| n.text())
+            .collect();
+        assert!(texts.contains(&"山田 太郎 Taro"));
+        assert!(texts.contains(&"Zoë Ñúñez & Ἀθηνᾶ"));
+        assert!(texts.contains(&"김민준 / Иван"));
+
+        // Latin, Greek and Cyrillic always come from the embedded font.
+        let missing = missing_glyphs(&d);
+        for c in "TaroZoëÑúñezἈθηνᾶИван&/".chars() {
+            assert!(!missing.contains(&c), "{c:?} must be covered");
+        }
+        // CJK comes from system fonts when installed; any gap is reported.
+        let has_cjk_font = !missing.contains(&'山');
+        let tree = parse_svg(&build_svg(
+            &d,
+            &layout_of(&d),
+            Frame::padded(layout_of(&d).bounds, PADDING),
+            &fonts().attrs,
+        ))
+        .unwrap();
+        let mut glyphs = 0;
+        fn count(g: &usvg::Group, n: &mut usize) {
+            for c in g.children() {
+                match c {
+                    usvg::Node::Group(g) => count(g, n),
+                    usvg::Node::Text(t) => {
+                        *n += t
+                            .layouted()
+                            .iter()
+                            .map(|s| s.positioned_glyphs.iter().filter(|g| g.id.0 != 0).count())
+                            .sum::<usize>()
+                    }
+                    _ => {}
+                }
+            }
+        }
+        count(tree.root(), &mut glyphs);
+        assert!(glyphs > 20);
+        if has_cjk_font {
+            assert!(
+                !missing.contains(&'김'),
+                "Hangul usually ships with CJK fonts"
+            );
+        }
+
+        let (w, h) = png_dims(&export_tree_png(&d).unwrap());
+        assert!(w > 0 && h > 0);
+        assert_pdf(&export_tree_pdf(&d).unwrap());
+    }
+
+    #[test]
+    fn missing_glyphs_reports_characters_no_font_has() {
+        let mut d = TreeDocument::new();
+        // U+0378 is unassigned, so no font can contain it.
+        d.add_person(person("Ann\u{378}", "1900", "")).unwrap();
+        assert_eq!(missing_glyphs(&d), vec!['\u{378}']);
+        assert!(missing_glyphs(&family()).is_empty());
+        assert!(missing_glyphs(&TreeDocument::new()).is_empty());
+    }
+
+    #[test]
+    fn wide_characters_count_double_when_truncating() {
+        let name = "山".repeat(30);
+        let t = truncate(&name, 24);
+        assert_eq!(t, format!("{}…", "山".repeat(11)));
+        assert_eq!(truncate("山田", 4), "山田");
+        assert_eq!(truncate("abc", 3), "abc");
+        assert_eq!(truncate("abcd", 3), "ab…");
     }
 }

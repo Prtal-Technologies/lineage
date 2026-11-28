@@ -362,8 +362,8 @@ impl LineageApp {
         }
     }
 
-    /// Asks where to export the whole tree as an SVG, PNG or PDF image.
-    fn image_export_dialog(&mut self) {
+    /// Asks where to export the whole tree in `format`.
+    fn image_export_dialog(&mut self, format: ExportFormat) {
         let stem = self
             .path
             .as_deref()
@@ -371,22 +371,24 @@ impl LineageApp {
             .and_then(Path::file_stem)
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Family".into());
+        let ext = format.extension();
         let mut dialog = rfd::FileDialog::new()
-            .set_title("Export Image / PDF")
-            .set_file_name(format!("{stem}.{}", ExportFormat::Png.extension()));
-        for f in [ExportFormat::Png, ExportFormat::Svg, ExportFormat::Pdf] {
-            dialog = dialog.add_filter(f.label(), &[f.extension()]);
-        }
+            .set_title(format!("Export {}", ext.to_ascii_uppercase()))
+            .set_file_name(format!("{stem}.{ext}"))
+            .add_filter(format.label(), &[ext]);
         if let Some(dir) = self.current_dir() {
             dialog = dialog.set_directory(dir);
         }
-        let Some(mut path) = dialog.save_file() else {
-            return;
-        };
-        if path.extension().is_none() {
-            path.set_extension(ExportFormat::Png.extension());
+        if let Some(path) = dialog.save_file() {
+            self.image_export_as(&path, format);
         }
-        self.image_export_to(&path);
+    }
+
+    /// Exports to a path picked for `format`: a name without an extension
+    /// gets that format's extension (rfd does not say which filter was
+    /// active); an explicit extension is kept and decides the format.
+    fn image_export_as(&mut self, path: &Path, format: ExportFormat) -> bool {
+        self.image_export_to(&with_export_extension(path, format))
     }
 
     /// Renders the whole tree to `path` as SVG, PNG or PDF (chosen by the
@@ -426,6 +428,17 @@ impl LineageApp {
                     format.label(),
                     if n == 1 { "person" } else { "people" }
                 );
+                if format != ExportFormat::Svg {
+                    let missing = lineage_core::missing_glyphs(&self.doc);
+                    if !missing.is_empty() {
+                        let sample: String = missing.iter().take(8).collect();
+                        self.status.push_str(&format!(
+                            "; no installed font has {} character(s) ({sample}), \
+                             shown as boxes",
+                            missing.len()
+                        ));
+                    }
+                }
                 true
             }
             Err(e) => fail(self, &e.to_string()),
@@ -932,13 +945,24 @@ impl LineageApp {
             {
                 self.export_dialog();
             }
-            if ui
-                .button("Export Image / PDF…")
-                .on_hover_text("Save the whole tree as an SVG, PNG or PDF image")
-                .clicked()
-            {
-                self.image_export_dialog();
-            }
+            ui.menu_button("Export Image / PDF", |ui| {
+                for (format, hint) in [
+                    (ExportFormat::Png, "Raster image of the whole tree"),
+                    (ExportFormat::Svg, "Scalable vector image of the whole tree"),
+                    (
+                        ExportFormat::Pdf,
+                        "Single-page vector PDF of the whole tree",
+                    ),
+                ] {
+                    let label = format!("Export {}…", format.extension().to_ascii_uppercase());
+                    if ui.button(label).on_hover_text(hint).clicked() {
+                        ui.close();
+                        self.image_export_dialog(format);
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Save the whole tree as a PNG, SVG or PDF image");
             ui.separator();
             if ui
                 .add_enabled(self.history.can_undo(), egui::Button::new("Undo"))
@@ -1897,6 +1921,15 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// `path` with `format`'s extension appended when it has none.
+fn with_export_extension(path: &Path, format: ExportFormat) -> PathBuf {
+    let mut p = path.to_path_buf();
+    if p.extension().is_none() {
+        p.set_extension(format.extension());
+    }
+    p
+}
+
 fn display_file(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -2423,6 +2456,64 @@ mod tests {
         app.error = None;
         assert!(app.image_export_to(&dir.join("source.png")));
         assert!(app.error.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extensionless_export_uses_the_chosen_format() {
+        let dir = tempfile_dir("image-export-noext");
+        let (mut app, _) = app_with_person();
+        for (format, magic) in [
+            (ExportFormat::Svg, &b"<?xml"[..]),
+            (ExportFormat::Png, b"\x89PNG"),
+            (ExportFormat::Pdf, b"%PDF-"),
+        ] {
+            let stem = format!("tree-{}", format.extension());
+            assert!(
+                app.image_export_as(&dir.join(&stem), format),
+                "{:?}",
+                app.error
+            );
+            let written = dir.join(format!("{stem}.{}", format.extension()));
+            assert!(
+                std::fs::read(&written).unwrap().starts_with(magic),
+                "{format:?}"
+            );
+            assert!(!dir.join(&stem).exists());
+            assert!(app.status.contains(format.label()), "{}", app.status);
+        }
+        // An explicit supported extension wins over the chosen format.
+        assert!(app.image_export_as(&dir.join("explicit.svg"), ExportFormat::Pdf));
+        assert!(std::fs::read(dir.join("explicit.svg"))
+            .unwrap()
+            .starts_with(b"<?xml"));
+        assert_eq!(
+            with_export_extension(Path::new("a/b"), ExportFormat::Pdf),
+            PathBuf::from("a/b.pdf")
+        );
+        assert_eq!(
+            with_export_extension(Path::new("a/b.PNG"), ExportFormat::Pdf),
+            PathBuf::from("a/b.PNG")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_export_reports_characters_without_a_font() {
+        let dir = tempfile_dir("image-export-glyphs");
+        let mut app = LineageApp::new(None);
+        app.add_unconnected();
+        let id = app.selected.unwrap();
+        // U+0378 is unassigned, so no font can draw it.
+        let r = app.mutate(|d| d.update_person(id, PersonData::named("Ann\u{378}")));
+        r.unwrap();
+        assert!(app.image_export_to(&dir.join("t.png")));
+        assert!(app.status.contains("1 character(s)"), "{}", app.status);
+        assert!(app.image_export_to(&dir.join("t.svg")));
+        assert!(
+            !app.status.contains("character(s)"),
+            "SVG uses viewer fonts"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

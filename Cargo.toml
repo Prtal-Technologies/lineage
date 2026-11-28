@@ -17,9 +17,11 @@ thiserror = "2"
 eframe = "0.37"
 rfd = "0.18"
 # resvg and svg2pdf must share one usvg version (0.45).
-resvg = { version = "0.45", default-features = false, features = ["text"] }
+# system-fonts/memmap-fonts are pure Rust (fontdb + fontconfig-parser + memmap2).
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 svg2pdf = { version = "0.13", default-features = false, features = ["text"] }
 epaint_default_fonts = "0.37"
+ttf-parser = "0.25"
 
 [profile.release]
 lto = "thin"

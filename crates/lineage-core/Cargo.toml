@@ -15,3 +15,4 @@ thiserror.workspace = true
 resvg.workspace = true
 svg2pdf.workspace = true
 epaint_default_fonts.workspace = true
+ttf-parser.workspace = true

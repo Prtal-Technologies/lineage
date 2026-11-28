@@ -83,14 +83,23 @@ do not start with `.`; no `..`, `.`, empty components, leading `/`, backslashes,
 letters, streams), case-insensitive duplicates, a path that is both file and folder, or
 `manifest.json` itself; length ≤ 200, depth ≤ 8.
 
-**File types**: only `ALLOWED_EXTENSIONS` (`json geojson csv tsv txt md ftl po svg png jpg jpeg
+**File types**: only `ALLOWED_EXTENSIONS` (`json geojson csv tsv txt md ftl po png jpg jpeg
 webp`). Executable, script, library, installer, HTML and archive extensions
 (`EXECUTABLE_EXTENSIONS`) get a dedicated "looks executable" error.
 
+**SVG is refused** (`ACTIVE_DOCUMENT_EXTENSIONS`: `svg svgz xml xhtml xsl xslt`). SVG and other
+XML documents can carry active content in forms substring filtering misses — namespace-prefixed
+elements (`<s:script>` with `xmlns:s` bound to the SVG namespace), entity-encoded URLs
+(`&#x6a;avascript:`), event attributes and embedded HTML. Until Lineage has a structural
+sanitizer (entity decoding, namespace-aware element / attribute allow-list, URI scheme checks,
+rejection of unparseable XML), heraldry artwork ships as PNG / JPEG / WebP. Text files that
+*start* like a markup document (`<?xml`, `<svg`, `<!doctype`, `<html`, `<script`, after a BOM
+and whitespace) are refused too, so the rule cannot be bypassed by renaming.
+
 **Content** (`check_content`): refuses ELF, PE (`MZ`), Mach-O, WebAssembly, `#!` scripts and
 zip/gzip archives by magic number regardless of extension; text types must be UTF-8 without NUL
-(JSON must parse); SVG may not contain `<script`, `javascript:`, `<foreignObject` or `on…=`
-event handlers; PNG / JPEG / WebP must carry their signatures.
+(JSON must parse) and must not be a renamed markup document; PNG / JPEG / WebP must carry their
+signatures.
 
 **Resource limits** (`PackLimits::default()`):
 
@@ -110,9 +119,14 @@ The directory walk also stops after `4 × max_files + 64` entries so a huge fold
 `PackStore` is one local folder; each pack lives in `<root>/<id>/` holding exactly its manifest
 and declared files.
 
-- **Install / update** (`install_from_dir`): verify the source and its compatibility; copy the
-  *exact verified bytes* (re-hashed while copying, so a source changed mid-install is caught)
-  into `<root>/.staging-<id>-…`; verify the copy; then swap. For an update the old folder is
+- **Install / update** (`install_from_dir`): the source is read **once**. In that single pass
+  the manifest is validated and each declared file is size-checked, hashed and content-checked,
+  and the exact verified bytes are written into `<root>/.staging-install-…`. From then on only
+  the staged copy is used: it is fully verified again, it must equal the streamed manifest, and
+  *its* id selects the target `<root>/<id>` and its manifest the compatibility check. Changing
+  the source during an install (even to a pack with another id) can therefore never install one
+  pack under another's id or delete an unrelated pack; tampering with the staged copy fails the
+  second verification. Then swap. For an update the old folder is
   renamed to `.previous-<id>`, the staging folder renamed into place, and the previous version
   deleted only after that succeeded (restored if the swap fails). Any failure before the swap
   leaves the store untouched — a failed update keeps the installed version.

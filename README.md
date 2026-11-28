@@ -129,7 +129,7 @@ and changeable; by default `packs` in Lineage's app data folder); installing a n
 updates it in place and a failed update keeps the old one. Each pack shows its category,
 version, license / attribution and integrity / compatibility status, and can be enabled
 (together with its dependencies; conflicting packs are refused) or removed. Packs never contain
-programs or scripts, and Lineage never downloads them. Enabled packs and the folder are app
+programs or scripts (SVG is refused for now because it can embed scripts), and Lineage never downloads them. Enabled packs and the folder are app
 preferences. See [docs/architecture/data-packs.md](docs/architecture/data-packs.md).
 
 Houses, titles and succession (the opt-in **Dynasty** module): the Inspector's **Dynasty &

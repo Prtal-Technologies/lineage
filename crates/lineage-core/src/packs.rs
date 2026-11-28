@@ -21,10 +21,13 @@
 //!   ASCII components only — no `..`, `.`, absolute paths, drive letters,
 //!   backslashes, hidden files or case-insensitive duplicates. Only data
 //!   file types are allowed ([`ALLOWED_EXTENSIONS`]); executable and script
-//!   extensions are refused outright.
+//!   extensions are refused outright, and so are SVG / XML documents
+//!   ([`ACTIVE_DOCUMENT_EXTENSIONS`]), which can carry scripts in forms no
+//!   substring filter catches.
 //! * **Content** ([`check_content`]): binaries (ELF, PE, Mach-O, WebAssembly,
-//!   archives), shebang scripts, non-UTF-8 text and SVGs with scripts or
-//!   event handlers are refused; images must carry their format's magic.
+//!   archives), shebang scripts, non-UTF-8 text and markup documents
+//!   renamed to a text extension are refused; images must carry their
+//!   format's magic.
 //! * **Tree walk** ([`verify_dir`]): symlinks and special files anywhere in
 //!   the folder are refused, as are undeclared files (except OS litter such
 //!   as `.DS_Store`, which is ignored and never copied).
@@ -37,8 +40,9 @@
 //! # Storage
 //!
 //! A [`PackStore`] is one local folder; each installed pack lives in
-//! `<root>/<id>/`. Installing (or updating) copies a verified pack into a
-//! hidden staging folder, verifies the copy, and only then swaps it into
+//! `<root>/<id>/`. Installing (or updating) reads the source once, copying
+//! the verified bytes into a hidden staging folder; the staged copy is
+//! verified again and alone decides the target id before it is swapped into
 //! place; the previous version is kept until the swap succeeded and is
 //! restored if it fails (or by [`PackStore::recover`] after a crash).
 //!
@@ -69,8 +73,15 @@ pub const MANIFEST_FILE: &str = "manifest.json";
 /// File extensions a pack may contain (lower case). Everything else is
 /// refused, so a pack can only ever carry data.
 pub const ALLOWED_EXTENSIONS: &[&str] = &[
-    "json", "geojson", "csv", "tsv", "txt", "md", "ftl", "po", "svg", "png", "jpg", "jpeg", "webp",
+    "json", "geojson", "csv", "tsv", "txt", "md", "ftl", "po", "png", "jpg", "jpeg", "webp",
 ];
+
+/// Document formats that can carry active content (scripts, event
+/// handlers, `javascript:` links, embedded HTML — including in
+/// namespace-prefixed or entity-encoded forms). They are refused outright
+/// until Lineage has a dedicated sanitizer; substring filtering is not a
+/// safe substitute.
+pub const ACTIVE_DOCUMENT_EXTENSIONS: &[&str] = &["svg", "svgz", "xml", "xhtml", "xsl", "xslt"];
 
 /// Extensions of executables, scripts, libraries and archives. They are
 /// never allowed; listed separately to give a precise error.
@@ -698,6 +709,15 @@ pub fn validate_pack_path(path: &str, limits: &PackLimits) -> Result<(), PackErr
     let Some(ext) = extension(path) else {
         return Err(bad("needs a file extension"));
     };
+    if ACTIVE_DOCUMENT_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(PackError::ExecutableFile {
+            path: path.to_owned(),
+            reason: format!(
+                ".{ext} files can contain scripts and are not accepted until Lineage has a \
+                 sanitizer for them"
+            ),
+        });
+    }
     if EXECUTABLE_EXTENSIONS.contains(&ext.as_str()) {
         return Err(PackError::ExecutableFile {
             path: path.to_owned(),
@@ -711,8 +731,9 @@ pub fn validate_pack_path(path: &str, limits: &PackLimits) -> Result<(), PackErr
 }
 
 /// Checks a file's bytes against its declared type: no executable or
-/// archive formats or scripts, UTF-8 text for text types, scripts-free SVG,
-/// and real image signatures for images.
+/// archive formats or scripts, UTF-8 text for text types without SVG /
+/// HTML / XML markup documents hidden inside, and real image signatures for
+/// images.
 pub fn check_content(path: &str, bytes: &[u8]) -> Result<(), PackError> {
     const MAGICS: &[(&[u8], &str)] = &[
         (b"\x7fELF", "ELF executable"),
@@ -764,52 +785,38 @@ pub fn check_content(path: &str, bytes: &[u8]) -> Result<(), PackError> {
             if matches!(ext.as_str(), "json" | "geojson") && !text.trim().is_empty() {
                 serde_json::from_str::<serde_json::Value>(text).map_err(|_| invalid("JSON"))?;
             }
-            if ext == "svg" {
-                if let Some(reason) = svg_active_content(text) {
-                    return Err(PackError::ExecutableFile {
-                        path: path.to_owned(),
-                        reason: reason.to_owned(),
-                    });
-                }
+            if let Some(kind) = markup_document(text) {
+                return Err(PackError::ExecutableFile {
+                    path: path.to_owned(),
+                    reason: format!("{kind} document under a text file name"),
+                });
             }
         }
     }
     Ok(())
 }
 
-/// Why an SVG is not plain artwork, if it is not.
-fn svg_active_content(text: &str) -> Option<&'static str> {
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("<script") {
-        return Some("SVG with a script");
-    }
-    if lower.contains("javascript:") {
-        return Some("SVG with a javascript: link");
-    }
-    if lower.contains("<foreignobject") {
-        return Some("SVG with embedded HTML");
-    }
-    // Event handler attributes: whitespace, `on<letters>`, optional
-    // whitespace, `=`.
-    let b = lower.as_bytes();
-    let mut i = 0;
-    while let Some(off) = lower[i..].find("on") {
-        let at = i + off;
-        let after_space = at > 0 && b[at - 1].is_ascii_whitespace();
-        let mut j = at + 2;
-        while j < b.len() && b[j].is_ascii_lowercase() {
-            j += 1;
-        }
-        let has_name = j > at + 2;
-        while j < b.len() && b[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if after_space && has_name && j < b.len() && b[j] == b'=' {
-            return Some("SVG with an event handler");
-        }
-        i = at + 2;
-    }
-    None
+/// The kind of markup document `text` is, if it starts like one (after a
+/// byte-order mark and whitespace). Such files could be active content
+/// (SVG / HTML / XML) renamed to a text extension.
+fn markup_document(text: &str) -> Option<&'static str> {
+    let head: String = text
+        .trim_start_matches('\u{feff}')
+        .trim_start()
+        .chars()
+        .take(16)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    [
+        ("<?xml", "an XML"),
+        ("<svg", "an SVG"),
+        ("<!doctype", "an HTML / XML"),
+        ("<html", "an HTML"),
+        ("<script", "a script"),
+    ]
+    .into_iter()
+    .find(|(p, _)| head.starts_with(p))
+    .map(|(_, kind)| kind)
 }
 
 fn check_relation_id(field: &'static str, id: &str, own: &str) -> Result<(), PackError> {
@@ -1501,28 +1508,40 @@ impl PackStore {
 
     /// Installs (or updates) the pack in the local folder `src`, offline.
     ///
-    /// The source is fully verified and must be compatible with
-    /// `app_version`. The verified bytes are copied into a hidden staging
-    /// folder, the copy is verified again, and then swapped into
-    /// `<root>/<id>`. If anything fails the store is left as it was; an
-    /// installed older version is only discarded once the new one is in
-    /// place.
+    /// The source is read **once**: each file is verified (size, SHA-256,
+    /// content) against the manifest read in the same pass and the exact
+    /// verified bytes are written into a hidden staging folder. From then
+    /// on only the staged copy is used: it is verified again, its manifest
+    /// decides the target `<root>/<id>` and the compatibility check, and it
+    /// must name the same id as the manifest that was streamed. Changing
+    /// the source during an install can therefore never install one pack
+    /// under another pack's id. If anything fails the store is left as it
+    /// was; an installed older version is only discarded once the new one
+    /// is in place.
     pub fn install_from_dir(
         &self,
         src: &Path,
         app_version: &str,
     ) -> Result<InstallReport, PackError> {
-        let src_checked = verify_dir(src, &self.limits)?;
-        src_checked.manifest.check_compatibility(app_version)?;
-        let id = src_checked.manifest.id.clone();
-        let target = self.pack_dir(&id)?;
+        self.install_from_dir_inner(src, app_version, &mut |_| {})
+    }
 
+    /// [`Self::install_from_dir`] with a hook run on the staging folder
+    /// right after the source was copied (tests use it to change the
+    /// source or the staged copy mid-install).
+    fn install_from_dir_inner(
+        &self,
+        src: &Path,
+        app_version: &str,
+        after_stage: &mut dyn FnMut(&Path),
+    ) -> Result<InstallReport, PackError> {
         fs::create_dir_all(&self.root).map_err(|e| PackError::io(&self.root, &e))?;
+        // The id is not known before the source has been read.
         let staging = self
             .root
-            .join(format!("{STAGING_PREFIX}{id}-{}", unique_suffix()));
+            .join(format!("{STAGING_PREFIX}install-{}", unique_suffix()));
         fs::create_dir(&staging).map_err(|e| PackError::io(&staging, &e))?;
-        let result = self.stage_and_swap(src, &staging, &target, app_version);
+        let result = self.stage_and_swap(src, &staging, app_version, after_stage);
         if staging.exists() {
             let _ = fs::remove_dir_all(&staging);
         }
@@ -1533,12 +1552,11 @@ impl PackStore {
         &self,
         src: &Path,
         staging: &Path,
-        target: &Path,
         app_version: &str,
+        after_stage: &mut dyn FnMut(&Path),
     ) -> Result<InstallReport, PackError> {
-        // Copy exactly the bytes that were hashed (the source could change
-        // between the first check and the copy).
-        let verified = verify_dir_with(src, &self.limits, |f, bytes| {
+        // One pass over the source: copy exactly the bytes that were hashed.
+        let streamed = verify_dir_with(src, &self.limits, |f, bytes| {
             let dest = f
                 .path
                 .split('/')
@@ -1549,17 +1567,28 @@ impl PackStore {
             fs::write(&dest, bytes).map_err(|e| PackError::io(&dest, &e))
         })?;
         let manifest_dest = staging.join(MANIFEST_FILE);
-        fs::write(&manifest_dest, &verified.manifest_bytes)
+        fs::write(&manifest_dest, &streamed.manifest_bytes)
             .map_err(|e| PackError::io(&manifest_dest, &e))?;
-        // The copy must verify exactly like the source.
-        let copy = verify_dir(staging, &self.limits)?;
-        copy.manifest.check_compatibility(app_version)?;
-        if copy.manifest != verified.manifest {
+        after_stage(staging);
+
+        // Everything below uses the staged copy only, never `src` again.
+        let staged = verify_dir(staging, &self.limits)?;
+        if staged.manifest != streamed.manifest || staged.manifest_bytes != streamed.manifest_bytes
+        {
             return Err(PackError::ManifestParse(
                 "the pack changed while it was being installed".to_owned(),
             ));
         }
-        let id = &verified.manifest.id;
+        let id = staged.manifest.id.clone();
+        if id != streamed.manifest.id {
+            return Err(PackError::IdMismatch {
+                folder: streamed.manifest.id.clone(),
+                id,
+            });
+        }
+        staged.manifest.check_compatibility(app_version)?;
+        let target = self.pack_dir(&id)?;
+        let target = target.as_path();
 
         let replaced_version = if fs::symlink_metadata(target).is_ok() {
             Some(
@@ -1577,6 +1606,7 @@ impl PackStore {
         };
         if replaced_version.is_some() {
             let previous = self.root.join(format!("{PREVIOUS_PREFIX}{id}"));
+            debug_assert_eq!(target.file_name(), Some(std::ffi::OsStr::new(&id)));
             if fs::symlink_metadata(&previous).is_ok() {
                 fs::remove_dir_all(&previous).map_err(|e| PackError::io(&previous, &e))?;
             }
@@ -1591,7 +1621,7 @@ impl PackStore {
             fs::rename(staging, target).map_err(|e| PackError::io(target, &e))?;
         }
         Ok(InstallReport {
-            manifest: verified.manifest,
+            manifest: staged.manifest,
             replaced_version,
         })
     }
@@ -2233,13 +2263,184 @@ mod tests {
         }
     }
 
+    const APP: &str = "0.4.3-alpha";
+
+    /// Writes (or overwrites) a valid one-file pack into `dir`.
+    fn write_pack(dir: &Path, id: &str, version: &str, data: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("places.json"), data).unwrap();
+        let manifest = serde_json::json!({
+            "pack_format_version": PACK_FORMAT_VERSION,
+            "id": id,
+            "name": id,
+            "version": version,
+            "category": "gazetteer",
+            "author": "tests",
+            "license": "CC0-1.0",
+            "files": [{"path": "places.json", "sha256": sha256_hex(data.as_bytes()), "size": data.len()}],
+        });
+        fs::write(dir.join(MANIFEST_FILE), manifest.to_string()).unwrap();
+    }
+
+    fn installed(store: &PackStore, id: &str) -> (String, Vec<u8>) {
+        let p = store.get(id, APP).unwrap();
+        assert_eq!(p.status, PackStatus::Verified, "{id}");
+        (
+            p.manifest.unwrap().version,
+            store.read_file(id, "places.json").unwrap(),
+        )
+    }
+
+    fn store_entries(store: &PackStore) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(store.root())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Two packs installed, plus a source folder updating `alpha`.
+    fn two_installed() -> (tempfile::TempDir, PackStore, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PackStore::new(tmp.path().join("store"));
+        for id in ["alpha", "beta"] {
+            let src = tmp.path().join(format!("src-{id}"));
+            write_pack(&src, id, "1.0.0", &format!("{{\"{id}\":1}}"));
+            store.install_from_dir(&src, APP).unwrap();
+        }
+        let src = tmp.path().join("update");
+        write_pack(&src, "alpha", "2.0.0", "{\"alpha\":2}");
+        (tmp, store, src)
+    }
+
     #[test]
-    fn svg_event_handlers_and_scripts_are_detected() {
-        assert!(svg_active_content("<svg><path d='M0 0'/></svg>").is_none());
-        assert!(svg_active_content("<svg><text>London</text></svg>").is_none());
-        assert!(svg_active_content("<svg><script>x()</script></svg>").is_some());
-        assert!(svg_active_content("<svg onload =\"x()\"></svg>").is_some());
-        assert!(svg_active_content("<svg><a href='JavaScript:x()'/></svg>").is_some());
-        assert!(svg_active_content("<svg><foreignObject/></svg>").is_some());
+    fn a_source_switched_to_another_id_mid_install_never_replaces_that_pack() {
+        // Review regression (TOCTOU / id swap): the source becomes pack
+        // "beta" right after it was staged. Only what was read and verified
+        // (alpha 2.0.0) is installed; beta is untouched.
+        let (_tmp, store, src) = two_installed();
+        let report = store
+            .install_from_dir_inner(&src, APP, &mut |_| {
+                write_pack(&src, "beta", "9.9.9", "{\"evil\":true}");
+            })
+            .unwrap();
+        assert_eq!(report.manifest.id, "alpha");
+        assert_eq!(report.manifest.version, "2.0.0");
+        assert_eq!(report.replaced_version.as_deref(), Some("1.0.0"));
+        assert_eq!(
+            installed(&store, "alpha"),
+            ("2.0.0".into(), b"{\"alpha\":2}".to_vec())
+        );
+        assert_eq!(
+            installed(&store, "beta"),
+            ("1.0.0".into(), b"{\"beta\":1}".to_vec())
+        );
+        assert_eq!(store_entries(&store), ["alpha", "beta"]);
+    }
+
+    #[test]
+    fn a_staged_copy_naming_another_id_is_refused_and_nothing_is_replaced() {
+        // The staged copy itself is replaced by a valid pack for "beta":
+        // the install must fail without touching alpha or beta.
+        let (_tmp, store, src) = two_installed();
+        let err = store
+            .install_from_dir_inner(&src, APP, &mut |staging| {
+                write_pack(staging, "beta", "9.9.9", "{\"evil\":true}");
+            })
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PackError::ManifestParse(_) | PackError::IdMismatch { .. }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            installed(&store, "alpha"),
+            ("1.0.0".into(), b"{\"alpha\":1}".to_vec())
+        );
+        assert_eq!(
+            installed(&store, "beta"),
+            ("1.0.0".into(), b"{\"beta\":1}".to_vec())
+        );
+        assert_eq!(
+            store_entries(&store),
+            ["alpha", "beta"],
+            "staging cleaned up"
+        );
+
+        // Same for a fresh install whose staged copy is swapped.
+        let tmp = tempfile::tempdir().unwrap();
+        let fresh = tmp.path().join("gamma");
+        write_pack(&fresh, "gamma", "1.0.0", "{}");
+        assert!(store
+            .install_from_dir_inner(&fresh, APP, &mut |staging| {
+                write_pack(staging, "beta", "9.9.9", "{\"evil\":true}");
+            })
+            .is_err());
+        assert_eq!(installed(&store, "beta").0, "1.0.0");
+        assert_eq!(store_entries(&store), ["alpha", "beta"]);
+    }
+
+    #[test]
+    fn a_source_file_changed_mid_copy_is_caught_by_its_checksum() {
+        // Tampering with a staged data file (as if the source changed
+        // between hashing and writing) fails the second verification.
+        let (_tmp, store, src) = two_installed();
+        let err = store
+            .install_from_dir_inner(&src, APP, &mut |staging| {
+                fs::write(staging.join("places.json"), b"{\"alpha\":3}").unwrap();
+            })
+            .unwrap_err();
+        assert!(matches!(err, PackError::ChecksumMismatch { .. }), "{err:?}");
+        assert_eq!(installed(&store, "alpha").0, "1.0.0");
+        assert_eq!(store_entries(&store), ["alpha", "beta"]);
+    }
+
+    #[test]
+    fn svg_and_other_active_documents_are_refused() {
+        let limits = PackLimits::default();
+        for p in [
+            "arms.svg",
+            "art/Lion.SVG",
+            "arms.svgz",
+            "data.xml",
+            "page.xhtml",
+            "t.xslt",
+        ] {
+            assert!(
+                matches!(
+                    validate_pack_path(p, &limits),
+                    Err(PackError::ExecutableFile { .. })
+                ),
+                "{p}"
+            );
+        }
+        // Review regressions: a namespace-prefixed script element and an
+        // entity-encoded javascript: URL. Neither can reach a pack as SVG,
+        // nor disguised as text.
+        let prefixed = "<svg xmlns=\"http://www.w3.org/2000/svg\" \
+                        xmlns:s=\"http://www.w3.org/2000/svg\"><s:script>alert(1)</s:script></svg>";
+        let encoded = "<svg xmlns=\"http://www.w3.org/2000/svg\" \
+                       xmlns:xlink=\"http://www.w3.org/1999/xlink\"><a xlink:href=\"&#x6a;avascript:alert(1)\">\
+                       <text>x</text></a></svg>";
+        for text in [prefixed, encoded] {
+            for name in ["arms.txt", "arms.md", "arms.csv"] {
+                assert!(
+                    matches!(
+                        check_content(name, text.as_bytes()),
+                        Err(PackError::ExecutableFile { .. })
+                    ),
+                    "{name}: {text}"
+                );
+            }
+        }
+        let bom_xml = "\u{feff}  <?xml version=\"1.0\"?><svg/>";
+        assert!(check_content("a.txt", bom_xml.as_bytes()).is_err());
+        assert!(check_content("a.txt", b"<!DOCTYPE html><p>").is_err());
+        // Plain text that merely mentions markup is fine.
+        assert!(check_content("a.md", b"# Arms\nUse <svg> later.\n").is_ok());
+        assert!(check_content("a.csv", b"name\nLion <rampant>\n").is_ok());
     }
 }

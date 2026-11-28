@@ -382,7 +382,7 @@ fn unsafe_paths_are_rejected() {
     assert!(matches!(path_error(&long), PackError::InvalidPath { .. }));
     // Not a data type.
     assert!(matches!(
-        path_error("data.xml"),
+        path_error("data.yaml"),
         PackError::InvalidPath { .. }
     ));
 }
@@ -405,6 +405,11 @@ fn executable_files_are_rejected_by_extension_and_content() {
         "x.BIN",
         "tools/Run.Command",
         "bundle.zip",
+        // SVG (and other XML documents) can carry scripts in forms no
+        // substring filter catches, so they are refused outright.
+        "arms/lion.svg",
+        "arms/Lion.SVG",
+        "data.xml",
     ] {
         assert!(
             matches!(path_error(p), PackError::ExecutableFile { .. }),
@@ -428,8 +433,12 @@ fn executable_files_are_rejected_by_extension_and_content() {
         ("notes.txt", b"#!/bin/sh\nrm -rf ~\n"),
         ("data.csv", b"\0asm\x01\0\0\0"),
         ("data.csv", b"PK\x03\x04zip"),
-        ("arms.svg", b"<svg><script>alert(1)</script></svg>"),
-        ("arms.svg", b"<svg onload=\"alert(1)\"/>"),
+        ("arms.txt", b"<svg><script>alert(1)</script></svg>"),
+        (
+            "arms.md",
+            b"<?xml version=\"1.0\"?><svg onload=\"alert(1)\"/>",
+        ),
+        ("page.txt", b"<!DOCTYPE html><script>alert(1)</script>"),
     ] {
         assert!(
             matches!(
@@ -453,13 +462,27 @@ fn executable_files_are_rejected_by_extension_and_content() {
             "{path}"
         );
     }
+    // Review regressions: a namespace-prefixed script and an entity-encoded
+    // javascript: URL are refused as .svg and when renamed to text.
+    let prefixed: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" \
+        xmlns:s=\"http://www.w3.org/2000/svg\"><s:script>alert(1)</s:script></svg>";
+    let encoded: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" \
+        xmlns:xlink=\"http://www.w3.org/1999/xlink\">\
+        <a xlink:href=\"&#x6a;avascript:alert(1)\"><text>x</text></a></svg>";
+    for bytes in [prefixed, encoded] {
+        for path in ["arms/lion.svg", "arms/lion.txt"] {
+            assert!(
+                matches!(
+                    refused(pack("x", "1.0.0").file(path, bytes)),
+                    PackError::ExecutableFile { .. }
+                ),
+                "{path}"
+            );
+        }
+    }
     // Real data of every image kind is fine.
     let ok = pack("art", "1.0.0")
         .set("category", json!("heraldry-assets"))
-        .file(
-            "arms/lion.svg",
-            b"<svg xmlns='http://www.w3.org/2000/svg'><path d='M0 0'/></svg>",
-        )
         .file("arms/lion.png", b"\x89PNG\r\n\x1a\n....")
         .file("arms/lion.jpg", b"\xff\xd8\xff\xe0....")
         .file("arms/lion.webp", b"RIFF\x04\0\0\0WEBPVP8 ")

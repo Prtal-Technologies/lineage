@@ -11,11 +11,12 @@ use eframe::egui::{
     Pos2, Rect, Sense, Stroke, StrokeKind,
 };
 use lineage_core::{
-    card, normalize_date, normalize_place, scan_duplicates_with, suggest_dates, suggest_places,
-    CardText, Confidence, DuplicateCandidate, DuplicateScan, ExportFormat, GedcomImportResult,
-    History, MarriageData, NamePart, PersonData, PersonId, PlaceSource, Restored, ScanOptions,
-    TreeDocument, TreeLayout, TreeLayoutEngine, DEFAULT_CANDIDATE_LIMIT, FILE_EXTENSION,
-    GEDCOM_EXTENSION, MAX_PARENTS,
+    card, find_relationships, normalize_date, normalize_place, scan_duplicates_with, suggest_dates,
+    suggest_places, CardText, Confidence, DuplicateCandidate, DuplicateScan, ExportFormat,
+    GedcomImportResult, History, MarriageData, NamePart, PersonData, PersonId, PlaceSource,
+    RelationshipPath, RelationshipSummary, Restored, ScanOptions, TreeDocument, TreeError,
+    TreeLayout, TreeLayoutEngine, DEFAULT_CANDIDATE_LIMIT, FILE_EXTENSION, GEDCOM_EXTENSION,
+    MAX_PARENTS, MAX_RELATIONSHIP_PATHS,
 };
 
 use crate::camera::Camera;
@@ -283,6 +284,11 @@ pub struct LineageApp {
     /// document is replaced (New, Open, Import) and on undo / redo, which
     /// may hand a person's id to someone else.
     dismissed_duplicates: BTreeSet<(PersonId, PersonId)>,
+    /// The open "Find Relationship" window, if any. Its active path is
+    /// highlighted on the canvas while it is open.
+    relationship: Option<RelationshipPanel>,
+    /// Frame the highlighted relationship path on the next canvas frame.
+    fit_path_requested: bool,
     #[cfg(target_os = "macos")]
     native_menu: Option<crate::menu::NativeMenu>,
 }
@@ -340,6 +346,8 @@ impl LineageApp {
             #[cfg(test)]
             fail_duplicate_spawn: false,
             dismissed_duplicates: BTreeSet::new(),
+            relationship: None,
+            fit_path_requested: false,
             #[cfg(target_os = "macos")]
             native_menu: None,
         };
@@ -380,6 +388,7 @@ impl LineageApp {
         self.import_source = None;
         self.text_undo_epoch += 1;
         self.reset_duplicates();
+        self.reset_relationship();
         self.refresh_search();
     }
 
@@ -826,6 +835,7 @@ impl LineageApp {
             MenuAction::Undo => self.undo(),
             MenuAction::Redo => self.redo(),
             MenuAction::FindDuplicates => self.request_duplicate_scan(),
+            MenuAction::FindRelationship => self.open_relationship_finder(),
             MenuAction::FitAll => self.fit_requested = true,
             MenuAction::ZoomIn => self.request_zoom(KEY_ZOOM_STEP),
             MenuAction::ZoomOut => self.request_zoom(1.0 / KEY_ZOOM_STEP),
@@ -1444,6 +1454,150 @@ impl LineageApp {
         }
     }
 
+    // ----- relationship finder --------------------------------------------
+
+    /// Opens the "Find Relationship" window. A new window starts with the
+    /// selected person (if any) as person A.
+    fn open_relationship_finder(&mut self) {
+        if self.relationship.is_none() {
+            self.relationship = Some(RelationshipPanel {
+                a: self.selected,
+                ..RelationshipPanel::default()
+            });
+        }
+        self.refresh_relationship();
+    }
+
+    /// Closes the window, which also removes the canvas highlight.
+    fn close_relationship_finder(&mut self) {
+        self.relationship = None;
+        self.fit_path_requested = false;
+    }
+
+    /// Forgets the chosen people when the tree is replaced: the new tree's
+    /// ids name other people.
+    fn reset_relationship(&mut self) {
+        if let Some(panel) = &mut self.relationship {
+            *panel = RelationshipPanel::default();
+        }
+        self.fit_path_requested = false;
+    }
+
+    /// Drops chosen people who no longer exist and recomputes the result
+    /// whenever the people or the document revision changed, so the
+    /// window and the highlight never show a stale path.
+    fn refresh_relationship(&mut self) {
+        let Some(panel) = &mut self.relationship else {
+            return;
+        };
+        for slot in [&mut panel.a, &mut panel.b] {
+            if slot.is_some_and(|id| !self.doc.contains(id)) {
+                *slot = None;
+            }
+        }
+        let (Some(a), Some(b)) = (panel.a, panel.b) else {
+            panel.result = None;
+            panel.active = 0;
+            return;
+        };
+        let key = (self.revision, a, b);
+        let previous = panel.result.as_ref().map(|(k, _)| *k);
+        if previous == Some(key) {
+            return;
+        }
+        if previous.is_none_or(|(_, pa, pb)| (pa, pb) != (a, b)) {
+            panel.active = 0;
+        }
+        let result = find_relationships(&self.doc, a, b);
+        let paths = result.as_ref().map_or(0, |s| s.paths.len());
+        if panel.active >= paths {
+            panel.active = 0;
+        }
+        panel.result = Some((key, result));
+    }
+
+    /// The path shown in the open window, if its result is current.
+    fn active_relationship_path(&self) -> Option<&RelationshipPath> {
+        let panel = self.relationship.as_ref()?;
+        let ((rev, _, _), Ok(summary)) = panel.result.as_ref()? else {
+            return None;
+        };
+        if *rev != self.revision {
+            return None;
+        }
+        summary.paths.get(panel.active)
+    }
+
+    /// People and connectors of the active path, for the canvas.
+    fn relationship_highlight(&mut self) -> Option<PathHighlight> {
+        self.refresh_relationship();
+        let path = self.active_relationship_path()?;
+        Some(PathHighlight {
+            people: path
+                .people()
+                .into_iter()
+                .filter(|id| self.doc.contains(*id))
+                .collect(),
+            parent_child: path.parent_child_edges().into_iter().collect(),
+            partners: path.partner_edges().into_iter().collect(),
+        })
+    }
+
+    /// People matching a picker filter (best first, at most
+    /// [`PICKER_LIMIT`]) and how many matched in all.
+    fn relationship_matches(&self, query: &str) -> (Vec<PersonId>, usize) {
+        let hits = self.doc.search_people(query);
+        let total = hits.len();
+        (hits.into_iter().take(PICKER_LIMIT).collect(), total)
+    }
+
+    fn apply_relationship_action(&mut self, action: RelationshipAction) {
+        match action {
+            RelationshipAction::Set(slot, id) => {
+                if let Some(panel) = &mut self.relationship {
+                    if self.doc.contains(id) {
+                        match slot {
+                            RelationshipSlot::A => {
+                                panel.a = Some(id);
+                                panel.query_a.clear();
+                            }
+                            RelationshipSlot::B => {
+                                panel.b = Some(id);
+                                panel.query_b.clear();
+                            }
+                        }
+                    }
+                }
+            }
+            RelationshipAction::Swap => {
+                if let Some(panel) = &mut self.relationship {
+                    std::mem::swap(&mut panel.a, &mut panel.b);
+                    std::mem::swap(&mut panel.query_a, &mut panel.query_b);
+                }
+            }
+            RelationshipAction::Choose(i) => {
+                if let Some(panel) = &mut self.relationship {
+                    let paths = match &panel.result {
+                        Some((_, Ok(s))) => s.paths.len(),
+                        _ => 0,
+                    };
+                    if i < paths {
+                        panel.active = i;
+                    }
+                }
+            }
+            RelationshipAction::Jump(id) => self.jump_to(id),
+            RelationshipAction::FitPath => self.fit_path_requested = true,
+            RelationshipAction::Clear => {
+                if let Some(panel) = &mut self.relationship {
+                    *panel = RelationshipPanel::default();
+                }
+                self.fit_path_requested = false;
+            }
+        }
+        self.refresh_relationship();
+    }
+
     fn refresh_search(&mut self) {
         self.search_results = self.doc.search_people(&self.search);
         if self.search_index >= self.search_results.len() {
@@ -1644,6 +1798,13 @@ impl LineageApp {
                 .clicked()
             {
                 self.request_duplicate_scan();
+            }
+            if ui
+                .button("Find Relationship…")
+                .on_hover_text("Show how two people are related and highlight the path")
+                .clicked()
+            {
+                self.open_relationship_finder();
             }
             ui.separator();
             if ui
@@ -2000,6 +2161,7 @@ impl LineageApp {
         let painter = ui.painter_at(canvas);
         let pal = self.palette();
         painter.rect_filled(canvas, 0.0, pal.canvas_bg);
+        let highlight = self.relationship_highlight();
 
         // --- camera requests
         if self.fit_requested && canvas.width() > 1.0 {
@@ -2009,6 +2171,17 @@ impl LineageApp {
                 self.camera.fit(canvas, self.layout.bounds, FIT_MARGIN);
             }
             self.fit_requested = false;
+        }
+        if self.fit_path_requested && canvas.width() > 1.0 {
+            self.fit_path_requested = false;
+            if let Some(bounds) = highlight.as_ref().and_then(|h| {
+                h.people
+                    .iter()
+                    .filter_map(|id| self.layout.rect(*id))
+                    .reduce(|a, b| a.union(&b))
+            }) {
+                self.camera.fit(canvas, bounds, FIT_MARGIN);
+            }
         }
         if let Some(id) = self.center_requested.take() {
             if let Some(r) = self.layout.rect(id) {
@@ -2090,7 +2263,10 @@ impl LineageApp {
         let cam = self.camera;
         let z = cam.zoom;
         let line = Stroke::new((1.5 * z).clamp(1.0, 3.0), pal.connector);
+        let path_line = Stroke::new((3.0 * z).clamp(2.0, 5.0), pal.path_highlight);
         let to_s = |r: lineage_core::Rect| cam.rect_to_screen(canvas, r);
+        // Connectors of the relationship path, drawn over the others.
+        let mut path_segments: Vec<[Pos2; 2]> = Vec::new();
 
         // --- edges: partners
         for (a, b) in self.doc.partner_links() {
@@ -2103,11 +2279,18 @@ impl LineageApp {
             } else {
                 (sb, sa)
             };
-            if (sa.center().y - sb.center().y).abs() < 0.5 {
+            let segment = if (sa.center().y - sb.center().y).abs() < 0.5 {
                 let y = l.center().y;
-                painter.line_segment([pos2(l.right(), y), pos2(r.left(), y)], line);
+                [pos2(l.right(), y), pos2(r.left(), y)]
             } else {
-                painter.line_segment([l.center(), r.center()], line);
+                [l.center(), r.center()]
+            };
+            painter.line_segment(segment, line);
+            if highlight
+                .as_ref()
+                .is_some_and(|h| h.partners.contains(&(a, b)))
+            {
+                path_segments.push(segment);
             }
         }
 
@@ -2140,6 +2323,35 @@ impl LineageApp {
             for t in &tops {
                 painter.line_segment([pos2(t.x, bus_y), *t], line);
             }
+            // Highlighted parent → child links: down from the parent's
+            // drop, along the bus, and down into the child.
+            let Some(h) = &highlight else {
+                continue;
+            };
+            for (pi, parent) in j.parents.iter().enumerate() {
+                let drop = if drops.len() == j.parents.len() {
+                    drops.get(pi)
+                } else {
+                    drops.first()
+                };
+                let Some(&drop) = drop else {
+                    continue;
+                };
+                for child in &j.children {
+                    if !h.parent_child.contains(&(*parent, *child)) {
+                        continue;
+                    }
+                    let Some(top) = self.layout.rect(*child).map(|r| to_s(r).center_top()) else {
+                        continue;
+                    };
+                    path_segments.push([drop, pos2(drop.x, bus_y)]);
+                    path_segments.push([pos2(drop.x, bus_y), pos2(top.x, bus_y)]);
+                    path_segments.push([pos2(top.x, bus_y), top]);
+                }
+            }
+        }
+        for segment in path_segments {
+            painter.line_segment(segment, path_line);
         }
 
         // --- nodes
@@ -2159,6 +2371,9 @@ impl LineageApp {
             }
             let selected = self.selected == Some(person.id);
             let is_hit = hits.contains(&person.id);
+            let on_path = highlight
+                .as_ref()
+                .is_some_and(|h| h.people.contains(&person.id));
             let fill = if selected {
                 pal.card_selected
             } else if hovered == Some(person.id) {
@@ -2168,6 +2383,8 @@ impl LineageApp {
             };
             let stroke = if selected {
                 Stroke::new(2.5, pal.selection_stroke)
+            } else if on_path {
+                Stroke::new(3.0, pal.path_highlight)
             } else if is_hit {
                 Stroke::new(2.0, pal.search_hit)
             } else {
@@ -2478,6 +2695,268 @@ impl LineageApp {
         action
     }
 
+    /// The non-modal "Find Relationship" window: two person pickers, the
+    /// relationship label(s), and the active path's common ancestors and
+    /// steps. The active path is highlighted on the canvas.
+    fn relationship_panel(&mut self, ctx: &egui::Context) {
+        self.refresh_relationship();
+        let Some(mut panel) = self.relationship.take() else {
+            return;
+        };
+        let pal = self.palette();
+        let mut open = true;
+        let mut action = None;
+        egui::Window::new("Find Relationship")
+            .id(egui::Id::unique("find_relationship"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(420.0)
+            .default_height(480.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    "Choose two people to see how they are related. The path is \
+                     highlighted on the tree.",
+                );
+                ui.add_space(4.0);
+                self.relationship_picker(
+                    ui,
+                    RelationshipSlot::A,
+                    panel.a,
+                    &mut panel.query_a,
+                    &mut action,
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            panel.a.is_some() || panel.b.is_some(),
+                            egui::Button::new("Swap"),
+                        )
+                        .on_hover_text("Swap person A and person B")
+                        .clicked()
+                    {
+                        action = Some(RelationshipAction::Swap);
+                    }
+                    if ui
+                        .add_enabled(
+                            panel.a.is_some() || panel.b.is_some(),
+                            egui::Button::new("Clear"),
+                        )
+                        .on_hover_text("Forget both people")
+                        .clicked()
+                    {
+                        action = Some(RelationshipAction::Clear);
+                    }
+                });
+                self.relationship_picker(
+                    ui,
+                    RelationshipSlot::B,
+                    panel.b,
+                    &mut panel.query_b,
+                    &mut action,
+                );
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, true])
+                    .max_height((ctx.content_rect().height() - 320.0).max(120.0))
+                    .show(ui, |ui| {
+                        if let Some(a) = self.relationship_result(ui, pal, &panel) {
+                            action = Some(a);
+                        }
+                    });
+            });
+        self.relationship = Some(panel);
+        if !open {
+            self.close_relationship_finder();
+            return;
+        }
+        if let Some(action) = action {
+            self.apply_relationship_action(action);
+        }
+    }
+
+    /// One person picker: the chosen person, "Use Selected", and a filter
+    /// listing matching people to choose from.
+    fn relationship_picker(
+        &self,
+        ui: &mut egui::Ui,
+        slot: RelationshipSlot,
+        current: Option<PersonId>,
+        query: &mut String,
+        action: &mut Option<RelationshipAction>,
+    ) {
+        ui.horizontal(|ui| {
+            ui.strong(slot.title());
+            match current.and_then(|id| self.doc.person(id)) {
+                Some(p) => {
+                    ui.label(duplicate_person_label(p));
+                }
+                None => {
+                    ui.weak("(not chosen)");
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            let selected = self.selected.filter(|id| self.doc.contains(*id));
+            if ui
+                .add_enabled(selected.is_some(), egui::Button::new("Use Selected"))
+                .on_hover_text("Use the person selected on the tree")
+                .clicked()
+            {
+                if let Some(id) = selected {
+                    *action = Some(RelationshipAction::Set(slot, id));
+                }
+            }
+            ui.add(
+                egui::TextEdit::singleline(query)
+                    .id(egui::Id::unique(("relationship_filter", slot)))
+                    .hint_text("Filter people…")
+                    .desired_width(ui.available_width()),
+            );
+        });
+        if query.trim().is_empty() {
+            return;
+        }
+        let (hits, total) = self.relationship_matches(query);
+        if hits.is_empty() {
+            ui.weak("No matches");
+            return;
+        }
+        ui.indent(("relationship_hits", slot), |ui| {
+            for id in hits {
+                let Some(p) = self.doc.person(id) else {
+                    continue;
+                };
+                if ui
+                    .selectable_label(current == Some(id), duplicate_person_label(p))
+                    .clicked()
+                {
+                    *action = Some(RelationshipAction::Set(slot, id));
+                }
+            }
+            if total > PICKER_LIMIT {
+                ui.weak(format!(
+                    "{} more match(es): refine the filter",
+                    total - PICKER_LIMIT
+                ));
+            }
+        });
+    }
+
+    /// The relationship label(s) and the active path's details.
+    fn relationship_result(
+        &self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        panel: &RelationshipPanel,
+    ) -> Option<RelationshipAction> {
+        let mut action = None;
+        let Some((_, result)) = &panel.result else {
+            ui.weak("Choose person A and person B.");
+            return None;
+        };
+        let summary = match result {
+            Ok(s) => s,
+            Err(TreeError::SelfLink) => {
+                ui.colored_label(pal.warning, "Person A and person B are the same person.");
+                return None;
+            }
+            Err(e) => {
+                ui.colored_label(pal.danger, e.to_string());
+                return None;
+            }
+        };
+        let name = |id: PersonId| {
+            self.doc
+                .person(id)
+                .map_or_else(|| id.to_string(), |p| p.display_name().to_owned())
+        };
+        if !summary.is_related() {
+            ui.heading(summary.headline());
+            ui.label("No parent, child or partner links connect these two people.");
+            return None;
+        }
+        ui.label(format!("{} is {}'s", name(summary.b), name(summary.a)));
+        ui.heading(summary.headline());
+        if summary.paths.len() > 1 {
+            ui.add_space(4.0);
+            ui.strong(format!("{} paths, shortest first", summary.paths.len()));
+            for (i, path) in summary.paths.iter().enumerate() {
+                let text = format!(
+                    "{}. {} ({} link{})",
+                    i + 1,
+                    path.label,
+                    path.steps.len(),
+                    if path.steps.len() == 1 { "" } else { "s" }
+                );
+                if ui.selectable_label(panel.active == i, text).clicked() {
+                    action = Some(RelationshipAction::Choose(i));
+                }
+            }
+        }
+        if summary.truncated {
+            ui.weak(format!(
+                "More paths exist; only the shortest {MAX_RELATIONSHIP_PATHS} are listed."
+            ));
+        }
+        let Some(path) = summary.paths.get(panel.active) else {
+            return action;
+        };
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.strong(&path.label);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button("Fit Path")
+                    .on_hover_text("Frame the highlighted people on the tree")
+                    .clicked()
+                {
+                    action = Some(RelationshipAction::FitPath);
+                }
+            });
+        });
+        if !path.common_ancestors.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(if path.common_ancestors.len() == 1 {
+                    "Common ancestor:"
+                } else {
+                    "Common ancestors:"
+                });
+                for &id in &path.common_ancestors {
+                    if ui.link(name(id)).on_hover_text("Select and show").clicked() {
+                        action = Some(RelationshipAction::Jump(id));
+                    }
+                }
+            });
+        }
+        ui.label("Path:");
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Start at");
+            if ui.link(name(summary.a)).clicked() {
+                action = Some(RelationshipAction::Jump(summary.a));
+            }
+            ui.weak("(A)");
+        });
+        for (i, step) in path.steps.iter().enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(format!("{}.", i + 1));
+                if ui
+                    .link(name(step.to))
+                    .on_hover_text("Select and show")
+                    .clicked()
+                {
+                    action = Some(RelationshipAction::Jump(step.to));
+                }
+                ui.label(format!(
+                    "is the {} of {}",
+                    step.kind.noun(),
+                    name(step.from)
+                ));
+            });
+        }
+        action
+    }
+
     /// Whether a modal dialog is showing (global and canvas keys pause).
     fn modal_open(&self) -> bool {
         self.confirm_delete.is_some()
@@ -2611,6 +3090,7 @@ impl LineageApp {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.duplicates_panel(ctx);
+        self.relationship_panel(ctx);
         self.warnings_panel(ctx);
         self.about_dialog(ctx);
         self.add_choice_dialog(ctx);
@@ -3058,6 +3538,63 @@ enum DuplicateAction {
     Dismiss((PersonId, PersonId)),
     Refresh,
     Restore,
+}
+
+/// People listed under a relationship picker's filter.
+const PICKER_LIMIT: usize = 8;
+
+/// (document revision, person A, person B) a relationship result describes.
+type RelationshipKey = (u64, PersonId, PersonId);
+
+/// State of the open "Find Relationship" window.
+#[derive(Debug, Default)]
+struct RelationshipPanel {
+    a: Option<PersonId>,
+    b: Option<PersonId>,
+    query_a: String,
+    query_b: String,
+    /// Index of the path shown and highlighted.
+    active: usize,
+    /// The result for the current people and revision; recomputed by
+    /// [`LineageApp::refresh_relationship`] whenever either changes.
+    result: Option<(RelationshipKey, Result<RelationshipSummary, TreeError>)>,
+}
+
+/// Which of the two people a picker chooses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RelationshipSlot {
+    A,
+    B,
+}
+
+impl RelationshipSlot {
+    fn title(self) -> &'static str {
+        match self {
+            RelationshipSlot::A => "Person A:",
+            RelationshipSlot::B => "Person B:",
+        }
+    }
+}
+
+/// A button pressed in the "Find Relationship" window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelationshipAction {
+    Set(RelationshipSlot, PersonId),
+    Swap,
+    Choose(usize),
+    Jump(PersonId),
+    FitPath,
+    Clear,
+}
+
+/// What the canvas highlights for the active relationship path.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PathHighlight {
+    people: BTreeSet<PersonId>,
+    /// (parent, child)
+    parent_child: BTreeSet<(PersonId, PersonId)>,
+    /// Lower id first.
+    partners: BTreeSet<(PersonId, PersonId)>,
 }
 
 /// "#3 John Smith (1900 – 1970) · Leeds" for a duplicate candidate.
@@ -4744,6 +5281,7 @@ mod tests {
             MenuAction::New,
             MenuAction::About,
             MenuAction::FindDuplicates,
+            MenuAction::FindRelationship,
         ] {
             app.dispatch(&ctx, action);
         }
@@ -4752,6 +5290,7 @@ mod tests {
         assert_eq!(app.confirm_discard, None);
         assert!(!app.show_about);
         assert!(app.duplicates.is_none());
+        assert!(app.relationship.is_none());
     }
 
     #[test]
@@ -5822,6 +6361,333 @@ mod tests {
         assert!(msg.starts_with("Could not open"), "{msg}");
     }
 
+    // ----- relationship finder ------------------------------------------
+
+    /// Grandma + Grandpa → Mom, Aunt; Mom + Dad → Kid; Aunt → Cousin;
+    /// and Lone, who is linked to nobody.
+    struct RelTree {
+        doc: TreeDocument,
+        grandma: PersonId,
+        grandpa: PersonId,
+        mom: PersonId,
+        aunt: PersonId,
+        kid: PersonId,
+        cousin: PersonId,
+        lone: PersonId,
+    }
+
+    fn relationship_tree() -> RelTree {
+        let mut d = TreeDocument::new();
+        let grandma = d.add_person(PersonData::named("Grandma")).unwrap();
+        let grandpa = d
+            .add_partner(grandma, PersonData::named("Grandpa"))
+            .unwrap();
+        let mom = d
+            .add_child_with(grandma, Some(grandpa), PersonData::named("Mom"))
+            .unwrap();
+        let aunt = d
+            .add_child_with(grandma, Some(grandpa), PersonData::named("Aunt"))
+            .unwrap();
+        let dad = d.add_partner(mom, PersonData::named("Dad")).unwrap();
+        let kid = d
+            .add_child_with(mom, Some(dad), PersonData::named("Kid"))
+            .unwrap();
+        let cousin = d
+            .add_child_with(aunt, None, PersonData::named("Cousin"))
+            .unwrap();
+        let lone = d.add_person(PersonData::named("Lone")).unwrap();
+        RelTree {
+            doc: d,
+            grandma,
+            grandpa,
+            mom,
+            aunt,
+            kid,
+            cousin,
+            lone,
+        }
+    }
+
+    fn relationship_app() -> (LineageApp, RelTree, egui::Context) {
+        let t = relationship_tree();
+        let mut app = LineageApp::new(None);
+        app.replace_document(t.doc.clone(), None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        (app, t, ctx)
+    }
+
+    fn relationship_headline(app: &LineageApp) -> Option<String> {
+        match &app.relationship.as_ref()?.result.as_ref()?.1 {
+            Ok(s) => Some(s.headline()),
+            Err(_) => None,
+        }
+    }
+
+    fn choose(app: &mut LineageApp, a: PersonId, b: PersonId) {
+        app.apply_relationship_action(RelationshipAction::Set(RelationshipSlot::A, a));
+        app.apply_relationship_action(RelationshipAction::Set(RelationshipSlot::B, b));
+    }
+
+    #[test]
+    fn menu_find_relationship_opens_with_the_selection_as_person_a() {
+        let (mut app, t, ctx) = relationship_app();
+        app.selected = Some(t.kid);
+        dispatch_frame(&mut app, &ctx, MenuAction::FindRelationship);
+        let panel = app.relationship.as_ref().expect("window opens");
+        assert_eq!((panel.a, panel.b), (Some(t.kid), None));
+        assert!(panel.result.is_none());
+        assert!(
+            app.relationship_highlight().is_none(),
+            "nothing to highlight yet"
+        );
+
+        // Re-opening keeps the window's choices.
+        app.selected = Some(t.lone);
+        dispatch_frame(&mut app, &ctx, MenuAction::FindRelationship);
+        assert_eq!(app.relationship.as_ref().unwrap().a, Some(t.kid));
+
+        app.apply_relationship_action(RelationshipAction::Set(RelationshipSlot::B, t.cousin));
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(relationship_headline(&app).as_deref(), Some("First cousin"));
+        assert_eq!(app.doc, t.doc, "finding a relationship changes nothing");
+        assert!(!app.is_modified());
+
+        let h = app.relationship_highlight().expect("path highlighted");
+        assert_eq!(
+            h.people,
+            BTreeSet::from([t.kid, t.mom, t.grandma, t.grandpa, t.aunt, t.cousin])
+        );
+        assert_eq!(
+            h.parent_child,
+            BTreeSet::from([
+                (t.mom, t.kid),
+                (t.grandma, t.mom),
+                (t.grandma, t.aunt),
+                (t.grandpa, t.mom),
+                (t.grandpa, t.aunt),
+                (t.aunt, t.cousin),
+            ])
+        );
+        assert!(h.partners.is_empty());
+    }
+
+    #[test]
+    fn use_selected_swap_and_clear() {
+        let (mut app, t, ctx) = relationship_app();
+        app.selected = None;
+        dispatch_frame(&mut app, &ctx, MenuAction::FindRelationship);
+        assert_eq!(app.relationship.as_ref().unwrap().a, None);
+        choose(&mut app, t.grandma, t.kid);
+        assert_eq!(relationship_headline(&app).as_deref(), Some("Grandchild"));
+
+        app.apply_relationship_action(RelationshipAction::Swap);
+        let panel = app.relationship.as_ref().unwrap();
+        assert_eq!((panel.a, panel.b), (Some(t.kid), Some(t.grandma)));
+        assert_eq!(relationship_headline(&app).as_deref(), Some("Grandparent"));
+
+        // Choosing a person who no longer exists is ignored.
+        app.apply_relationship_action(RelationshipAction::Set(RelationshipSlot::A, PersonId(9999)));
+        assert_eq!(app.relationship.as_ref().unwrap().a, Some(t.kid));
+
+        app.apply_relationship_action(RelationshipAction::Clear);
+        let panel = app.relationship.as_ref().unwrap();
+        assert_eq!((panel.a, panel.b), (None, None));
+        assert!(app.relationship_highlight().is_none());
+    }
+
+    #[test]
+    fn same_person_and_unrelated_people_are_reported() {
+        let (mut app, t, ctx) = relationship_app();
+        dispatch_frame(&mut app, &ctx, MenuAction::FindRelationship);
+        choose(&mut app, t.kid, t.kid);
+        let result = &app
+            .relationship
+            .as_ref()
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+            .1;
+        assert_eq!(result, &Err(TreeError::SelfLink));
+        assert!(app.relationship_highlight().is_none());
+        run_frame(&mut app, &ctx, vec![]);
+
+        choose(&mut app, t.kid, t.lone);
+        assert_eq!(
+            relationship_headline(&app).as_deref(),
+            Some("No recorded relationship")
+        );
+        assert!(app.relationship_highlight().is_none());
+        run_frame(&mut app, &ctx, vec![]);
+    }
+
+    #[test]
+    fn choosing_another_path_moves_the_highlight() {
+        let (mut app, t, ctx) = relationship_app();
+        // The first cousins become partners: two relationships.
+        app.link_existing(t.kid, t.cousin, LinkKind::Partner);
+        dispatch_frame(&mut app, &ctx, MenuAction::FindRelationship);
+        choose(&mut app, t.kid, t.cousin);
+        assert_eq!(
+            relationship_headline(&app).as_deref(),
+            Some("Partner; First cousin")
+        );
+        let h = app.relationship_highlight().unwrap();
+        assert_eq!(h.people, BTreeSet::from([t.kid, t.cousin]));
+        assert_eq!(
+            h.partners,
+            BTreeSet::from([(t.kid.min(t.cousin), t.kid.max(t.cousin))])
+        );
+
+        app.apply_relationship_action(RelationshipAction::Choose(1));
+        let h = app.relationship_highlight().unwrap();
+        assert!(h.people.contains(&t.grandma));
+        assert!(h.partners.is_empty());
+        app.apply_relationship_action(RelationshipAction::Choose(7));
+        assert_eq!(
+            app.relationship.as_ref().unwrap().active,
+            1,
+            "out of range ignored"
+        );
+        run_frame(&mut app, &ctx, vec![]);
+
+        // Undoing the partnership recomputes; the active index is clamped.
+        app.undo();
+        assert!(
+            app.active_relationship_path().is_none(),
+            "a stale result is never highlighted"
+        );
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(relationship_headline(&app).as_deref(), Some("First cousin"));
+        assert_eq!(app.relationship.as_ref().unwrap().active, 0);
+        assert!(app.relationship_highlight().is_some());
+    }
+
+    #[test]
+    fn tree_changes_update_or_clear_the_highlight() {
+        let (mut app, t, ctx) = relationship_app();
+        dispatch_frame(&mut app, &ctx, MenuAction::FindRelationship);
+        choose(&mut app, t.kid, t.cousin);
+        assert!(app.relationship_highlight().is_some());
+
+        // Unlinking the cousin from the aunt leaves no relationship.
+        app.unlink(t.aunt, t.cousin, LinkKind::Child);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            relationship_headline(&app).as_deref(),
+            Some("No recorded relationship")
+        );
+        assert!(app.relationship_highlight().is_none());
+        app.undo();
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(relationship_headline(&app).as_deref(), Some("First cousin"));
+
+        // Deleting a chosen person forgets them.
+        app.delete(t.cousin);
+        run_frame(&mut app, &ctx, vec![]);
+        let panel = app.relationship.as_ref().unwrap();
+        assert_eq!((panel.a, panel.b), (Some(t.kid), None));
+        assert!(panel.result.is_none());
+        assert!(app.relationship_highlight().is_none());
+
+        // Replacing the tree forgets both: its ids name other people.
+        app.apply_relationship_action(RelationshipAction::Set(RelationshipSlot::B, t.aunt));
+        assert!(app.relationship_highlight().is_some());
+        app.replace_document(relationship_tree().doc, None);
+        let panel = app.relationship.as_ref().expect("window stays open");
+        assert_eq!((panel.a, panel.b), (None, None));
+        assert!(app.relationship_highlight().is_none());
+
+        // Closing the window removes the highlight.
+        choose(&mut app, t.kid, t.aunt);
+        app.apply_relationship_action(RelationshipAction::FitPath);
+        assert!(app.relationship_highlight().is_some());
+        app.close_relationship_finder();
+        assert!(app.relationship.is_none());
+        assert!(!app.fit_path_requested);
+        assert!(app.relationship_highlight().is_none());
+        run_frame(&mut app, &ctx, vec![]);
+    }
+
+    #[test]
+    fn fit_path_frames_the_highlighted_people() {
+        let (mut app, t, ctx) = relationship_app();
+        dispatch_frame(&mut app, &ctx, MenuAction::FindRelationship);
+        choose(&mut app, t.kid, t.cousin);
+        app.camera.zoom = 0.02;
+        app.camera.center = pos2(50_000.0, -50_000.0);
+        app.apply_relationship_action(RelationshipAction::FitPath);
+        assert!(app.fit_path_requested);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(!app.fit_path_requested, "handled once");
+        assert!(app.camera.zoom > 0.1, "zoomed in to the path");
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let canvas = Rect::from_min_max(pos2(0.0, 0.0), pos2(1200.0, 800.0));
+        for id in app.relationship_highlight().unwrap().people {
+            let r = app.layout.rect(id).unwrap();
+            let on_screen = app.camera.rect_to_screen(canvas, r);
+            assert!(
+                screen.expand(1.0).intersects(on_screen),
+                "{id} is in view after Fit Path"
+            );
+        }
+        // Without a path, Fit Path does nothing.
+        let camera = app.camera;
+        app.apply_relationship_action(RelationshipAction::Clear);
+        app.fit_path_requested = true;
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.camera, camera);
+        assert!(!app.fit_path_requested);
+    }
+
+    #[test]
+    fn relationship_filter_lists_matches() {
+        let (app, t, _) = relationship_app();
+        let (hits, total) = app.relationship_matches("cous");
+        assert_eq!(hits, vec![t.cousin]);
+        assert_eq!(total, 1);
+        let (hits, total) = app.relationship_matches("  ");
+        assert!(hits.is_empty());
+        assert_eq!(total, 0);
+
+        let mut d = TreeDocument::new();
+        for i in 0..(PICKER_LIMIT + 3) {
+            d.add_person(PersonData::named(format!("Smith {i}")))
+                .unwrap();
+        }
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        let (hits, total) = app.relationship_matches("smith");
+        assert_eq!(hits.len(), PICKER_LIMIT);
+        assert_eq!(total, PICKER_LIMIT + 3);
+    }
+
+    #[test]
+    fn relationship_window_renders_with_filters_and_toolbar_button() {
+        let (mut app, t, ctx) = relationship_app();
+        app.open_relationship_finder();
+        if let Some(panel) = &mut app.relationship {
+            panel.query_a = "a".into();
+            panel.query_b = "nobody-matches".into();
+        }
+        for _ in 0..2 {
+            run_frame(&mut app, &ctx, vec![]);
+        }
+        choose(&mut app, t.cousin, t.grandpa);
+        for _ in 0..2 {
+            run_frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(relationship_headline(&app).as_deref(), Some("Grandparent"));
+        let panel = app.relationship.as_ref().unwrap();
+        assert!(panel.query_a.is_empty(), "choosing clears the filter");
+        assert!(panel.query_b.is_empty());
+        // Dark theme draws the highlight too.
+        app.set_theme(Theme::Dark);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.relationship.is_some());
+    }
+
     #[test]
     fn about_dialog_shows_the_release_version() {
         // The About dialog and GEDCOM HEAD.SOUR.VERS show APP_VERSION: the
@@ -5830,7 +6696,7 @@ mod tests {
             Some(release) => assert_eq!(lineage_core::APP_VERSION, release),
             None => {
                 assert_eq!(lineage_core::APP_VERSION, env!("CARGO_PKG_VERSION"));
-                assert_eq!(lineage_core::APP_VERSION, "0.3.5-alpha");
+                assert_eq!(lineage_core::APP_VERSION, "0.4.0-alpha");
             }
         }
         let mut app = LineageApp::new(None);

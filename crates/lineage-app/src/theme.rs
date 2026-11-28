@@ -27,6 +27,8 @@ pub struct Palette {
     pub weak_text: Color32,
     pub connector: Color32,
     pub search_hit: Color32,
+    /// Outline and connectors of the Find Relationship path.
+    pub path_highlight: Color32,
     pub danger: Color32,
     pub warning: Color32,
 }
@@ -47,6 +49,7 @@ const LIGHT: Palette = Palette {
     weak_text: hex(0x5E625F),
     connector: hex(0x8A857A),
     search_hit: hex(0xD98E04),
+    path_highlight: hex(0x2F6FDB),
     danger: hex(0xC0392B),
     warning: hex(0xA8661A),
 };
@@ -63,6 +66,7 @@ const DARK: Palette = Palette {
     weak_text: hex(0xA3A9A5),
     connector: hex(0x7C8580),
     search_hit: hex(0xF0B429),
+    path_highlight: hex(0x6FA8FF),
     danger: hex(0xE06C5F),
     warning: hex(0xF0B429),
 };
@@ -191,6 +195,19 @@ mod tests {
                 contrast(p.search_hit, p.canvas_bg) >= 2.0,
                 "{name}: search outline"
             );
+            assert!(
+                contrast(p.path_highlight, p.canvas_bg) >= 3.0,
+                "{name}: relationship path"
+            );
+            assert!(
+                contrast(p.path_highlight, p.card_fill) >= 3.0,
+                "{name}: relationship path on cards"
+            );
+            assert_ne!(
+                p.path_highlight, p.selection_stroke,
+                "{name}: path distinct"
+            );
+            assert_ne!(p.path_highlight, p.search_hit, "{name}: path distinct");
             assert_ne!(p.card_fill, p.card_selected, "{name}: selection visible");
             assert_ne!(p.card_fill, p.card_hover, "{name}: hover visible");
         }

@@ -21,6 +21,7 @@ pub enum MenuAction {
     Undo,
     Redo,
     FindDuplicates,
+    FindRelationship,
     FitAll,
     ZoomIn,
     ZoomOut,
@@ -32,7 +33,7 @@ pub enum MenuAction {
 // the toolbar calls the same actions directly.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl MenuAction {
-    pub const ALL: [MenuAction; 19] = [
+    pub const ALL: [MenuAction; 20] = [
         MenuAction::About,
         MenuAction::Quit,
         MenuAction::New,
@@ -47,6 +48,7 @@ impl MenuAction {
         MenuAction::Undo,
         MenuAction::Redo,
         MenuAction::FindDuplicates,
+        MenuAction::FindRelationship,
         MenuAction::FitAll,
         MenuAction::ZoomIn,
         MenuAction::ZoomOut,
@@ -71,6 +73,7 @@ impl MenuAction {
             MenuAction::Undo => "edit.undo",
             MenuAction::Redo => "edit.redo",
             MenuAction::FindDuplicates => "edit.find_duplicates",
+            MenuAction::FindRelationship => "edit.find_relationship",
             MenuAction::FitAll => "view.fit_all",
             MenuAction::ZoomIn => "view.zoom_in",
             MenuAction::ZoomOut => "view.zoom_out",
@@ -100,6 +103,7 @@ impl MenuAction {
             MenuAction::Undo => "Undo",
             MenuAction::Redo => "Redo",
             MenuAction::FindDuplicates => "Find Duplicates…",
+            MenuAction::FindRelationship => "Find Relationship…",
             MenuAction::FitAll => "Fit All",
             MenuAction::ZoomIn => "Zoom In",
             MenuAction::ZoomOut => "Zoom Out",
@@ -151,7 +155,13 @@ impl MenuAction {
             ),
             (
                 "Edit",
-                &[Some(A::Undo), Some(A::Redo), None, Some(A::FindDuplicates)],
+                &[
+                    Some(A::Undo),
+                    Some(A::Redo),
+                    None,
+                    Some(A::FindDuplicates),
+                    Some(A::FindRelationship),
+                ],
             ),
             (
                 "View",
@@ -356,9 +366,25 @@ mod tests {
                 Some(MenuAction::Undo),
                 Some(MenuAction::Redo),
                 None,
-                Some(MenuAction::FindDuplicates)
+                Some(MenuAction::FindDuplicates),
+                Some(MenuAction::FindRelationship),
             ]
         );
+    }
+
+    #[test]
+    fn find_relationship_is_in_the_edit_menu() {
+        let a = MenuAction::FindRelationship;
+        assert!(MenuAction::ALL.contains(&a));
+        assert_eq!(a.id(), "edit.find_relationship");
+        assert_eq!(MenuAction::from_id("edit.find_relationship"), Some(a));
+        assert_eq!(a.title(), "Find Relationship…");
+        assert_eq!(a.accelerator(), None);
+        let (_, edit) = MenuAction::layout()
+            .into_iter()
+            .find(|(t, _)| *t == "Edit")
+            .unwrap();
+        assert_eq!(edit.last(), Some(&Some(a)), "listed after Find Duplicates");
     }
 
     #[cfg(target_os = "macos")]

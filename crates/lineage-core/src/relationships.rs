@@ -19,17 +19,19 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::model::{PersonId, TreeDocument, TreeError};
+use crate::model::{PersonId, TreeDocument, TreeError, MAX_PARENTS};
 
 /// At most this many blood paths are reported.
 pub const MAX_RELATIONSHIP_PATHS: usize = 8;
 
-/// Upward partial paths explored from each person before giving up on
-/// finding further (longer) routes; keeps heavy pedigree collapse bounded.
-const MAX_UP_PATHS: usize = 20_000;
+/// Upward route nodes kept per person before giving up on finding further
+/// (longer) routes. Routes share their prefixes ([`UpRoutes`]), so memory
+/// stays linear in this bound however deep or collapsed the pedigree is.
+const MAX_UP_NODES: usize = 50_000;
 
-/// Pairs of upward paths checked for disjointness before giving up.
-const MAX_PAIR_CHECKS: usize = 200_000;
+/// People visited while checking pairs of upward routes for disjointness
+/// before giving up; bounds latency for deep and heavily collapsed trees.
+const MAX_PAIR_WORK: usize = 2_000_000;
 
 /// How `to` relates to `from` in one [`RelationshipStep`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -326,40 +328,48 @@ impl Graph {
         seen
     }
 
-    /// All upward paths from `start` (each beginning with `start`) that
-    /// end at a person in `targets`, keyed by that person, shortest first.
-    /// Only people in `useful` are walked. Returns whether the search was
-    /// cut short by [`MAX_UP_PATHS`].
-    fn up_paths(
+    /// Every upward route from `start` through people in `useful`,
+    /// breadth first (so shortest first), as a shared-prefix arena of at
+    /// most [`MAX_UP_NODES`] nodes; routes ending at a person in `targets`
+    /// are indexed by that person.
+    fn up_routes(
         &self,
         start: PersonId,
         targets: &BTreeSet<PersonId>,
         useful: &BTreeSet<PersonId>,
-    ) -> (BTreeMap<PersonId, Vec<Vec<PersonId>>>, bool) {
-        let mut found: BTreeMap<PersonId, Vec<Vec<PersonId>>> = BTreeMap::new();
-        let mut queue = VecDeque::from([vec![start]]);
-        let mut generated = 1;
-        let mut truncated = false;
-        while let Some(path) = queue.pop_front() {
-            let last = *path.last().expect("paths are never empty");
-            for &p in self.parents(last) {
+    ) -> UpRoutes {
+        let mut r = UpRoutes {
+            nodes: vec![UpNode {
+                person: start,
+                depth: 0,
+                prev: None,
+            }],
+            at_target: BTreeMap::new(),
+            truncated: false,
+        };
+        let mut cursor = 0;
+        while cursor < r.nodes.len() {
+            let node = r.nodes[cursor];
+            for &p in self.parents(node.person) {
                 if !useful.contains(&p) {
                     continue;
                 }
-                if generated >= MAX_UP_PATHS {
-                    truncated = true;
+                if r.nodes.len() >= MAX_UP_NODES {
+                    r.truncated = true;
                     break;
                 }
-                generated += 1;
-                let mut next = path.clone();
-                next.push(p);
-                queue.push_back(next);
+                r.nodes.push(UpNode {
+                    person: p,
+                    depth: node.depth + 1,
+                    prev: Some(cursor),
+                });
             }
-            if targets.contains(&last) {
-                found.entry(last).or_default().push(path);
+            if targets.contains(&node.person) {
+                r.at_target.entry(node.person).or_default().push(cursor);
             }
+            cursor += 1;
         }
-        (found, truncated)
+        r
     }
 
     /// Shortest route from `a` to `b` over parent, child and partner
@@ -404,12 +414,39 @@ impl Graph {
     }
 }
 
-/// A blood route before grouping: up from A to `apex`, down to B.
-struct Route {
-    /// A, …, apex.
-    up: Vec<PersonId>,
-    /// B, …, apex.
-    down: Vec<PersonId>,
+/// One node of [`UpRoutes`]: `person`, reached from node `prev` (its
+/// child on the route), `depth` generations above the start.
+#[derive(Debug, Clone, Copy)]
+struct UpNode {
+    person: PersonId,
+    depth: usize,
+    prev: Option<usize>,
+}
+
+/// Upward routes from one person sharing their common prefixes: a route is
+/// a node index, read by following `prev` links back to the start.
+#[derive(Debug)]
+struct UpRoutes {
+    nodes: Vec<UpNode>,
+    /// Common ancestor → nodes of the routes ending there, shortest first.
+    at_target: BTreeMap<PersonId, Vec<usize>>,
+    /// The node bound stopped the search.
+    truncated: bool,
+}
+
+impl UpRoutes {
+    /// People of the route ending at `node`, from that node back down to
+    /// the start; empty for `None`.
+    fn chain(&self, node: Option<usize>) -> impl Iterator<Item = PersonId> + '_ {
+        std::iter::successors(node, |&i| self.nodes[i].prev).map(|i| self.nodes[i].person)
+    }
+
+    /// The route ending at `node` in order from the start.
+    fn path(&self, node: usize) -> Vec<PersonId> {
+        let mut v: Vec<PersonId> = self.chain(Some(node)).collect();
+        v.reverse();
+        v
+    }
 }
 
 /// Blood paths between `a` and `b`, shortest first, at most
@@ -436,46 +473,86 @@ fn blood_paths(g: &Graph, a: PersonId, b: PersonId) -> (Vec<RelationshipPath>, b
             }
         }
     }
-    let (ups_a, cut_a) = g.up_paths(a, &common, &useful);
-    let (ups_b, cut_b) = g.up_paths(b, &common, &useful);
-    let mut truncated = cut_a || cut_b;
+    let ups_a = g.up_routes(a, &common, &useful);
+    let ups_b = g.up_routes(b, &common, &useful);
+    let mut truncated = ups_a.truncated || ups_b.truncated;
 
-    let mut routes = Vec::new();
-    let mut checks = 0usize;
-    // Nearest apexes first, so the check budget goes to the shortest lines.
+    // Routes that differ only in their apex are one line of descent from
+    // a couple. Collateral routes are keyed by the nodes just below the
+    // apex (which identify everything below it), direct-line routes by
+    // their own nodes. Value: (generations up, down, apexes).
+    type GroupKey = (bool, usize, usize);
+    type Group = (usize, usize, Vec<PersonId>);
+    let mut groups: BTreeMap<GroupKey, Group> = BTreeMap::new();
+    let mut work = 0usize;
+    let mut on_up: BTreeSet<PersonId> = BTreeSet::new();
+    // Nearest apexes first, so the work budget goes to the shortest lines.
     let mut apexes: Vec<PersonId> = common.iter().copied().collect();
     apexes.sort_by_key(|c| (anc_a[c].0 + anc_b[c].0, *c));
     'apex: for apex in &apexes {
-        let (Some(pa), Some(pb)) = (ups_a.get(apex), ups_b.get(apex)) else {
+        let (Some(pa), Some(pb)) = (ups_a.at_target.get(apex), ups_b.at_target.get(apex)) else {
             continue;
         };
-        for up in pa {
-            let on_up: BTreeSet<PersonId> = up[..up.len() - 1].iter().copied().collect();
-            for down in pb {
-                checks += 1;
-                if checks > MAX_PAIR_CHECKS {
+        for &ia in pa {
+            let na = ups_a.nodes[ia];
+            work += na.depth + 1;
+            on_up.clear();
+            on_up.extend(ups_a.chain(na.prev));
+            for &ib in pb {
+                let nb = ups_b.nodes[ib];
+                work += nb.depth + 1;
+                if work > MAX_PAIR_WORK {
                     truncated = true;
                     break 'apex;
                 }
                 // A route whose two halves meet below the apex passes
                 // through a nearer common ancestor and is not its own line.
-                if down[..down.len() - 1].iter().all(|p| !on_up.contains(p)) {
-                    routes.push(Route {
-                        up: up.clone(),
-                        down: down.clone(),
-                    });
+                if ups_b.chain(nb.prev).any(|p| on_up.contains(&p)) {
+                    continue;
                 }
+                let key = match (na.prev, nb.prev) {
+                    (Some(below_a), Some(below_b)) => (true, below_a, below_b),
+                    _ => (false, ia, ib),
+                };
+                groups
+                    .entry(key)
+                    .or_insert_with(|| (na.depth, nb.depth, Vec::new()))
+                    .2
+                    .push(*apex);
             }
         }
     }
-    if routes.is_empty() {
-        // Only possible when the caps stopped the search: fall back to the
-        // shortest route through the nearest common ancestor. Its halves
-        // cannot meet below the apex, or that meeting point would be nearer.
-        let apex = *common
-            .iter()
-            .min_by_key(|c| (anc_a[c].0 + anc_b[c].0, **c))
-            .expect("common is not empty");
+
+    let mut ranked: Vec<_> = groups.into_iter().collect();
+    ranked.sort_by(|(kx, (ux, dx, ax)), (ky, (uy, dy, ay))| {
+        (ux + dx)
+            .cmp(&(uy + dy))
+            .then(ay.len().cmp(&ax.len()))
+            .then(kx.cmp(ky))
+    });
+    if ranked.len() > MAX_RELATIONSHIP_PATHS {
+        ranked.truncate(MAX_RELATIONSHIP_PATHS);
+        truncated = true;
+    }
+    // Only the listed routes are spelled out in full.
+    let mut paths: Vec<RelationshipPath> = ranked
+        .into_iter()
+        .map(|((collateral, ia, ib), (_, _, mut apexes))| {
+            apexes.sort();
+            apexes.dedup();
+            let (mut up, mut down) = (ups_a.path(ia), ups_b.path(ib));
+            if collateral {
+                up.push(apexes[0]);
+                down.push(apexes[0]);
+            }
+            build_blood_path(g, up, down, apexes)
+        })
+        .collect();
+    if paths.is_empty() {
+        // Only possible when the bounds stopped the search: fall back to
+        // the shortest route through the nearest common ancestor. Its
+        // halves cannot meet below the apex, or that point would be nearer.
+        let apex = apexes[0];
         let climb = |anc: &BTreeMap<PersonId, (usize, PersonId)>| {
             let mut path = vec![apex];
             let mut at = apex;
@@ -486,77 +563,46 @@ fn blood_paths(g: &Graph, a: PersonId, b: PersonId) -> (Vec<RelationshipPath>, b
             path.reverse();
             path
         };
-        routes.push(Route {
-            up: climb(&anc_a),
-            down: climb(&anc_b),
-        });
-        truncated = true;
-    }
-
-    // Collateral routes that differ only in their apex are one line of
-    // descent from a couple: group them by everything below the apex.
-    type Key = (Vec<PersonId>, Vec<PersonId>);
-    let mut groups: BTreeMap<Key, Vec<PersonId>> = BTreeMap::new();
-    for r in routes {
-        let apex = *r.up.last().expect("routes are never empty");
-        let collateral = r.up.len() > 1 && r.down.len() > 1;
-        let key = if collateral {
-            (
-                r.up[..r.up.len() - 1].to_vec(),
-                r.down[..r.down.len() - 1].to_vec(),
-            )
-        } else {
-            (r.up, r.down)
-        };
-        groups.entry(key).or_default().push(apex);
-    }
-    let mut paths: Vec<RelationshipPath> = groups
-        .into_iter()
-        .map(|((up, down), mut apexes)| {
-            apexes.sort();
-            apexes.dedup();
-            build_blood_path(g, up, down, apexes)
-        })
-        .collect();
-    paths.sort_by(|x, y| {
-        let len = |p: &RelationshipPath| p.steps.len();
-        len(x)
-            .cmp(&len(y))
-            .then(y.common_ancestors.len().cmp(&x.common_ancestors.len()))
-            .then_with(|| x.people().cmp(&y.people()))
-    });
-    if paths.len() > MAX_RELATIONSHIP_PATHS {
-        paths.truncate(MAX_RELATIONSHIP_PATHS);
+        paths.push(build_blood_path(
+            g,
+            climb(&anc_a),
+            climb(&anc_b),
+            vec![apex],
+        ));
         truncated = true;
     }
     (paths, truncated)
 }
 
-/// Builds a blood path. For a collateral group `up` / `down` stop below
-/// the apexes (A…top_a, B…top_b); otherwise they end at the single apex.
+/// Builds a blood path from `up` (A … apex) and `down` (B … apex), both
+/// ending at the first of `apexes`; further apexes are the other parent of
+/// a collateral line's two top people.
 fn build_blood_path(
     g: &Graph,
-    mut up: Vec<PersonId>,
-    mut down: Vec<PersonId>,
+    up: Vec<PersonId>,
+    down: Vec<PersonId>,
     apexes: Vec<PersonId>,
 ) -> RelationshipPath {
-    let primary = apexes[0];
-    let collateral = up.last() != Some(&primary);
-    let blood_line = collateral.then(|| {
-        let (top_a, top_b) = (*up.last().unwrap(), *down.last().unwrap());
+    let (gen_up, gen_down) = (up.len() - 1, down.len() - 1);
+    let blood_line = (gen_up >= 1 && gen_down >= 1).then(|| {
+        let (top_a, top_b) = (up[gen_up - 1], down[gen_down - 1]);
+        let (pa, pb) = (g.parents(top_a), g.parents(top_b));
         if apexes.len() >= 2 {
             BloodLine::Full
-        } else if g.parents(top_a).len() > 1 || g.parents(top_b).len() > 1 {
-            BloodLine::Half
+        } else if pa.len() == MAX_PARENTS && pb.len() == MAX_PARENTS {
+            // Both lines have both parents recorded: a different second
+            // parent makes them half; the same one (only seen when the
+            // search was cut short) makes them full.
+            if pa == pb {
+                BloodLine::Full
+            } else {
+                BloodLine::Half
+            }
         } else {
+            // A missing parent may be the shared one: cannot tell.
             BloodLine::Undetermined
         }
     });
-    if collateral {
-        up.push(primary);
-        down.push(primary);
-    }
-    let (gen_up, gen_down) = (up.len() - 1, down.len() - 1);
     let mut steps = Vec::with_capacity(gen_up + gen_down);
     for w in up.windows(2) {
         steps.push(RelationshipStep {
@@ -1037,6 +1083,136 @@ mod tests {
         assert!(s.paths.len() <= MAX_RELATIONSHIP_PATHS + 1);
         let lens: Vec<_> = s.paths[1..].iter().map(|p| p.steps.len()).collect();
         assert!(lens.windows(2).all(|w| w[0] <= w[1]), "shortest first");
+    }
+
+    #[test]
+    fn partial_parents_leave_siblings_undetermined() {
+        let mut d = TreeDocument::new();
+        let mom = d.add_person(p("Mom")).unwrap();
+        let dad = d.add_person(p("Dad")).unwrap();
+        let other = d.add_person(p("Other")).unwrap();
+        let both = d.add_child_with(mom, Some(dad), p("Both")).unwrap();
+        let only_mom = d.add_child_with(mom, None, p("OnlyMom")).unwrap();
+        let mom_other = d.add_child_with(mom, Some(other), p("MomOther")).unwrap();
+        // OnlyMom's unrecorded parent may be Dad: full or half is unknown,
+        // whichever side has the second parent recorded.
+        for (x, y) in [(both, only_mom), (only_mom, both), (only_mom, mom_other)] {
+            let s = rel(&d, x, y);
+            assert_eq!(s.paths[0].label, "Sibling", "{x}/{y}");
+            assert_eq!(s.paths[0].blood_line, Some(BloodLine::Undetermined));
+        }
+        // Both second parents recorded and different: half.
+        let s = rel(&d, both, mom_other);
+        assert_eq!(s.paths[0].label, "Half sibling");
+        assert_eq!(s.paths[0].blood_line, Some(BloodLine::Half));
+        assert_eq!(s.paths[0].common_ancestors, vec![mom]);
+    }
+
+    #[test]
+    fn partial_parents_leave_cousins_undetermined() {
+        let mut d = TreeDocument::new();
+        let gp = d.add_person(p("GP")).unwrap();
+        let gp2 = d.add_person(p("GP2")).unwrap();
+        let gp3 = d.add_person(p("GP3")).unwrap();
+        let full = d.add_child_with(gp, Some(gp2), p("Full")).unwrap();
+        let partial = d.add_child_with(gp, None, p("Partial")).unwrap();
+        let half = d.add_child_with(gp, Some(gp3), p("Half")).unwrap();
+        let x = d.add_child_with(full, None, p("X")).unwrap();
+        let y = d.add_child_with(partial, None, p("Y")).unwrap();
+        let z = d.add_child_with(half, None, p("Z")).unwrap();
+        for (a, b) in [(x, y), (y, x), (y, z)] {
+            let s = rel(&d, a, b);
+            assert_eq!(s.paths[0].label, "First cousin", "{a}/{b}");
+            assert_eq!(s.paths[0].blood_line, Some(BloodLine::Undetermined));
+        }
+        let s = rel(&d, x, z);
+        assert_eq!(s.paths[0].label, "Half first cousin");
+        assert_eq!(s.paths[0].blood_line, Some(BloodLine::Half));
+        // Aunt/uncle lines use the same rule.
+        assert_eq!(first_label(&d, x, partial), "Aunt/Uncle");
+        assert_eq!(first_label(&d, x, half), "Half aunt/uncle");
+    }
+
+    /// A couple per generation, both children of the previous couple: the
+    /// number of upward routes doubles each generation.
+    fn ladder(generations: usize) -> (TreeDocument, PersonId, PersonId, PersonId) {
+        let mut d = TreeDocument::new();
+        let root = d.add_person(p("X0")).unwrap();
+        let (mut x, mut y) = (root, d.add_partner(root, p("Y0")).unwrap());
+        for i in 1..=generations {
+            let nx = d.add_child_with(x, Some(y), p(&format!("X{i}"))).unwrap();
+            let ny = d.add_child_with(x, Some(y), p(&format!("Y{i}"))).unwrap();
+            d.link_partners(nx, ny).unwrap();
+            (x, y) = (nx, ny);
+        }
+        (d, root, x, y)
+    }
+
+    #[test]
+    fn upward_routes_share_prefixes_within_the_node_bound() {
+        let (d, root, x, _) = ladder(40);
+        let g = Graph::new(&d);
+        let useful: BTreeSet<PersonId> = d.person_ids().collect();
+        let targets = BTreeSet::from([root]);
+        let r = g.up_routes(x, &targets, &useful);
+        assert!(r.truncated, "2^40 routes cannot all be kept");
+        assert_eq!(r.nodes.len(), MAX_UP_NODES, "bounded, one id per node");
+        // Each node is one shared step; any kept route reads back as a
+        // valid chain of parents from the start.
+        let last = r.nodes.len() - 1;
+        let path = r.path(last);
+        assert_eq!(path[0], x);
+        assert_eq!(path.len(), r.nodes[last].depth + 1);
+        for w in path.windows(2) {
+            assert!(d.parents_of(w[0]).contains(&w[1]));
+        }
+    }
+
+    #[test]
+    fn deep_and_collapsed_pedigrees_stay_bounded() {
+        let started = std::time::Instant::now();
+        // Exponential pedigree collapse, 60 generations deep.
+        let (d, root, x, y) = ladder(60);
+        let s = rel(&d, x, root);
+        assert!(s.truncated);
+        assert!(!s.paths.is_empty() && s.paths.len() <= MAX_RELATIONSHIP_PATHS);
+        assert_eq!(s.paths[0].label, "58th great-grandparent");
+        assert_valid_chain(&d, &s);
+        let s = rel(&d, x, y);
+        assert_eq!(s.paths[1].label, "Full sibling");
+        assert_valid_chain(&d, &s);
+
+        // Two lines 3,000 generations deep from one couple.
+        let mut d = TreeDocument::new();
+        let top = d.add_person(p("Top")).unwrap();
+        let top2 = d.add_partner(top, p("Top2")).unwrap();
+        let mut ends = Vec::new();
+        for side in 0..2 {
+            let mut cur = d
+                .add_child_with(top, Some(top2), p(&format!("S{side}")))
+                .unwrap();
+            for i in 0..3_000 {
+                cur = d
+                    .add_child_with(cur, None, p(&format!("S{side}-{i}")))
+                    .unwrap();
+            }
+            ends.push(cur);
+        }
+        let s = rel(&d, ends[0], ends[1]);
+        assert_eq!(s.paths.len(), 1);
+        assert_eq!(s.paths[0].label, "3000th cousin");
+        assert_eq!(s.paths[0].common_ancestors, vec![top, top2]);
+        assert_eq!(s.paths[0].steps.len(), 2 * 3_001);
+        assert!(!s.truncated);
+        assert_valid_chain(&d, &s);
+        let s = rel(&d, ends[0], top);
+        assert_eq!(s.paths[0].generations, Some((3_001, 0)));
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

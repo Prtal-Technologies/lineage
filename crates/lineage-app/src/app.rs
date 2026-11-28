@@ -2323,31 +2323,12 @@ impl LineageApp {
             for t in &tops {
                 painter.line_segment([pos2(t.x, bus_y), *t], line);
             }
-            // Highlighted parent → child links: down from the parent's
-            // drop, along the bus, and down into the child.
-            let Some(h) = &highlight else {
-                continue;
-            };
-            for (pi, parent) in j.parents.iter().enumerate() {
-                let drop = if drops.len() == j.parents.len() {
-                    drops.get(pi)
-                } else {
-                    drops.first()
-                };
-                let Some(&drop) = drop else {
-                    continue;
-                };
-                for child in &j.children {
-                    if !h.parent_child.contains(&(*parent, *child)) {
-                        continue;
-                    }
-                    let Some(top) = self.layout.rect(*child).map(|r| to_s(r).center_top()) else {
-                        continue;
-                    };
-                    path_segments.push([drop, pos2(drop.x, bus_y)]);
-                    path_segments.push([pos2(drop.x, bus_y), pos2(top.x, bus_y)]);
-                    path_segments.push([pos2(top.x, bus_y), top]);
-                }
+            if let Some(h) = &highlight {
+                path_segments.extend(
+                    path_junction_segments(&self.layout, j, &h.parent_child)
+                        .into_iter()
+                        .map(|[p, q]| [to_p(p), to_p(q)]),
+                );
             }
         }
         for segment in path_segments {
@@ -3595,6 +3576,56 @@ struct PathHighlight {
     parent_child: BTreeSet<(PersonId, PersonId)>,
     /// Lower id first.
     partners: BTreeSet<(PersonId, PersonId)>,
+}
+
+/// World-space segments highlighting the parent → child links of `edges`
+/// that run through junction `j`: from each such parent to its drop (for a
+/// partnered couple on one row, along the partner connector from the
+/// parent's card to the shared midpoint drop), down to the bus, along it,
+/// and down into the child.
+fn path_junction_segments(
+    layout: &TreeLayout,
+    j: &lineage_core::Junction,
+    edges: &BTreeSet<(PersonId, PersonId)>,
+) -> Vec<[(f32, f32); 2]> {
+    let mut out = Vec::new();
+    let shared_drop = j.drops.len() != j.parents.len();
+    for (pi, parent) in j.parents.iter().enumerate() {
+        let children: Vec<lineage_core::Rect> = j
+            .children
+            .iter()
+            .filter(|c| edges.contains(&(*parent, **c)))
+            .filter_map(|c| layout.rect(*c))
+            .collect();
+        if children.is_empty() {
+            continue;
+        }
+        let drop = if shared_drop {
+            j.drops.first()
+        } else {
+            j.drops.get(pi)
+        };
+        let Some(&drop) = drop else {
+            continue;
+        };
+        if shared_drop {
+            if let Some(r) = layout.rect(*parent) {
+                let edge = if r.center().0 <= drop.0 {
+                    r.right()
+                } else {
+                    r.x
+                };
+                out.push([(edge, drop.1), drop]);
+            }
+        }
+        for child in children {
+            let cx = child.center().0;
+            out.push([drop, (drop.0, j.bus_y)]);
+            out.push([(drop.0, j.bus_y), (cx, j.bus_y)]);
+            out.push([(cx, j.bus_y), (cx, child.y)]);
+        }
+    }
+    out
 }
 
 /// "#3 John Smith (1900 – 1970) · Leeds" for a duplicate candidate.
@@ -6608,6 +6639,62 @@ mod tests {
         assert!(!app.fit_path_requested);
         assert!(app.relationship_highlight().is_none());
         run_frame(&mut app, &ctx, vec![]);
+    }
+
+    #[test]
+    fn path_connectors_run_from_partnered_parents_to_the_child() {
+        let (mut app, t, ctx) = relationship_app();
+        run_frame(&mut app, &ctx, vec![]);
+        let layout = &app.layout;
+        // Mom and Dad are partners on one row: Kid's junction has one
+        // midpoint drop on their partner connector.
+        let j = layout
+            .junctions
+            .iter()
+            .find(|j| j.children.contains(&t.kid))
+            .unwrap();
+        assert_eq!(j.parents.len(), 2);
+        assert_eq!(j.drops.len(), 1, "shared couple drop");
+        let drop = j.drops[0];
+        let mom = layout.rect(t.mom).unwrap();
+        let kid = layout.rect(t.kid).unwrap();
+        let segs = path_junction_segments(layout, j, &BTreeSet::from([(t.mom, t.kid)]));
+        let edge = if mom.center().0 <= drop.0 {
+            mom.right()
+        } else {
+            mom.x
+        };
+        let (kx, by) = (kid.center().0, j.bus_y);
+        assert_eq!(
+            segs,
+            vec![
+                [(edge, drop.1), drop],
+                [drop, (drop.0, by)],
+                [(drop.0, by), (kx, by)],
+                [(kx, by), (kx, kid.y)],
+            ]
+        );
+        // The card-to-midpoint piece lies on the partner connector.
+        assert_eq!(drop.1, mom.center().1);
+        assert!(
+            (edge == mom.right() && drop.0 >= mom.right()) || (edge == mom.x && drop.0 <= mom.x),
+            "starts at the card edge facing the midpoint"
+        );
+
+        // Links not on the path draw nothing.
+        let none = path_junction_segments(layout, j, &BTreeSet::from([(t.grandma, t.kid)]));
+        assert!(none.is_empty());
+
+        // A single parent drops from its own card bottom.
+        let j = layout
+            .junctions
+            .iter()
+            .find(|j| j.children.contains(&t.cousin))
+            .unwrap();
+        let aunt = layout.rect(t.aunt).unwrap();
+        let segs = path_junction_segments(layout, j, &BTreeSet::from([(t.aunt, t.cousin)]));
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[0][0], (aunt.center().0, aunt.bottom()));
     }
 
     #[test]

@@ -429,6 +429,46 @@ struct RibbonLayout {
     house_menu: Vec<(String, Rect)>,
 }
 
+/// Where the status bar drew its parts in the last frame, for tests.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy)]
+struct StatusLayout {
+    status: Option<Rect>,
+    warnings: Option<Rect>,
+    hint: Option<Rect>,
+}
+
+/// The status bar's keyboard and mouse hint: the full text, then a shorter
+/// one for narrow windows. Neither is shown when it would leave the status
+/// message less than [`STATUS_MIN_WIDTH`].
+const STATUS_HINTS: [&str; 2] = [
+    "Drag to pan · Ctrl/Cmd+scroll to zoom · click canvas, then \
+     Tab/arrows to move, +/−/0 to zoom, Delete to remove",
+    "Ctrl/Cmd+scroll to zoom · Tab/arrows to move",
+];
+
+/// Width the status message keeps before the hint gives way.
+const STATUS_MIN_WIDTH: f32 = 280.0;
+
+/// Picks the longest hint that leaves the status message at least
+/// [`STATUS_MIN_WIDTH`] of `available` (after the warnings button), and
+/// the width left for the message. `hint_width` measures a hint's text.
+fn status_bar_split(
+    available: f32,
+    warnings_width: f32,
+    spacing: f32,
+    hint_width: impl Fn(&str) -> f32,
+) -> (Option<&'static str>, f32) {
+    let rest = (available - warnings_width).max(0.0);
+    for hint in STATUS_HINTS {
+        let left = rest - hint_width(hint) - spacing;
+        if left >= STATUS_MIN_WIDTH {
+            return (Some(hint), left);
+        }
+    }
+    (None, rest)
+}
+
 /// The ribbon body's horizontal scroll area in the last frame, for tests.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy)]
@@ -573,6 +613,8 @@ pub struct LineageApp {
     ribbon: Ribbon,
     #[cfg(test)]
     ribbon_layout: RibbonLayout,
+    #[cfg(test)]
+    status_layout: StatusLayout,
     /// Branch of the tree the canvas shows. A view setting: never part of
     /// the document or its undo history.
     focus: BranchFocus,
@@ -663,6 +705,8 @@ impl LineageApp {
             ribbon: Ribbon::default(),
             #[cfg(test)]
             ribbon_layout: RibbonLayout::default(),
+            #[cfg(test)]
+            status_layout: StatusLayout::default(),
             focus: BranchFocus::All,
             collapsed: BTreeSet::new(),
             view: TreeView::default(),
@@ -4456,6 +4500,90 @@ impl eframe::App for LineageApp {
 
 impl LineageApp {
     /// One UI frame (separate from [`eframe::App::ui`] so tests can drive it).
+    /// The bottom bar: the status message, the warnings button if any, and
+    /// the shortcut hint on the right. The hint and button get their room
+    /// first, and the message is cut to what is left (full text on hover),
+    /// so the parts never overlap; on a narrow window the hint shortens or
+    /// goes away so the message stays readable.
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let spacing = ui.spacing().item_spacing.x;
+            let text_width = |ui: &egui::Ui, text: &str, style: egui::TextStyle| {
+                egui::WidgetText::from(text)
+                    .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, style)
+                    .size()
+                    .x
+            };
+            let warnings = self.has_warnings().then(|| {
+                if self.import_warnings.is_empty() {
+                    format!("⚠ {} export note(s)…", self.export_notes.len())
+                } else {
+                    format!("⚠ {} import warning(s)…", self.import_warnings.len())
+                }
+            });
+            let warnings_width = warnings.as_deref().map_or(0.0, |label| {
+                text_width(ui, label, egui::TextStyle::Button)
+                    + 2.0 * ui.spacing().button_padding.x
+                    + spacing
+            });
+            let (hint, status_width) =
+                status_bar_split(ui.available_width(), warnings_width, spacing, |hint| {
+                    text_width(ui, hint, egui::TextStyle::Body)
+                });
+
+            let height = ui.spacing().interact_size.y;
+            let status = ui
+                .allocate_ui_with_layout(
+                    vec2(status_width, height),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_max_width(status_width);
+                        ui.add(
+                            egui::Label::new(&self.status)
+                                .truncate()
+                                .show_tooltip_when_elided(false),
+                        )
+                        .on_hover_text(&self.status)
+                    },
+                )
+                .inner;
+            #[cfg(test)]
+            {
+                self.status_layout = StatusLayout {
+                    status: Some(status.rect),
+                    ..StatusLayout::default()
+                };
+            }
+            #[cfg(not(test))]
+            let _ = status;
+
+            if let Some(label) = warnings {
+                let button = ui
+                    .button(egui::RichText::new(label).color(self.palette().warning))
+                    .on_hover_text("Show the full, copyable list");
+                #[cfg(test)]
+                {
+                    self.status_layout.warnings = Some(button.rect);
+                }
+                if button.clicked() {
+                    self.show_warnings = true;
+                }
+            }
+            if let Some(hint) = hint {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let hint =
+                        ui.add(egui::Label::new(egui::RichText::new(hint).weak()).truncate());
+                    #[cfg(test)]
+                    {
+                        self.status_layout.hint = Some(hint.rect);
+                    }
+                    #[cfg(not(test))]
+                    let _ = hint;
+                });
+            }
+        });
+    }
+
     fn frame_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if self.theme_applied != Some(self.theme) {
@@ -4479,31 +4607,7 @@ impl LineageApp {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 self.ribbon(ui);
             });
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(&self.status);
-                if self.has_warnings() {
-                    let label = if self.import_warnings.is_empty() {
-                        format!("⚠ {} export note(s)…", self.export_notes.len())
-                    } else {
-                        format!("⚠ {} import warning(s)…", self.import_warnings.len())
-                    };
-                    if ui
-                        .button(egui::RichText::new(label).color(self.palette().warning))
-                        .on_hover_text("Show the full, copyable list")
-                        .clicked()
-                    {
-                        self.show_warnings = true;
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak(
-                        "Drag to pan · Ctrl/Cmd+scroll to zoom · click canvas, then \
-                         Tab/arrows to move, +/−/0 to zoom, Delete to remove",
-                    );
-                });
-            });
-        });
+        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         egui::Panel::right("inspector")
             .resizable(true)
             .default_size(300.0)
@@ -7040,6 +7144,91 @@ mod tests {
         press(&mut app, &ctx, Key::Delete, Modifiers::NONE);
         assert_eq!(app.confirm_delete, None);
         assert_eq!(app.selected, sel);
+    }
+
+    /// Runs frames of the whole window at `width` x 800 and returns where
+    /// the status bar drew its parts.
+    fn status_bar_at(app: &mut LineageApp, width: f32) -> StatusLayout {
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.frame_ui(ui));
+            out.textures_delta.clear();
+        }
+        app.status_layout
+    }
+
+    #[test]
+    fn long_status_never_overlaps_the_shortcut_hint() {
+        let notice = "Opened A. J. Taylor's Family Tree.lineage (42 people). Older file \
+                      format (version 1): saving upgrades it to version 2 and keeps the \
+                      original as A. J. Taylor's Family Tree.lineage.v1.bak";
+        for warnings in [false, true] {
+            let mut app = LineageApp::new(None);
+            app.status = notice.into();
+            if warnings {
+                app.import_warnings = vec!["Unknown tag _FOO".into(); 3];
+            }
+            for width in [1280.0, 800.0, 520.0, 320.0] {
+                let layout = status_bar_at(&mut app, width);
+                let what = format!("width {width}, warnings {warnings}");
+                let status = layout.status.expect("status drawn");
+                assert!(status.width() > 0.0, "{what}");
+                assert!(status.right() <= width, "{what}: {status:?}");
+                let mut right_of_status = status.right();
+                if warnings {
+                    let button = layout.warnings.expect("warnings button drawn");
+                    assert!(
+                        status.right() <= button.left(),
+                        "{what}: {status:?} {button:?}"
+                    );
+                    right_of_status = button.right();
+                } else {
+                    assert_eq!(layout.warnings, None, "{what}");
+                }
+                match layout.hint {
+                    Some(hint) => {
+                        assert!(
+                            right_of_status <= hint.left(),
+                            "{what}: status ends at {right_of_status}, hint {hint:?}"
+                        );
+                        assert!(hint.right() <= width, "{what}: {hint:?}");
+                        assert!(status.width() >= STATUS_MIN_WIDTH - 1.0, "{what}");
+                    }
+                    None => assert!(width < 800.0, "{what}: hint dropped too early"),
+                }
+                if width >= 1280.0 {
+                    assert!(layout.hint.is_some(), "{what}: hint shown at typical width");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn status_hint_shortens_then_hides_as_space_runs_out() {
+        let width = |hint: &str| hint.len() as f32 * 6.0;
+        let full = width(STATUS_HINTS[0]);
+        let short = width(STATUS_HINTS[1]);
+        let (hint, left) = status_bar_split(2000.0, 0.0, 8.0, width);
+        assert_eq!(hint, Some(STATUS_HINTS[0]));
+        assert_eq!(left, 2000.0 - full - 8.0);
+        let room = STATUS_MIN_WIDTH + short + 8.0;
+        assert_eq!(
+            status_bar_split(room, 0.0, 8.0, width).0,
+            Some(STATUS_HINTS[1])
+        );
+        assert_eq!(
+            status_bar_split(room + 50.0, 50.0, 8.0, width).0,
+            Some(STATUS_HINTS[1])
+        );
+        assert_eq!(
+            status_bar_split(room - 1.0, 0.0, 8.0, width),
+            (None, room - 1.0)
+        );
+        assert_eq!(status_bar_split(10.0, 40.0, 8.0, width), (None, 0.0));
     }
 
     /// Runs one frame that dispatches `action` before the UI, as the native

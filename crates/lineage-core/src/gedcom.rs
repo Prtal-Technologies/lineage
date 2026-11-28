@@ -50,6 +50,13 @@ const FULL_NAME_TAG: &str = "_FULLNAME";
 /// standard date value or phrase would not read back identically.
 const FULL_DATE_TAG: &str = "_FULLDATE";
 
+/// Sub-tag of [`FULL_NAME_TAG`] / [`FULL_DATE_TAG`] naming how their value
+/// is encoded. Without it the value is taken literally.
+const ENCODING_TAG: &str = "_ENC";
+
+/// [`ENCODING_TAG`] value for [`escape_extension`] encoding.
+const ESCAPE_ENCODING: &str = "esc1";
+
 /// GEDCOM dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GedcomVersion {
@@ -426,6 +433,40 @@ impl Importer {
         }
     }
 
+    /// Value of an exact-value extension tag: decoded only when marked
+    /// `_ENC esc1`, else literal (so backslashes in unmarked values stay).
+    fn read_extension(&mut self, node: &Node, parent_path: &str) -> String {
+        let path = format!("{parent_path}.{}", node.tag);
+        let mut escaped = false;
+        let mut enc_seen = false;
+        for c in &node.children {
+            match c.tag.as_str() {
+                ENCODING_TAG if enc_seen => self.warnings.push(GedcomWarning::ExtraValue {
+                    line: c.line,
+                    path: format!("{path}.{ENCODING_TAG}"),
+                }),
+                ENCODING_TAG => {
+                    enc_seen = true;
+                    if c.raw.trim() == ESCAPE_ENCODING {
+                        escaped = true;
+                    } else {
+                        self.warnings.push(GedcomWarning::DiscardedValue {
+                            line: c.line,
+                            path: format!("{path}.{ENCODING_TAG}"),
+                            value: c.raw.trim().to_owned(),
+                        });
+                    }
+                }
+                _ => self.skip(&path, c),
+            }
+        }
+        if escaped {
+            unescape_extension(&node.text)
+        } else {
+            node.text.clone()
+        }
+    }
+
     /// Reads the date of a `BIRT`/`DEAT` event.
     fn read_event(&mut self, event: &Node, path: &str) -> String {
         let mut date: Option<String> = None;
@@ -453,7 +494,7 @@ impl Importer {
                     let d = match full {
                         // Exact Lineage text wins; the standard forms beside
                         // it are its lossy rendering.
-                        Some(f) => unescape_extension(&f.text),
+                        Some(f) => self.read_extension(f, &format!("{path}.DATE")),
                         None => {
                             let d = date_from_parts(&c.text, phrase.map(|p| p.text.as_str()));
                             if let Some(p) = phrase {
@@ -541,7 +582,7 @@ impl Importer {
                     }
                     parts.sort_by_key(|(rank, _)| *rank);
                     if let Some(f) = full {
-                        data.name = unescape_extension(&f.text);
+                        data.name = self.read_extension(f, "INDI.NAME");
                     } else if data.name.is_empty() {
                         let joined: Vec<&str> =
                             parts.iter().map(|(_, n)| n.text.as_str()).collect();
@@ -656,7 +697,8 @@ fn contains_run(hay: &[String], needle: &[String]) -> bool {
 
 /// Escapes text for the exact-value extension tags: `\` → `\\` and a
 /// carriage return → `\r`, so CR/CRLF survive GEDCOM's line handling
-/// (line feeds are carried by `CONT`).
+/// (line feeds are carried by `CONT`). Escaped values are written with an
+/// `_ENC esc1` marker; only marked values are decoded on import.
 fn escape_extension(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -1051,6 +1093,16 @@ impl Writer {
         }
     }
 
+    /// Writes an exact-value extension. Values with a backslash or CR are
+    /// escaped and marked with `_ENC esc1`; others are written literally.
+    fn extension(&mut self, level: usize, tag: &str, value: &str) {
+        let escaped = escape_extension(value);
+        self.text(level, tag, &escaped);
+        if escaped != value {
+            self.line(level + 1, None, ENCODING_TAG, ESCAPE_ENCODING);
+        }
+    }
+
     /// Writes a `DATE`. Returns the normalised text other programs will
     /// read if it differs from `date` (the exact text then also goes in a
     /// [`FULL_DATE_TAG`] extension).
@@ -1076,7 +1128,7 @@ impl Writer {
         if read_back == date {
             return None;
         }
-        self.text(level + 1, FULL_DATE_TAG, &escape_extension(date));
+        self.extension(level + 1, FULL_DATE_TAG, date);
         Some(read_back)
     }
 }
@@ -1225,7 +1277,7 @@ pub fn export_gedcom_report(doc: &TreeDocument, version: GedcomVersion) -> Gedco
             lossy.push(format!("{} name is only whitespace and is left out", p.id));
         }
         if !exact_name {
-            w.text(2, FULL_NAME_TAG, &escape_extension(raw_name));
+            w.extension(2, FULL_NAME_TAG, raw_name);
             lossy.push(format!(
                 "{} name {:?} is written as {:?} for other programs",
                 p.id, raw_name, read_back
@@ -1994,9 +2046,50 @@ mod tests {
             let r = import(&ged.replace('\n', "\r\n"));
             assert_eq!(r.document, d, "{version:?} CRLF file");
         }
-        assert!(export_gedcom(&d).contains("2 _FULLNAME Carriage\\rReturn\n"));
+        let ged = export_gedcom(&d);
+        assert!(ged.contains("2 _FULLNAME Carriage\\rReturn\n3 _ENC esc1\n"));
+        assert!(ged.contains("2 _FULLNAME Win\\r\n3 CONT Line\\r\n3 CONT\n3 _ENC esc1\n"));
         assert_eq!(unescape_extension("a\\q\\"), "a\\q\\");
         assert_eq!(unescape_extension(&escape_extension("x\\r\r")), "x\\r\r");
+    }
+
+    #[test]
+    fn extension_escapes_need_the_encoding_marker() {
+        let ged = format!(
+            "{HEAD551}0 @I1@ INDI\n1 NAME AC DC /route/\n2 _FULLNAME AC/DC\\route\n\
+             1 BIRT\n2 DATE (c. 1850)\n3 _FULLDATE c.\\r1850\\\\x\n\
+             0 @I2@ INDI\n1 NAME AC DC /route/\n2 _FULLNAME AC/DC\\route\n3 _ENC esc1\n\
+             1 BIRT\n2 DATE (c. 1850)\n3 _FULLDATE c.\\r1850\\\\x\n4 _ENC esc1\n\
+             0 @I3@ INDI\n1 NAME X\n2 _FULLNAME a\\rb\n3 _ENC rot13\n0 TRLR\n"
+        );
+        let r = import(&ged);
+        let people: Vec<_> = r.document.people().map(|p| p.data.clone()).collect();
+        // Unmarked (legacy) values keep their backslashes literally.
+        assert_eq!(people[0].name, "AC/DC\\route");
+        assert_eq!(people[0].birth, "c.\\r1850\\\\x");
+        // Marked values are decoded.
+        assert_eq!(people[1].name, "AC/DC\route");
+        assert_eq!(people[1].birth, "c.\r1850\\x");
+        // Unknown encodings are taken literally and reported.
+        assert_eq!(people[2].name, "a\\rb");
+        assert_eq!(
+            r.warnings,
+            vec![GedcomWarning::DiscardedValue {
+                line: 22,
+                path: "INDI.NAME._FULLNAME._ENC".into(),
+                value: "rot13".into()
+            }]
+        );
+
+        // Lineage only marks values it actually escaped, and those
+        // round-trip; a plain extension value stays unmarked.
+        let mut d = TreeDocument::new();
+        d.add_person(PersonData::named("AC/DC\\route")).unwrap();
+        d.add_person(PersonData::named("AC/DC band")).unwrap();
+        let ged = export_gedcom(&d);
+        assert!(ged.contains("2 _FULLNAME AC/DC\\\\route\n3 _ENC esc1\n"));
+        assert!(ged.contains("2 _FULLNAME AC/DC band\n0 "));
+        assert_eq!(import(&ged).document, d);
     }
 
     fn awkward() -> TreeDocument {

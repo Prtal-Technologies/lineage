@@ -20,6 +20,7 @@ pub enum MenuAction {
     ExportPdf,
     Undo,
     Redo,
+    FindDuplicates,
     FitAll,
     ZoomIn,
     ZoomOut,
@@ -31,7 +32,7 @@ pub enum MenuAction {
 // the toolbar calls the same actions directly.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl MenuAction {
-    pub const ALL: [MenuAction; 18] = [
+    pub const ALL: [MenuAction; 19] = [
         MenuAction::About,
         MenuAction::Quit,
         MenuAction::New,
@@ -45,6 +46,7 @@ impl MenuAction {
         MenuAction::ExportPdf,
         MenuAction::Undo,
         MenuAction::Redo,
+        MenuAction::FindDuplicates,
         MenuAction::FitAll,
         MenuAction::ZoomIn,
         MenuAction::ZoomOut,
@@ -68,6 +70,7 @@ impl MenuAction {
             MenuAction::ExportPdf => "file.export_pdf",
             MenuAction::Undo => "edit.undo",
             MenuAction::Redo => "edit.redo",
+            MenuAction::FindDuplicates => "edit.find_duplicates",
             MenuAction::FitAll => "view.fit_all",
             MenuAction::ZoomIn => "view.zoom_in",
             MenuAction::ZoomOut => "view.zoom_out",
@@ -96,6 +99,7 @@ impl MenuAction {
             MenuAction::ExportPdf => "Export PDF…",
             MenuAction::Undo => "Undo",
             MenuAction::Redo => "Redo",
+            MenuAction::FindDuplicates => "Find Duplicates…",
             MenuAction::FitAll => "Fit All",
             MenuAction::ZoomIn => "Zoom In",
             MenuAction::ZoomOut => "Zoom Out",
@@ -145,7 +149,10 @@ impl MenuAction {
                     Some(A::ExportPdf),
                 ],
             ),
-            ("Edit", &[Some(A::Undo), Some(A::Redo)]),
+            (
+                "Edit",
+                &[Some(A::Undo), Some(A::Redo), None, Some(A::FindDuplicates)],
+            ),
             (
                 "View",
                 &[
@@ -330,6 +337,28 @@ mod tests {
         let unique: HashSet<_> = accels.iter().collect();
         assert_eq!(accels.len(), unique.len());
         assert_eq!(MenuAction::Quit.accelerator(), Some("CmdOrCtrl+KeyQ"));
+    }
+
+    #[test]
+    fn find_duplicates_is_in_the_edit_menu() {
+        let a = MenuAction::FindDuplicates;
+        assert_eq!(a.id(), "edit.find_duplicates");
+        assert_eq!(MenuAction::from_id("edit.find_duplicates"), Some(a));
+        assert_eq!(a.title(), "Find Duplicates…");
+        assert_eq!(a.accelerator(), None);
+        let (_, edit) = MenuAction::layout()
+            .into_iter()
+            .find(|(t, _)| *t == "Edit")
+            .unwrap();
+        assert_eq!(
+            edit,
+            &[
+                Some(MenuAction::Undo),
+                Some(MenuAction::Redo),
+                None,
+                Some(MenuAction::FindDuplicates)
+            ]
+        );
     }
 
     #[cfg(target_os = "macos")]

@@ -170,6 +170,7 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
@@ -192,12 +193,13 @@ jobs:
             PRERELEASE_FLAG="--prerelease"
           fi
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/lineage-* dist/SHA256SUMS.txt --clobber
-            gh release edit "$TAG" --title "Lineage ${TAG}" --notes-file release-notes.md
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/lineage-* dist/SHA256SUMS.txt --repo "$GH_REPO" --clobber
+            gh release edit "$TAG" --repo "$GH_REPO" --title "Lineage ${TAG}" --notes-file release-notes.md
           else
             # shellcheck disable=SC2086
             gh release create "$TAG" dist/lineage-* dist/SHA256SUMS.txt \
+              --repo "$GH_REPO" \
               --title "Lineage ${TAG}" \
               --notes-file release-notes.md \
               $PRERELEASE_FLAG

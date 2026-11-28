@@ -1,17 +1,21 @@
 //! The Lineage desktop UI: toolbar, tree canvas and inspector.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Key, KeyboardShortcut, Modifiers,
     Pos2, Rect, Sense, Stroke, StrokeKind,
 };
 use lineage_core::{
-    card, normalize_date, normalize_place, suggest_dates, suggest_places, CardText, ExportFormat,
-    GedcomImportResult, History, MarriageData, NamePart, PersonData, PersonId, PlaceSource,
-    Restored, TreeDocument, TreeLayout, TreeLayoutEngine, FILE_EXTENSION, GEDCOM_EXTENSION,
-    MAX_PARENTS,
+    card, normalize_date, normalize_place, scan_duplicates_with, suggest_dates, suggest_places,
+    CardText, Confidence, DuplicateCandidate, DuplicateScan, ExportFormat, GedcomImportResult,
+    History, MarriageData, NamePart, PersonData, PersonId, PlaceSource, Restored, ScanOptions,
+    TreeDocument, TreeLayout, TreeLayoutEngine, DEFAULT_CANDIDATE_LIMIT, FILE_EXTENSION,
+    GEDCOM_EXTENSION, MAX_PARENTS,
 };
 
 use crate::camera::Camera;
@@ -264,6 +268,21 @@ pub struct LineageApp {
     /// Canvas zoom factor requested from the menu, applied around the
     /// canvas centre on the next frame.
     zoom_requested: Option<f32>,
+    /// The open "Find Duplicates" panel, if any.
+    duplicates: Option<DuplicatesPanel>,
+    /// Id of the latest duplicate scan request.
+    duplicate_request: u64,
+    /// The one duplicate scan thread, if running. Kept here rather than in
+    /// the panel so that closing and reopening the panel waits for it: at
+    /// most one scan thread ever runs.
+    duplicate_worker: Option<ScanWorker>,
+    /// Makes starting a scan thread fail, to test the error path.
+    #[cfg(test)]
+    fail_duplicate_spawn: bool,
+    /// Candidate pairs `(a, b)` hidden for this session; cleared when the
+    /// document is replaced (New, Open, Import) and on undo / redo, which
+    /// may hand a person's id to someone else.
+    dismissed_duplicates: BTreeSet<(PersonId, PersonId)>,
     #[cfg(target_os = "macos")]
     native_menu: Option<crate::menu::NativeMenu>,
 }
@@ -315,6 +334,12 @@ impl LineageApp {
             show_about: false,
             about_icon: None,
             zoom_requested: None,
+            duplicates: None,
+            duplicate_request: 0,
+            duplicate_worker: None,
+            #[cfg(test)]
+            fail_duplicate_spawn: false,
+            dismissed_duplicates: BTreeSet::new(),
             #[cfg(target_os = "macos")]
             native_menu: None,
         };
@@ -354,6 +379,7 @@ impl LineageApp {
         self.show_warnings = false;
         self.import_source = None;
         self.text_undo_epoch += 1;
+        self.reset_duplicates();
         self.refresh_search();
     }
 
@@ -799,6 +825,7 @@ impl LineageApp {
             }
             MenuAction::Undo => self.undo(),
             MenuAction::Redo => self.redo(),
+            MenuAction::FindDuplicates => self.request_duplicate_scan(),
             MenuAction::FitAll => self.fit_requested = true,
             MenuAction::ZoomIn => self.request_zoom(KEY_ZOOM_STEP),
             MenuAction::ZoomOut => self.request_zoom(1.0 / KEY_ZOOM_STEP),
@@ -1000,6 +1027,8 @@ impl LineageApp {
         self.add_choice = None;
         self.status = what.into();
         self.mark_structure_changed();
+        // The restored tree may reuse ids of people dismissed or listed.
+        self.reset_duplicates();
     }
 
     fn select_new(&mut self, id: PersonId) {
@@ -1190,6 +1219,230 @@ impl LineageApp {
     }
 
     // ----- search --------------------------------------------------------
+
+    // ----- duplicate detection --------------------------------------------
+
+    /// Opens the "Find Duplicates" panel (or refreshes it) and scans the
+    /// current tree on a background thread, leaving out dismissed pairs.
+    /// Never changes the tree. The previous results stay visible until the
+    /// new ones arrive.
+    ///
+    /// At most one scan thread runs: a request while one is running
+    /// cancels it, and the newest request starts once it has stopped.
+    fn request_duplicate_scan(&mut self) {
+        self.duplicate_request += 1;
+        let panel = self.duplicates.get_or_insert_with(DuplicatesPanel::default);
+        panel.request = self.duplicate_request;
+        panel.error = None;
+        match &self.duplicate_worker {
+            Some(worker) => worker.cancel(),
+            None => self.start_duplicate_worker(),
+        }
+    }
+
+    /// Closes the "Find Duplicates" panel and cancels its scan. The thread
+    /// stays tracked until it stops, so reopening cannot start a second.
+    fn close_duplicates_panel(&mut self) {
+        self.duplicates = None;
+        if let Some(worker) = &self.duplicate_worker {
+            worker.cancel();
+        }
+    }
+
+    /// Starts a scan thread for the panel's latest request. If no thread
+    /// can be started, the panel shows the error; the UI never scans.
+    fn start_duplicate_worker(&mut self) {
+        debug_assert!(self.duplicate_worker.is_none(), "one scan thread at a time");
+        let Some(panel) = &mut self.duplicates else {
+            return;
+        };
+        let request = panel.request;
+        let revision = self.revision;
+        let doc = self.doc.clone();
+        let exclude = self.dismissed_duplicates.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let flag = Arc::clone(&cancel);
+        let job = move || {
+            let options = ScanOptions {
+                exclude: Some(&exclude),
+                cancel: Some(&flag),
+                ..ScanOptions::new(DEFAULT_CANDIDATE_LIMIT)
+            };
+            let scan = scan_duplicates_with(&doc, &options);
+            let _ = tx.send(ScanReply {
+                request,
+                revision,
+                scan,
+            });
+        };
+        #[cfg(test)]
+        let spawned = if self.fail_duplicate_spawn {
+            Err(std::io::Error::other("no threads"))
+        } else {
+            std::thread::Builder::new()
+                .name("duplicate-scan".into())
+                .spawn(job)
+        };
+        #[cfg(not(test))]
+        let spawned = std::thread::Builder::new()
+            .name("duplicate-scan".into())
+            .spawn(job);
+        match spawned {
+            Ok(_) => {
+                self.duplicate_worker = Some(ScanWorker {
+                    request,
+                    cancel,
+                    rx,
+                })
+            }
+            Err(e) => {
+                let msg = format!("Could not start the duplicate scan: {e}");
+                panel.error = Some(msg.clone());
+                self.status = msg;
+            }
+        }
+    }
+
+    /// Clears dismissals and, if the panel is open, drops its (possibly
+    /// stale) results and rescans: after the tree was replaced or restored
+    /// by undo / redo, ids may name different people.
+    fn reset_duplicates(&mut self) {
+        self.dismissed_duplicates.clear();
+        if let Some(panel) = &mut self.duplicates {
+            panel.result = None;
+            self.request_duplicate_scan();
+        }
+    }
+
+    /// Takes the running scan's reply, if it has finished. Returns whether
+    /// a scan is (still or newly) running. Runs every frame, also with the
+    /// panel closed, so a cancelled thread is noticed once it stops.
+    fn poll_duplicate_scan(&mut self) -> bool {
+        let Some(worker) = &self.duplicate_worker else {
+            return false;
+        };
+        match worker.rx.try_recv() {
+            Ok(reply) => self.finish_duplicate_worker(Some(reply)),
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => self.finish_duplicate_worker(None),
+        }
+        self.duplicate_worker.is_some()
+    }
+
+    /// Handles the end of the running scan (`None`: its thread died). The
+    /// reply is kept only if the panel is open, it answers the latest
+    /// request and it was not cancelled; otherwise the latest request (if
+    /// the panel is open) starts now.
+    fn finish_duplicate_worker(&mut self, reply: Option<ScanReply>) {
+        let Some(worker) = self.duplicate_worker.take() else {
+            return;
+        };
+        let Some(panel) = &mut self.duplicates else {
+            return; // Closed meanwhile: nothing to show.
+        };
+        let answered = reply.as_ref().map_or(worker.request, |r| r.request);
+        if answered != panel.request {
+            self.start_duplicate_worker();
+            return;
+        }
+        match reply.map(|r| (r.revision, r.scan)) {
+            Some((revision, Some(scan))) => panel.result = Some((revision, scan)),
+            Some((_, None)) => self.start_duplicate_worker(),
+            None => {
+                panel.error = Some("The duplicate scan failed".into());
+                self.status = "Duplicate scan failed".into();
+            }
+        }
+    }
+
+    /// Blocks until no scan is running (tests only).
+    #[cfg(test)]
+    fn wait_for_duplicate_scan(&mut self) {
+        while let Some(worker) = &self.duplicate_worker {
+            let reply = worker.rx.recv_timeout(Duration::from_secs(30));
+            assert!(
+                !matches!(reply, Err(mpsc::RecvTimeoutError::Timeout)),
+                "scan finishes"
+            );
+            self.finish_duplicate_worker(reply.ok());
+        }
+    }
+
+    /// Candidates of the open panel that were not dismissed and whose
+    /// people still exist (tests only; the panel counts them as it draws).
+    #[cfg(test)]
+    fn visible_duplicates(&self) -> Vec<&DuplicateCandidate> {
+        let Some(panel) = &self.duplicates else {
+            return Vec::new();
+        };
+        panel
+            .candidates()
+            .iter()
+            .filter(|c| self.duplicate_status(c) == PairStatus::Visible)
+            .collect()
+    }
+
+    /// How many of `candidates` are (visible, dismissed, deleted).
+    fn count_duplicates(&self, candidates: &[DuplicateCandidate]) -> (usize, usize, usize) {
+        let mut n = (0, 0, 0);
+        for c in candidates {
+            match self.duplicate_status(c) {
+                PairStatus::Visible => n.0 += 1,
+                PairStatus::Dismissed => n.1 += 1,
+                PairStatus::Deleted => n.2 += 1,
+            }
+        }
+        n
+    }
+
+    /// [`Self::count_duplicates`] of the open panel (tests only).
+    #[cfg(test)]
+    fn duplicate_counts(&self) -> (usize, usize, usize) {
+        self.duplicates
+            .as_ref()
+            .map_or((0, 0, 0), |p| self.count_duplicates(p.candidates()))
+    }
+
+    fn duplicate_status(&self, c: &DuplicateCandidate) -> PairStatus {
+        if !self.doc.contains(c.a) || !self.doc.contains(c.b) {
+            PairStatus::Deleted
+        } else if self.dismissed_duplicates.contains(&c.pair()) {
+            PairStatus::Dismissed
+        } else {
+            PairStatus::Visible
+        }
+    }
+
+    /// Selects `id` and centres the canvas on it.
+    fn jump_to(&mut self, id: PersonId) {
+        if self.doc.contains(id) {
+            self.selected = Some(id);
+            self.center_requested = Some(id);
+        }
+    }
+
+    /// Hides a pair for this session. When the list was cut off at the
+    /// limit, rescans so the next most likely pair takes its place.
+    fn dismiss_duplicate(&mut self, pair: (PersonId, PersonId)) {
+        self.dismissed_duplicates.insert(pair);
+        let truncated = self
+            .duplicates
+            .as_ref()
+            .and_then(|p| p.result.as_ref())
+            .is_some_and(|(_, scan)| scan.truncated());
+        if truncated {
+            self.request_duplicate_scan();
+        }
+    }
+
+    /// Lists dismissed pairs again (scans leave them out, so rescan).
+    fn restore_dismissed_duplicates(&mut self) {
+        self.dismissed_duplicates.clear();
+        if self.duplicates.is_some() {
+            self.request_duplicate_scan();
+        }
+    }
 
     fn refresh_search(&mut self) {
         self.search_results = self.doc.search_people(&self.search);
@@ -1384,6 +1637,13 @@ impl LineageApp {
                 .clicked()
             {
                 self.add_unconnected();
+            }
+            if ui
+                .button("Find Duplicates…")
+                .on_hover_text("List people who may have been entered twice")
+                .clicked()
+            {
+                self.request_duplicate_scan();
             }
             ui.separator();
             if ui
@@ -2045,6 +2305,179 @@ impl LineageApp {
         }
     }
 
+    /// The non-modal "Find Duplicates" window: candidate pairs with their
+    /// match reasons, buttons to jump to either person and to dismiss a
+    /// pair for this session. Candidates are drawn straight from the scan
+    /// result (at most [`DEFAULT_CANDIDATE_LIMIT`]) without copying them.
+    fn duplicates_panel(&mut self, ctx: &egui::Context) {
+        if self.poll_duplicate_scan() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        let Some(panel) = self.duplicates.take() else {
+            return;
+        };
+        let scanning = self.duplicate_worker.is_some();
+        let dismissed_session = self.dismissed_duplicates.len();
+        let stale = panel
+            .result
+            .as_ref()
+            .is_some_and(|(rev, _)| *rev != self.revision);
+        let (visible, _, deleted) = self.count_duplicates(panel.candidates());
+        let pal = self.palette();
+        let mut open = true;
+        let mut action = None;
+        egui::Window::new("Find Duplicates")
+            .id(egui::Id::unique("find_duplicates"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(460.0)
+            .default_height(420.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    "People who may have been entered twice. Lineage never merges or \
+                     changes them: jump to each person to compare, then edit or delete \
+                     as needed.",
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!scanning, egui::Button::new("Refresh"))
+                        .on_hover_text("Scan the tree again")
+                        .clicked()
+                    {
+                        action = Some(DuplicateAction::Refresh);
+                    }
+                    if scanning {
+                        ui.spinner();
+                        ui.weak("Scanning…");
+                    } else if stale {
+                        ui.colored_label(pal.warning, "Tree changed since this scan");
+                    }
+                });
+                if let Some(error) = &panel.error {
+                    ui.colored_label(pal.danger, error);
+                }
+                ui.separator();
+                let Some((_, scan)) = &panel.result else {
+                    return; // The first scan is still running.
+                };
+                if visible == 0 {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(12.0);
+                        ui.heading("No duplicates found");
+                        ui.label(if scan.truncated() {
+                            "More possible pairs remain beyond the listed ones: \
+                             press Refresh to list them."
+                        } else if dismissed_session > 0 {
+                            "Every remaining possible pair has been dismissed."
+                        } else {
+                            "No two people look like the same person."
+                        });
+                        ui.add_space(12.0);
+                    });
+                } else if scan.truncated() {
+                    ui.label(format!(
+                        "Showing the {} most likely of {} possible duplicate pairs",
+                        scan.candidates.len(),
+                        scan.total
+                    ));
+                } else {
+                    ui.label(format!("{visible} possible duplicate pair(s)"));
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, true])
+                    .max_height((ctx.content_rect().height() - 260.0).max(120.0))
+                    .show(ui, |ui| {
+                        for c in scan
+                            .candidates
+                            .iter()
+                            .filter(|c| self.duplicate_status(c) == PairStatus::Visible)
+                        {
+                            if let Some(a) = self.duplicate_row(ui, pal, c) {
+                                action = Some(a);
+                            }
+                        }
+                    });
+                if dismissed_session > 0 || deleted > 0 {
+                    ui.separator();
+                }
+                if dismissed_session > 0 {
+                    ui.horizontal(|ui| {
+                        ui.weak(format!(
+                            "{dismissed_session} pair(s) dismissed this session"
+                        ));
+                        if ui.small_button("Show again").clicked() {
+                            action = Some(DuplicateAction::Restore);
+                        }
+                    });
+                }
+                if deleted > 0 {
+                    ui.weak(format!(
+                        "{deleted} pair(s) no longer apply because a person was deleted"
+                    ));
+                }
+            });
+        self.duplicates = Some(panel);
+        if !open {
+            self.close_duplicates_panel();
+            return;
+        }
+        match action {
+            Some(DuplicateAction::Jump(id)) => self.jump_to(id),
+            Some(DuplicateAction::Dismiss(pair)) => self.dismiss_duplicate(pair),
+            Some(DuplicateAction::Refresh) => self.request_duplicate_scan(),
+            Some(DuplicateAction::Restore) => self.restore_dismissed_duplicates(),
+            None => {}
+        }
+    }
+
+    /// One candidate pair of the "Find Duplicates" window.
+    fn duplicate_row(
+        &self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        c: &DuplicateCandidate,
+    ) -> Option<DuplicateAction> {
+        let mut action = None;
+        ui.group(|ui| {
+            ui.set_width(ui.available_width());
+            let color = match c.confidence {
+                Confidence::High => pal.danger,
+                Confidence::Medium => pal.warning,
+            };
+            ui.horizontal(|ui| {
+                ui.colored_label(color, format!("{} confidence", c.confidence.label()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Dismiss")
+                        .on_hover_text("Hide this pair until the tree is replaced")
+                        .clicked()
+                    {
+                        action = Some(DuplicateAction::Dismiss(c.pair()));
+                    }
+                });
+            });
+            for (tag, id) in [("A", c.a), ("B", c.b)] {
+                ui.horizontal(|ui| {
+                    if ui
+                        .small_button(format!("Jump to {tag}"))
+                        .on_hover_text("Select and show this person")
+                        .clicked()
+                    {
+                        action = Some(DuplicateAction::Jump(id));
+                    }
+                    if let Some(p) = self.doc.person(id) {
+                        ui.label(duplicate_person_label(p));
+                    }
+                });
+            }
+            for reason in &c.reasons {
+                ui.weak(format!("• {reason}"));
+            }
+        });
+        action
+    }
+
     /// Whether a modal dialog is showing (global and canvas keys pause).
     fn modal_open(&self) -> bool {
         self.confirm_delete.is_some()
@@ -2177,6 +2610,7 @@ impl LineageApp {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        self.duplicates_panel(ctx);
         self.warnings_panel(ctx);
         self.about_dialog(ctx);
         self.add_choice_dialog(ctx);
@@ -2558,6 +2992,86 @@ fn date_field(ui: &mut egui::Ui, text: &mut String, field: TextField) -> egui::R
         response.mark_changed();
     }
     response
+}
+
+/// State of the open "Find Duplicates" panel.
+#[derive(Default)]
+struct DuplicatesPanel {
+    /// The latest scan request; only its reply is shown. While the scan
+    /// thread ([`LineageApp::duplicate_worker`]) answers an older request,
+    /// it has been cancelled and the latest request starts next.
+    request: u64,
+    /// The latest finished scan and the document revision it describes.
+    result: Option<(u64, DuplicateScan)>,
+    /// Why the latest scan could not run.
+    error: Option<String>,
+}
+
+impl DuplicatesPanel {
+    fn candidates(&self) -> &[DuplicateCandidate] {
+        self.result
+            .as_ref()
+            .map_or(&[], |(_, scan)| scan.candidates.as_slice())
+    }
+}
+
+/// A running background duplicate scan. Dropping it cancels the scan.
+struct ScanWorker {
+    request: u64,
+    cancel: Arc<AtomicBool>,
+    rx: mpsc::Receiver<ScanReply>,
+}
+
+impl ScanWorker {
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for ScanWorker {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// The end of a background duplicate scan; `scan` is `None` if it was
+/// cancelled.
+struct ScanReply {
+    request: u64,
+    revision: u64,
+    scan: Option<DuplicateScan>,
+}
+
+/// Whether a scanned pair is listed in the "Find Duplicates" panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairStatus {
+    Visible,
+    Dismissed,
+    /// One of the two people no longer exists.
+    Deleted,
+}
+
+/// A button pressed in the "Find Duplicates" panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DuplicateAction {
+    Jump(PersonId),
+    Dismiss((PersonId, PersonId)),
+    Refresh,
+    Restore,
+}
+
+/// "#3 John Smith (1900 – 1970) · Leeds" for a duplicate candidate.
+fn duplicate_person_label(p: &lineage_core::Person) -> String {
+    let mut label = format!("{} {}", p.id, p.display_name());
+    let span = p.lifespan();
+    if !span.is_empty() {
+        label.push_str(&format!(" ({span})"));
+    }
+    let place = p.data.birth_place.trim();
+    if !place.is_empty() {
+        label.push_str(&format!(" · {place}"));
+    }
+    label
 }
 
 /// Label for a link candidate: id first so duplicate names are distinguishable.
@@ -4229,6 +4743,7 @@ mod tests {
             MenuAction::Undo,
             MenuAction::New,
             MenuAction::About,
+            MenuAction::FindDuplicates,
         ] {
             app.dispatch(&ctx, action);
         }
@@ -4236,6 +4751,7 @@ mod tests {
         assert_eq!(app.doc.len(), 1);
         assert_eq!(app.confirm_discard, None);
         assert!(!app.show_about);
+        assert!(app.duplicates.is_none());
     }
 
     #[test]
@@ -4268,6 +4784,299 @@ mod tests {
         assert!(app.about_icon.is_some(), "icon texture uploaded");
         press(&mut app, &ctx, Key::Escape, Modifiers::NONE);
         assert!(!app.show_about, "Escape closes it");
+    }
+
+    // ----- duplicate detection ------------------------------------------
+
+    fn named(name: &str, birth: &str) -> PersonData {
+        PersonData {
+            birth: birth.into(),
+            ..PersonData::named(name)
+        }
+    }
+
+    /// A tree with one likely duplicate pair (the two John Smiths) among
+    /// related people, so the two cards sit apart on the canvas.
+    fn duplicate_tree() -> (TreeDocument, PersonId, PersonId) {
+        let mut d = TreeDocument::new();
+        let a = d.add_person(named("John Smith", "1900")).unwrap();
+        let wife = d.add_partner(a, named("Ann Lee", "1902")).unwrap();
+        let kid = d
+            .add_child_with(a, Some(wife), named("Kate Smith", "1930"))
+            .unwrap();
+        let b = d.add_partner(kid, named("John Smith", "1900")).unwrap();
+        (d, a, b)
+    }
+
+    #[test]
+    fn menu_find_duplicates_lists_pairs_and_jumps_to_each_person() {
+        let (d, a, b) = duplicate_tree();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d.clone(), None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+
+        dispatch_frame(&mut app, &ctx, MenuAction::FindDuplicates);
+        assert!(app.duplicates.is_some(), "panel opens");
+        assert!(!app.modal_open(), "the panel is not modal");
+        run_frame(&mut app, &ctx, vec![]); // renders while scanning
+        app.wait_for_duplicate_scan();
+        let visible = app.visible_duplicates();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].pair(), (a, b));
+        assert!(visible[0]
+            .reasons
+            .iter()
+            .any(|r| r == "Same birth date (1900)"));
+        assert_eq!(app.doc, d, "finding duplicates changes nothing");
+        assert!(!app.is_modified());
+
+        for id in [b, a] {
+            app.jump_to(id);
+            run_frame(&mut app, &ctx, vec![]);
+            assert_eq!(app.selected, Some(id));
+            let (cx, cy) = app.layout.rect(id).unwrap().center();
+            assert_eq!(app.camera.center, pos2(cx, cy), "camera centred on {id}");
+        }
+        assert!(app.duplicates.is_some(), "panel stays open while jumping");
+    }
+
+    #[test]
+    fn newer_requests_cancel_the_running_scan_and_run_one_at_a_time() {
+        let (d, a, b) = duplicate_tree();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        app.request_duplicate_scan();
+        let first = app.duplicate_worker.as_ref().unwrap();
+        let (first_request, first_cancel) = (first.request, Arc::clone(&first.cancel));
+
+        // Undo/redo or Refresh while scanning: no second thread starts.
+        app.request_duplicate_scan();
+        app.request_duplicate_scan();
+        let worker = app.duplicate_worker.as_ref().unwrap();
+        assert_eq!(worker.request, first_request, "still the one worker");
+        assert!(first_cancel.load(Ordering::Relaxed), "first scan cancelled");
+        assert_eq!(app.duplicates.as_ref().unwrap().request, first_request + 2);
+
+        // Once it stops, only the newest request runs, and its result shows.
+        app.wait_for_duplicate_scan();
+        assert!(app.duplicate_worker.is_none());
+        assert_eq!(app.visible_duplicates()[0].pair(), (a, b));
+    }
+
+    #[test]
+    fn closing_and_reopening_the_panel_keeps_one_scan_thread() {
+        let (d, a, b) = duplicate_tree();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        let ctx = egui::Context::default();
+        app.dispatch(&ctx, MenuAction::FindDuplicates);
+        let worker = app.duplicate_worker.as_ref().expect("scanning");
+        let (first_request, cancel) = (worker.request, Arc::clone(&worker.cancel));
+
+        app.close_duplicates_panel();
+        assert!(app.duplicates.is_none());
+        assert!(cancel.load(Ordering::Relaxed), "closing cancels the scan");
+        assert!(
+            app.duplicate_worker.is_some(),
+            "still tracked until it stops"
+        );
+
+        // Reopen while the old thread may still run: it is not replaced.
+        app.dispatch(&ctx, MenuAction::FindDuplicates);
+        if let Some(worker) = &app.duplicate_worker {
+            assert!(
+                worker.request == first_request || worker.request == app.duplicate_request,
+                "the old thread or, once it stopped, the new one: never both"
+            );
+        }
+        app.wait_for_duplicate_scan();
+        assert!(app.duplicate_worker.is_none());
+        assert_eq!(app.visible_duplicates()[0].pair(), (a, b));
+
+        // A thread that finishes after the panel closed is just reaped.
+        app.request_duplicate_scan();
+        app.close_duplicates_panel();
+        app.wait_for_duplicate_scan();
+        assert!(app.duplicate_worker.is_none());
+        assert!(app.duplicates.is_none(), "stays closed");
+        run_frame(&mut app, &ctx, vec![]);
+    }
+
+    #[test]
+    fn failing_to_start_a_scan_is_reported_without_scanning() {
+        let (d, _, _) = duplicate_tree();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        app.fail_duplicate_spawn = true;
+        app.request_duplicate_scan();
+        let panel = app.duplicates.as_ref().unwrap();
+        assert!(app.duplicate_worker.is_none());
+        assert!(panel.result.is_none(), "nothing scanned on the UI thread");
+        let error = panel.error.as_deref().unwrap();
+        assert!(
+            error.starts_with("Could not start the duplicate scan"),
+            "{error}"
+        );
+        assert_eq!(app.status, error);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]); // the error renders
+
+        app.fail_duplicate_spawn = false;
+        app.request_duplicate_scan();
+        assert!(app.duplicates.as_ref().unwrap().error.is_none());
+        app.wait_for_duplicate_scan();
+        assert_eq!(app.visible_duplicates().len(), 1);
+    }
+
+    #[test]
+    fn dismissing_a_truncated_list_brings_in_the_next_pair() {
+        let mut d = TreeDocument::new();
+        // 21 identical names: 210 pairs, more than the limit of 200.
+        for _ in 0..21 {
+            d.add_person(named("Ann Lee", "")).unwrap();
+        }
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        app.request_duplicate_scan();
+        app.wait_for_duplicate_scan();
+        let scan = &app.duplicates.as_ref().unwrap().result.as_ref().unwrap().1;
+        assert!(scan.truncated());
+        assert_eq!(scan.total, 210);
+        let listed: Vec<_> = app.visible_duplicates().iter().map(|c| c.pair()).collect();
+        assert_eq!(listed.len(), DEFAULT_CANDIDATE_LIMIT);
+
+        for &pair in &listed {
+            app.dismiss_duplicate(pair);
+        }
+        app.wait_for_duplicate_scan();
+        let scan = &app.duplicates.as_ref().unwrap().result.as_ref().unwrap().1;
+        assert_eq!(scan.total, 10, "dismissed pairs are left out of the scan");
+        let next = app.visible_duplicates();
+        assert_eq!(next.len(), 10, "lower-ranked pairs are now listed");
+        assert!(next.iter().all(|c| !listed.contains(&c.pair())));
+
+        // Show again lists the dismissed pairs once more.
+        app.restore_dismissed_duplicates();
+        app.wait_for_duplicate_scan();
+        assert_eq!(app.visible_duplicates().len(), DEFAULT_CANDIDATE_LIMIT);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+    }
+
+    #[test]
+    fn dismissed_duplicates_stay_hidden_until_the_tree_is_replaced() {
+        let (d, a, b) = duplicate_tree();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d.clone(), None);
+        let ctx = egui::Context::default();
+        dispatch_frame(&mut app, &ctx, MenuAction::FindDuplicates);
+        app.wait_for_duplicate_scan();
+        app.dismiss_duplicate((a, b));
+        assert!(app.visible_duplicates().is_empty());
+        assert_eq!(app.duplicate_counts(), (0, 1, 0));
+        run_frame(&mut app, &ctx, vec![]); // empty state renders
+        app.request_duplicate_scan();
+        app.wait_for_duplicate_scan();
+        assert!(
+            app.visible_duplicates().is_empty(),
+            "refresh keeps dismissals"
+        );
+
+        // Open (any document replacement) clears dismissals and rescans.
+        app.replace_document(d.clone(), None);
+        assert!(app.dismissed_duplicates.is_empty());
+        app.wait_for_duplicate_scan();
+        assert_eq!(app.visible_duplicates().len(), 1);
+
+        // New clears them too.
+        app.dismiss_duplicate((a, b));
+        app.new_document();
+        assert!(app.dismissed_duplicates.is_empty());
+        app.wait_for_duplicate_scan();
+        assert!(app.visible_duplicates().is_empty(), "empty tree");
+
+        // Import clears them and rescans the imported tree.
+        app.dismiss_duplicate((PersonId(1), PersonId(2)));
+        let ged = write_ged(
+            "dups",
+            "0 HEAD\n1 GEDC\n2 VERS 5.5.1\n0 @I1@ INDI\n1 NAME Ann /Lee/\n\
+             0 @I2@ INDI\n1 NAME Ann /Lee/\n0 TRLR\n",
+        );
+        app.import_path(&ged);
+        assert!(app.dismissed_duplicates.is_empty());
+        app.wait_for_duplicate_scan();
+        assert_eq!(app.visible_duplicates().len(), 1);
+        let _ = std::fs::remove_file(ged);
+    }
+
+    #[test]
+    fn undo_reusing_an_id_does_not_keep_a_dismissal_or_stale_scan() {
+        let mut app = LineageApp::new(None);
+        let mut d = TreeDocument::new();
+        let a = d.add_person(named("Ann Lee", "")).unwrap();
+        app.replace_document(d, None);
+        let b = app.mutate(|d| d.add_person(named("Ann Lee", ""))).unwrap();
+        app.request_duplicate_scan();
+        app.wait_for_duplicate_scan();
+        app.dismiss_duplicate((a, b));
+        assert!(app.visible_duplicates().is_empty());
+
+        // Undo the second Ann; a new, different duplicate gets the same id.
+        app.undo();
+        assert!(
+            app.dismissed_duplicates.is_empty(),
+            "undo clears dismissals"
+        );
+        assert!(
+            app.duplicates.as_ref().unwrap().result.is_none(),
+            "stale scan dropped"
+        );
+        let c = app.mutate(|d| d.add_person(named("Ann Lee", "1950")));
+        assert_eq!(c, Ok(b), "id reused");
+        app.request_duplicate_scan();
+        app.wait_for_duplicate_scan();
+        assert_eq!(app.visible_duplicates()[0].pair(), (a, b), "listed again");
+
+        // Redo invalidates in the same way.
+        app.dismiss_duplicate((a, b));
+        app.undo();
+        app.redo();
+        assert!(app.dismissed_duplicates.is_empty());
+        app.wait_for_duplicate_scan();
+        assert_eq!(app.visible_duplicates().len(), 1);
+    }
+
+    #[test]
+    fn find_duplicates_shows_empty_state_and_tracks_edits() {
+        let mut app = LineageApp::new(None);
+        let mut d = TreeDocument::new();
+        let a = d.add_person(named("Ann Lee", "")).unwrap();
+        let other = d.add_person(named("Bob Ray", "")).unwrap();
+        let third = d.add_person(named("Ann Lee", "")).unwrap();
+        d.delete_person(third).unwrap();
+        app.replace_document(d, None);
+        let ctx = egui::Context::default();
+        dispatch_frame(&mut app, &ctx, MenuAction::FindDuplicates);
+        app.wait_for_duplicate_scan();
+        assert!(app.visible_duplicates().is_empty());
+        assert_eq!(app.duplicate_counts(), (0, 0, 0));
+        run_frame(&mut app, &ctx, vec![]);
+
+        // Rename Bob to Ann: the scan is stale until refreshed.
+        app.edit_text(other, TextField::Name, PersonData::named("Ann Lee"));
+        let scanned = app.duplicates.as_ref().unwrap().result.as_ref().unwrap().0;
+        assert_ne!(scanned, app.revision);
+        app.request_duplicate_scan();
+        app.wait_for_duplicate_scan();
+        assert_eq!(app.visible_duplicates()[0].pair(), (a, other));
+
+        // A pair whose person was deleted disappears without a rescan and
+        // is counted as deleted, not dismissed.
+        app.delete(other);
+        assert!(app.visible_duplicates().is_empty());
+        assert_eq!(app.duplicate_counts(), (0, 0, 1));
+        run_frame(&mut app, &ctx, vec![]);
     }
 
     // ----- place autocomplete and auto-format --------------------------
@@ -5021,7 +5830,7 @@ mod tests {
             Some(release) => assert_eq!(lineage_core::APP_VERSION, release),
             None => {
                 assert_eq!(lineage_core::APP_VERSION, env!("CARGO_PKG_VERSION"));
-                assert_eq!(lineage_core::APP_VERSION, "0.3.4-alpha");
+                assert_eq!(lineage_core::APP_VERSION, "0.3.5-alpha");
             }
         }
         let mut app = LineageApp::new(None);

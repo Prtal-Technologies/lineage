@@ -1,0 +1,314 @@
+//! App-level commands reachable from the menu bar.
+//!
+//! [`MenuAction`] is platform independent: `LineageApp::dispatch` runs it on
+//! every platform. On macOS a native top menu bar (built with `muda`) sends
+//! these actions; elsewhere the in-window toolbar offers the same commands.
+
+/// A command from the menu bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MenuAction {
+    About,
+    Quit,
+    New,
+    Open,
+    Save,
+    SaveAs,
+    ImportGedcom,
+    ExportGedcom,
+    ExportPng,
+    ExportSvg,
+    ExportPdf,
+    Undo,
+    Redo,
+    FitAll,
+    ZoomIn,
+    ZoomOut,
+    ToggleTheme,
+}
+
+// Only the native macOS menu (and tests) read the menu metadata; elsewhere
+// the toolbar calls the same actions directly.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl MenuAction {
+    pub const ALL: [MenuAction; 17] = [
+        MenuAction::About,
+        MenuAction::Quit,
+        MenuAction::New,
+        MenuAction::Open,
+        MenuAction::Save,
+        MenuAction::SaveAs,
+        MenuAction::ImportGedcom,
+        MenuAction::ExportGedcom,
+        MenuAction::ExportPng,
+        MenuAction::ExportSvg,
+        MenuAction::ExportPdf,
+        MenuAction::Undo,
+        MenuAction::Redo,
+        MenuAction::FitAll,
+        MenuAction::ZoomIn,
+        MenuAction::ZoomOut,
+        MenuAction::ToggleTheme,
+    ];
+
+    /// Stable menu item id.
+    pub fn id(self) -> &'static str {
+        match self {
+            MenuAction::About => "lineage.about",
+            MenuAction::Quit => "lineage.quit",
+            MenuAction::New => "file.new",
+            MenuAction::Open => "file.open",
+            MenuAction::Save => "file.save",
+            MenuAction::SaveAs => "file.save_as",
+            MenuAction::ImportGedcom => "file.import_gedcom",
+            MenuAction::ExportGedcom => "file.export_gedcom",
+            MenuAction::ExportPng => "file.export_png",
+            MenuAction::ExportSvg => "file.export_svg",
+            MenuAction::ExportPdf => "file.export_pdf",
+            MenuAction::Undo => "edit.undo",
+            MenuAction::Redo => "edit.redo",
+            MenuAction::FitAll => "view.fit_all",
+            MenuAction::ZoomIn => "view.zoom_in",
+            MenuAction::ZoomOut => "view.zoom_out",
+            MenuAction::ToggleTheme => "view.toggle_theme",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.id() == id)
+    }
+
+    /// Menu item title.
+    pub fn title(self) -> &'static str {
+        match self {
+            MenuAction::About => "About Lineage",
+            MenuAction::Quit => "Quit Lineage",
+            MenuAction::New => "New",
+            MenuAction::Open => "Open…",
+            MenuAction::Save => "Save",
+            MenuAction::SaveAs => "Save As…",
+            MenuAction::ImportGedcom => "Import GEDCOM…",
+            MenuAction::ExportGedcom => "Export GEDCOM…",
+            MenuAction::ExportPng => "Export PNG…",
+            MenuAction::ExportSvg => "Export SVG…",
+            MenuAction::ExportPdf => "Export PDF…",
+            MenuAction::Undo => "Undo",
+            MenuAction::Redo => "Redo",
+            MenuAction::FitAll => "Fit All",
+            MenuAction::ZoomIn => "Zoom In",
+            MenuAction::ZoomOut => "Zoom Out",
+            MenuAction::ToggleTheme => "Toggle Light/Dark Theme",
+        }
+    }
+
+    /// Keyboard shortcut in `muda` accelerator syntax ("CmdOrCtrl" is Cmd
+    /// on macOS).
+    pub fn accelerator(self) -> Option<&'static str> {
+        Some(match self {
+            MenuAction::Quit => "CmdOrCtrl+KeyQ",
+            MenuAction::New => "CmdOrCtrl+KeyN",
+            MenuAction::Open => "CmdOrCtrl+KeyO",
+            MenuAction::Save => "CmdOrCtrl+KeyS",
+            MenuAction::SaveAs => "CmdOrCtrl+Shift+KeyS",
+            MenuAction::Undo => "CmdOrCtrl+KeyZ",
+            MenuAction::Redo => "CmdOrCtrl+Shift+KeyZ",
+            MenuAction::FitAll => "CmdOrCtrl+Digit0",
+            MenuAction::ZoomIn => "CmdOrCtrl+Equal",
+            MenuAction::ZoomOut => "CmdOrCtrl+Minus",
+            MenuAction::ToggleTheme => "CmdOrCtrl+Shift+KeyL",
+            _ => return None,
+        })
+    }
+
+    /// The top-level menus and their items; `None` is a separator.
+    pub fn layout() -> [(&'static str, &'static [Option<MenuAction>]); 4] {
+        use MenuAction as A;
+        [
+            ("Lineage", &[Some(A::About), None, Some(A::Quit)]),
+            (
+                "File",
+                &[
+                    Some(A::New),
+                    Some(A::Open),
+                    None,
+                    Some(A::Save),
+                    Some(A::SaveAs),
+                    None,
+                    Some(A::ImportGedcom),
+                    Some(A::ExportGedcom),
+                    None,
+                    Some(A::ExportPng),
+                    Some(A::ExportSvg),
+                    Some(A::ExportPdf),
+                ],
+            ),
+            ("Edit", &[Some(A::Undo), Some(A::Redo)]),
+            (
+                "View",
+                &[
+                    Some(A::FitAll),
+                    Some(A::ZoomIn),
+                    Some(A::ZoomOut),
+                    None,
+                    Some(A::ToggleTheme),
+                ],
+            ),
+        ]
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use native::NativeMenu;
+
+#[cfg(target_os = "macos")]
+mod native {
+    use std::sync::mpsc;
+
+    use eframe::egui;
+    use muda::{accelerator::Accelerator, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+
+    use super::MenuAction;
+
+    /// The native macOS menu bar. Keep it alive for the app's lifetime.
+    pub struct NativeMenu {
+        _menu: Menu,
+        undo: MenuItem,
+        redo: MenuItem,
+        enabled: Option<(bool, bool)>,
+        rx: mpsc::Receiver<MenuAction>,
+    }
+
+    impl NativeMenu {
+        /// Builds the menu bar and installs it on NSApp. Must run on the
+        /// main thread after the event loop started (eframe's app creator).
+        pub fn install(ctx: &egui::Context) -> Result<Self, muda::Error> {
+            let menu = Menu::new();
+            let mut undo = None;
+            let mut redo = None;
+            for (title, entries) in MenuAction::layout() {
+                let sub = Submenu::new(title, true);
+                for entry in entries {
+                    match entry {
+                        Some(action) => {
+                            let accel = action
+                                .accelerator()
+                                .map(|a| a.parse::<Accelerator>())
+                                .transpose()
+                                .map_err(muda::Error::AcceleratorParseError)?;
+                            let item = MenuItem::with_id(action.id(), action.title(), true, accel);
+                            // The app menu gets the standard Hide items
+                            // between About and Quit.
+                            if *action == MenuAction::Quit {
+                                sub.append_items(&[
+                                    &PredefinedMenuItem::hide(None),
+                                    &PredefinedMenuItem::hide_others(None),
+                                    &PredefinedMenuItem::show_all(None),
+                                    &PredefinedMenuItem::separator(),
+                                ])?;
+                            }
+                            sub.append(&item)?;
+                            match action {
+                                MenuAction::Undo => undo = Some(item),
+                                MenuAction::Redo => redo = Some(item),
+                                _ => {}
+                            }
+                        }
+                        None => sub.append(&PredefinedMenuItem::separator())?,
+                    }
+                }
+                menu.append(&sub)?;
+            }
+            let window = Submenu::with_items(
+                "Window",
+                true,
+                &[
+                    &PredefinedMenuItem::minimize(None),
+                    &PredefinedMenuItem::fullscreen(None),
+                ],
+            )?;
+            menu.append(&window)?;
+            window.set_as_windows_menu_for_nsapp();
+
+            let (tx, rx) = mpsc::channel();
+            let ctx = ctx.clone();
+            MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+                if let Some(action) = MenuAction::from_id(event.id().as_ref()) {
+                    let _ = tx.send(action);
+                    ctx.request_repaint();
+                }
+            }));
+            menu.init_for_nsapp();
+            Ok(Self {
+                _menu: menu,
+                undo: undo.expect("Edit menu has Undo"),
+                redo: redo.expect("Edit menu has Redo"),
+                enabled: None,
+                rx,
+            })
+        }
+
+        /// Actions chosen since the last call.
+        pub fn poll(&self) -> Vec<MenuAction> {
+            self.rx.try_iter().collect()
+        }
+
+        /// Greys out Undo/Redo when they would do nothing.
+        pub fn set_undo_redo(&mut self, undo: bool, redo: bool) {
+            if self.enabled != Some((undo, redo)) {
+                self.undo.set_enabled(undo);
+                self.redo.set_enabled(redo);
+                self.enabled = Some((undo, redo));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn ids_are_unique_and_round_trip() {
+        let ids: HashSet<_> = MenuAction::ALL.iter().map(|a| a.id()).collect();
+        assert_eq!(ids.len(), MenuAction::ALL.len());
+        for a in MenuAction::ALL {
+            assert_eq!(MenuAction::from_id(a.id()), Some(a));
+        }
+        assert_eq!(MenuAction::from_id("nope"), None);
+    }
+
+    #[test]
+    fn layout_lists_every_action_once() {
+        let listed: Vec<_> = MenuAction::layout()
+            .iter()
+            .flat_map(|(_, items)| items.iter().flatten().copied())
+            .collect();
+        let unique: HashSet<_> = listed.iter().copied().collect();
+        assert_eq!(listed.len(), unique.len(), "no duplicates");
+        assert_eq!(unique, MenuAction::ALL.into_iter().collect());
+        let titles: Vec<_> = MenuAction::layout().iter().map(|(t, _)| *t).collect();
+        assert_eq!(titles, ["Lineage", "File", "Edit", "View"]);
+    }
+
+    #[test]
+    fn accelerators_are_unique() {
+        let accels: Vec<_> = MenuAction::ALL
+            .iter()
+            .filter_map(|a| a.accelerator())
+            .collect();
+        let unique: HashSet<_> = accels.iter().collect();
+        assert_eq!(accels.len(), unique.len());
+        assert_eq!(MenuAction::Quit.accelerator(), Some("CmdOrCtrl+KeyQ"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn accelerators_parse_with_muda() {
+        for a in MenuAction::ALL {
+            if let Some(s) = a.accelerator() {
+                s.parse::<muda::accelerator::Accelerator>()
+                    .unwrap_or_else(|e| panic!("{a:?}: {s}: {e}"));
+            }
+        }
+    }
+}

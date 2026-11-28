@@ -154,8 +154,38 @@ jobs:
               "dist/$ARCHIVE" "$SRC_DIR/$BIN" "$BIN"
           else
             chmod +x "$SRC_DIR/$BIN"
+            STAGE="$(mktemp -d)"
+            case "$TARGET" in
+              *-apple-darwin)
+                # Lineage.app bundle: binary, Info.plist (versioned) and icon.
+                APP="$STAGE/Lineage.app/Contents"
+                mkdir -p "$APP/MacOS" "$APP/Resources"
+                cp "$SRC_DIR/$BIN" "$APP/MacOS/$BIN"
+                cp packaging/macos/Info.plist "$APP/Info.plist"
+                cp packaging/icons/lineage.icns "$APP/Resources/lineage.icns"
+                printf 'APPL????' > "$APP/PkgInfo"
+                if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+                  BUNDLE_VERSION="${GITHUB_REF_NAME#v}"
+                  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $BUNDLE_VERSION" "$APP/Info.plist"
+                  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUNDLE_VERSION" "$APP/Info.plist"
+                fi
+                plutil -lint "$APP/Info.plist"
+                ;;
+              *-linux-*)
+                # Binary plus a freedesktop launcher and icon (install into
+                # ~/.local/share/applications and .../icons/hicolor/512x512/apps).
+                cp "$SRC_DIR/$BIN" "$STAGE/$BIN"
+                cp packaging/linux/lineage.desktop "$STAGE/lineage.desktop"
+                cp packaging/icons/lineage-512.png "$STAGE/lineage.png"
+                ;;
+              *)
+                cp "$SRC_DIR/$BIN" "$STAGE/$BIN"
+                ;;
+            esac
             # COPYFILE_DISABLE stops macOS tar from adding AppleDouble (._*) entries.
-            COPYFILE_DISABLE=1 tar -czf "dist/$ARCHIVE" -C "$SRC_DIR" "$BIN"
+            (cd "$STAGE" && COPYFILE_DISABLE=1 tar -czf - -- *) > "dist/$ARCHIVE"
+            tar -tzf "dist/$ARCHIVE"
+            rm -rf "$STAGE"
           fi
           ls -l dist
 
@@ -251,7 +281,8 @@ jobs:
           release_notes = (
               f"## Lineage {tag}\n\n"
               f"Release binaries for {', '.join(built_platforms) or 'the collected targets'}. "
-              "Binaries are unsigned.\n\n"
+              "Binaries are unsigned. macOS archives contain `Lineage.app`; Linux archives "
+              "add `lineage.desktop` and a `lineage.png` icon.\n\n"
               "### SHA-256 Checksums\n"
               f"```text\n{sha256_text}\n```\n"
           )

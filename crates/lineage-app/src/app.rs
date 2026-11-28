@@ -13,6 +13,8 @@ use lineage_core::{
 };
 
 use crate::camera::Camera;
+use crate::menu::MenuAction;
+use crate::theme::{Palette, Theme};
 
 const FIT_MARGIN: f32 = 40.0;
 
@@ -175,6 +177,18 @@ pub struct LineageApp {
     revision: u64,
     /// (revision, selected, kind, query) -> valid link candidates.
     link_cache: Option<(LinkCacheKey, Vec<PersonId>)>,
+
+    theme: Theme,
+    /// Theme last pushed to egui, so it is applied only on change.
+    theme_applied: Option<Theme>,
+    show_about: bool,
+    /// App icon texture for the About dialog, uploaded on first use.
+    about_icon: Option<egui::TextureHandle>,
+    /// Canvas zoom factor requested from the menu, applied around the
+    /// canvas centre on the next frame.
+    zoom_requested: Option<f32>,
+    #[cfg(target_os = "macos")]
+    native_menu: Option<crate::menu::NativeMenu>,
 }
 
 impl LineageApp {
@@ -215,6 +229,13 @@ impl LineageApp {
             link_query: String::new(),
             revision: 0,
             link_cache: None,
+            theme: Theme::default(),
+            theme_applied: None,
+            show_about: false,
+            about_icon: None,
+            zoom_requested: None,
+            #[cfg(target_os = "macos")]
+            native_menu: None,
         };
         if let Some(path) = initial {
             app.open_path(&path);
@@ -536,6 +557,114 @@ impl LineageApp {
             PendingAction::ImportGedcom => self.import_dialog(),
             PendingAction::Quit => self.allow_close = true,
         }
+    }
+
+    // ----- theme and menu bar --------------------------------------------
+
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+    }
+
+    fn toggle_theme(&mut self) {
+        self.theme = self.theme.toggled();
+        self.status = format!("{} theme", self.theme.label());
+    }
+
+    fn palette(&self) -> &'static Palette {
+        self.theme.palette()
+    }
+
+    /// Installs the native macOS menu bar; call once from eframe's app
+    /// creator. On failure the in-window toolbar still offers every command.
+    #[cfg(target_os = "macos")]
+    pub fn install_native_menu(&mut self, ctx: &egui::Context) {
+        match crate::menu::NativeMenu::install(ctx) {
+            Ok(menu) => self.native_menu = Some(menu),
+            Err(e) => self.status = format!("Menu bar unavailable: {e}"),
+        }
+    }
+
+    /// Menu actions chosen since the last frame.
+    fn poll_menu(&mut self) -> Vec<MenuAction> {
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &self.native_menu {
+            return menu.poll();
+        }
+        Vec::new()
+    }
+
+    /// Keeps native menu item state (Undo/Redo enabled) in sync.
+    fn sync_menu(&mut self, _ctx: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        {
+            // A focused text field keeps Undo/Redo for its own text undo.
+            let text = _ctx.text_edit_focused();
+            let (undo, redo) = (
+                text || self.history.can_undo(),
+                text || self.history.can_redo(),
+            );
+            if let Some(menu) = &mut self.native_menu {
+                menu.set_undo_redo(undo, redo);
+            }
+        }
+    }
+
+    /// Runs a menu-bar command. Called at the start of a frame, before any
+    /// widget runs. Ignored while a modal dialog is open, like shortcuts.
+    pub(crate) fn dispatch(&mut self, ctx: &egui::Context, action: MenuAction) {
+        if self.modal_open() {
+            return;
+        }
+        match action {
+            MenuAction::About => self.show_about = true,
+            MenuAction::Quit => {
+                self.request(PendingAction::Quit);
+                if self.allow_close {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            MenuAction::New => self.request(PendingAction::New),
+            MenuAction::Open => self.request(PendingAction::Open),
+            MenuAction::Save => {
+                self.save();
+            }
+            MenuAction::SaveAs => {
+                self.save_as();
+            }
+            MenuAction::ImportGedcom => self.request(PendingAction::ImportGedcom),
+            MenuAction::ExportGedcom => self.export_dialog(),
+            MenuAction::ExportPng => self.image_export_dialog(ExportFormat::Png),
+            MenuAction::ExportSvg => self.image_export_dialog(ExportFormat::Svg),
+            MenuAction::ExportPdf => self.image_export_dialog(ExportFormat::Pdf),
+            MenuAction::Undo | MenuAction::Redo if ctx.text_edit_focused() => {
+                // The menu's Cmd+Z took the key away from the focused text
+                // field: hand it back so the field does its own text undo.
+                let modifiers = if action == MenuAction::Redo {
+                    Modifiers::COMMAND | Modifiers::SHIFT
+                } else {
+                    Modifiers::COMMAND
+                };
+                ctx.input_mut(|i| {
+                    i.events.push(egui::Event::Key {
+                        key: Key::Z,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    })
+                });
+            }
+            MenuAction::Undo => self.undo(),
+            MenuAction::Redo => self.redo(),
+            MenuAction::FitAll => self.fit_requested = true,
+            MenuAction::ZoomIn => self.request_zoom(KEY_ZOOM_STEP),
+            MenuAction::ZoomOut => self.request_zoom(1.0 / KEY_ZOOM_STEP),
+            MenuAction::ToggleTheme => self.toggle_theme(),
+        }
+    }
+
+    fn request_zoom(&mut self, factor: f32) {
+        self.zoom_requested = Some(self.zoom_requested.unwrap_or(1.0) * factor);
     }
 
     // ----- edits ---------------------------------------------------------
@@ -904,6 +1033,9 @@ impl LineageApp {
         if ctx.input_mut(|i| i.consume_shortcut(&sc(Modifiers::COMMAND, Key::F))) {
             self.focus_search = true;
         }
+        if ctx.input_mut(|i| i.consume_shortcut(&sc(shift_cmd, Key::L))) {
+            self.toggle_theme();
+        }
         // A focused text field keeps Cmd/Ctrl+Z for its own text undo.
         if !ctx.text_edit_focused() {
             // Shift+Cmd+Z first: the plain Cmd+Z pattern ignores Shift.
@@ -1025,6 +1157,17 @@ impl LineageApp {
                 self.fit_requested = true;
             }
             ui.label(format!("{:.0}%", self.camera.zoom * 100.0));
+            let other = self.theme.toggled();
+            if ui
+                .button(format!("{} Theme", other.label()))
+                .on_hover_text(format!(
+                    "Switch to the {} theme (Shift+Ctrl/Cmd+L)",
+                    other.label().to_lowercase()
+                ))
+                .clicked()
+            {
+                self.toggle_theme();
+            }
             ui.separator();
 
             let resp = ui.add(
@@ -1180,7 +1323,7 @@ impl LineageApp {
         ui.add_space(4.0);
         if ui
             .add(egui::Button::new(
-                egui::RichText::new("Delete").color(Color32::from_rgb(200, 60, 60)),
+                egui::RichText::new("Delete").color(self.palette().danger),
             ))
             .clicked()
         {
@@ -1326,8 +1469,8 @@ impl LineageApp {
         let canvas = ui.available_rect_before_wrap();
         let resp = ui.allocate_rect(canvas, Sense::click_and_drag());
         let painter = ui.painter_at(canvas);
-        let visuals = ui.visuals().clone();
-        painter.rect_filled(canvas, 0.0, visuals.extreme_bg_color);
+        let pal = self.palette();
+        painter.rect_filled(canvas, 0.0, pal.canvas_bg);
 
         // --- camera requests
         if self.fit_requested && canvas.width() > 1.0 {
@@ -1342,6 +1485,9 @@ impl LineageApp {
             if let Some(r) = self.layout.rect(id) {
                 self.camera.center_on(r);
             }
+        }
+        if let Some(factor) = self.zoom_requested.take() {
+            self.camera.zoom_at(canvas, canvas.center(), factor);
         }
 
         // --- input: pan / zoom / select
@@ -1403,7 +1549,7 @@ impl LineageApp {
                 Align2::CENTER_CENTER,
                 "This tree is empty",
                 FontId::proportional(20.0),
-                visuals.weak_text_color(),
+                pal.weak_text,
             );
             let btn = Rect::from_center_size(canvas.center() + vec2(0.0, 20.0), vec2(160.0, 32.0));
             if ui.put(btn, egui::Button::new("Add first person")).clicked() {
@@ -1414,10 +1560,7 @@ impl LineageApp {
 
         let cam = self.camera;
         let z = cam.zoom;
-        let line = Stroke::new(
-            (1.5 * z).clamp(1.0, 3.0),
-            visuals.widgets.noninteractive.fg_stroke.color,
-        );
+        let line = Stroke::new((1.5 * z).clamp(1.0, 3.0), pal.connector);
         let to_s = |r: lineage_core::Rect| cam.rect_to_screen(canvas, r);
 
         // --- edges: partners
@@ -1488,25 +1631,25 @@ impl LineageApp {
             let selected = self.selected == Some(person.id);
             let is_hit = hits.contains(&person.id);
             let fill = if selected {
-                visuals.selection.bg_fill
+                pal.card_selected
             } else if hovered == Some(person.id) {
-                visuals.widgets.hovered.bg_fill
+                pal.card_hover
             } else {
-                visuals.widgets.inactive.bg_fill
+                pal.card_fill
             };
             let stroke = if selected {
-                Stroke::new(2.5, visuals.selection.stroke.color)
+                Stroke::new(2.5, pal.selection_stroke)
             } else if is_hit {
-                Stroke::new(2.0, Color32::from_rgb(230, 170, 40))
+                Stroke::new(2.0, pal.search_hit)
             } else {
-                Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color)
+                Stroke::new(1.0, pal.card_border)
             };
             painter.rect(r, radius, fill, stroke, StrokeKind::Inside);
             if z >= 0.25 {
                 let text_color = if selected {
-                    visuals.selection.stroke.color
+                    pal.selected_text
                 } else {
-                    visuals.text_color()
+                    pal.text
                 };
                 // Same lines and offsets as the image exports, fitted to
                 // the card with the widths egui actually draws.
@@ -1524,7 +1667,7 @@ impl LineageApp {
                         Align2::CENTER_CENTER,
                         line,
                         date_font.clone(),
-                        visuals.weak_text_color(),
+                        pal.weak_text,
                     );
                 }
             }
@@ -1640,6 +1783,7 @@ impl LineageApp {
             || self.error.is_some()
             || self.add_choice.is_some()
             || self.show_warnings
+            || self.show_about
     }
 
     fn has_warnings(&self) -> bool {
@@ -1730,8 +1874,41 @@ impl LineageApp {
         }
     }
 
+    fn about_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_about {
+            return;
+        }
+        let icon = self
+            .about_icon
+            .get_or_insert_with(|| {
+                let data = crate::icon::icon_data();
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [data.width as usize, data.height as usize],
+                    &data.rgba,
+                );
+                ctx.load_texture("lineage-icon", image, egui::TextureOptions::LINEAR)
+            })
+            .clone();
+        let modal = egui::Modal::new(egui::Id::unique("about")).show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Image::new(&icon).fit_to_exact_size(vec2(96.0, 96.0)));
+                ui.heading("Lineage");
+                ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                ui.label("A local-first desktop genealogy application.");
+                ui.weak("© Prtal Technologies");
+                ui.add_space(6.0);
+                ui.button("OK").clicked()
+            })
+            .inner
+        });
+        if modal.inner || modal.should_close() {
+            self.show_about = false;
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.warnings_panel(ctx);
+        self.about_dialog(ctx);
         self.add_choice_dialog(ctx);
         if let Some(id) = self.confirm_delete {
             let name = self
@@ -1821,12 +1998,28 @@ impl eframe::App for LineageApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame_ui(ui);
     }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(crate::theme::STORAGE_KEY, self.theme.key().to_owned());
+    }
+
+    /// Only the theme (and window geometry) persist, not egui widget state.
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
 }
 
 impl LineageApp {
     /// One UI frame (separate from [`eframe::App::ui`] so tests can drive it).
     fn frame_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        if self.theme_applied != Some(self.theme) {
+            self.theme.apply(&ctx);
+            self.theme_applied = Some(self.theme);
+        }
+        for action in self.poll_menu() {
+            self.dispatch(&ctx, action);
+        }
         if !self.modal_open() {
             self.handle_shortcuts(&ctx);
         }
@@ -1848,7 +2041,7 @@ impl LineageApp {
                         format!("⚠ {} import warning(s)…", self.import_warnings.len())
                     };
                     if ui
-                        .button(egui::RichText::new(label).color(Color32::from_rgb(230, 170, 40)))
+                        .button(egui::RichText::new(label).color(self.palette().warning))
                         .on_hover_text("Show the full, copyable list")
                         .clicked()
                     {
@@ -1879,6 +2072,7 @@ impl LineageApp {
 
         self.dialogs(&ctx);
         self.update_title(&ctx);
+        self.sync_menu(&ctx);
     }
 }
 
@@ -3179,6 +3373,178 @@ mod tests {
         press(&mut app, &ctx, Key::Delete, Modifiers::NONE);
         assert_eq!(app.confirm_delete, None);
         assert_eq!(app.selected, sel);
+    }
+
+    /// Runs one frame that dispatches `action` before the UI, as the native
+    /// menu does.
+    fn dispatch_frame(app: &mut LineageApp, ctx: &egui::Context, action: MenuAction) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            app.dispatch(ui.ctx(), action);
+            app.frame_ui(ui);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn theme_defaults_to_light_and_toggles_from_menu_and_shortcut() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.theme, Theme::Light);
+        assert!(!ctx.global_style().visuals.dark_mode);
+
+        dispatch_frame(&mut app, &ctx, MenuAction::ToggleTheme);
+        assert_eq!(app.theme, Theme::Dark);
+        assert_eq!(app.palette(), Theme::Dark.palette());
+        assert_eq!(app.status, "Dark theme");
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(ctx.global_style().visuals.dark_mode, "egui widgets follow");
+
+        press(
+            &mut app,
+            &ctx,
+            Key::L,
+            Modifiers::COMMAND | Modifiers::SHIFT,
+        );
+        assert_eq!(app.theme, Theme::Light);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(!ctx.global_style().visuals.dark_mode);
+    }
+
+    #[test]
+    fn menu_undo_redo_drive_history() {
+        let (mut app, _) = app_with_person();
+        let ctx = egui::Context::default();
+        dispatch_frame(&mut app, &ctx, MenuAction::Undo);
+        assert!(app.doc.is_empty());
+        dispatch_frame(&mut app, &ctx, MenuAction::Redo);
+        assert_eq!(app.doc.len(), 1);
+    }
+
+    #[test]
+    fn menu_undo_with_text_focus_is_left_to_the_text_field() {
+        let (mut app, id) = app_with_person();
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(
+            ctx.memory(|m| m.has_focus(TextField::Name.widget_id())),
+            "new person focuses the name field"
+        );
+        let before = app.doc.person(id).unwrap().data.name.clone();
+        run_frame(&mut app, &ctx, vec![egui::Event::Text("Ann".into())]);
+        assert_eq!(
+            app.doc.person(id).unwrap().data.name,
+            format!("{before}Ann")
+        );
+
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            app.dispatch(ui.ctx(), MenuAction::Undo);
+            let forwarded = ui.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(e, egui::Event::Key { key: Key::Z, pressed: true, modifiers, .. }
+                        if modifiers.command && !modifiers.shift)
+                })
+            });
+            assert!(forwarded, "Cmd+Z is handed to the focused field");
+            app.frame_ui(ui);
+        });
+        out.textures_delta.clear();
+        assert_eq!(app.doc.len(), 1, "History undo did not remove the person");
+        assert_eq!(
+            app.doc.person(id).unwrap().data.name,
+            before,
+            "the field's own text undo ran"
+        );
+    }
+
+    #[test]
+    fn menu_new_and_quit_respect_unsaved_changes() {
+        let (mut app, _) = app_with_person();
+        let ctx = egui::Context::default();
+        assert!(app.is_modified());
+        app.dispatch(&ctx, MenuAction::New);
+        assert_eq!(app.confirm_discard, Some(PendingAction::New));
+        assert_eq!(app.doc.len(), 1, "nothing discarded yet");
+        app.confirm_discard = None;
+
+        app.dispatch(&ctx, MenuAction::Quit);
+        assert_eq!(app.confirm_discard, Some(PendingAction::Quit));
+        assert!(!app.allow_close);
+        app.confirm_discard = None;
+
+        let mut clean = LineageApp::new(None);
+        clean.dispatch(&ctx, MenuAction::Quit);
+        assert_eq!(clean.confirm_discard, None);
+        assert!(clean.allow_close, "unmodified tree quits at once");
+
+        let mut clean = LineageApp::new(None);
+        clean.add_unconnected();
+        clean.history.mark_saved();
+        clean.dispatch(&ctx, MenuAction::New);
+        assert!(
+            clean.doc.is_empty(),
+            "saved tree is replaced without asking"
+        );
+    }
+
+    #[test]
+    fn menu_actions_are_ignored_while_a_modal_is_open() {
+        let (mut app, id) = app_with_person();
+        let ctx = egui::Context::default();
+        app.confirm_delete = Some(id);
+        for action in [
+            MenuAction::ToggleTheme,
+            MenuAction::Undo,
+            MenuAction::New,
+            MenuAction::About,
+        ] {
+            app.dispatch(&ctx, action);
+        }
+        assert_eq!(app.theme, Theme::Light);
+        assert_eq!(app.doc.len(), 1);
+        assert_eq!(app.confirm_discard, None);
+        assert!(!app.show_about);
+    }
+
+    #[test]
+    fn menu_zoom_and_fit_act_on_the_canvas() {
+        let mut d = TreeDocument::new();
+        let mom = d.add_person(PersonData::named("Mom")).unwrap();
+        d.add_child(mom, PersonData::named("Kid")).unwrap();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        let z = app.camera.zoom;
+
+        dispatch_frame(&mut app, &ctx, MenuAction::ZoomIn);
+        assert!((app.camera.zoom - z * KEY_ZOOM_STEP).abs() < 1e-4);
+        dispatch_frame(&mut app, &ctx, MenuAction::ZoomOut);
+        assert!((app.camera.zoom - z).abs() < 1e-4);
+        app.camera.zoom = 3.0;
+        dispatch_frame(&mut app, &ctx, MenuAction::FitAll);
+        assert!((app.camera.zoom - z).abs() < 1e-3, "Fit All refits");
+    }
+
+    #[test]
+    fn menu_about_opens_and_closes_dialog() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        dispatch_frame(&mut app, &ctx, MenuAction::About);
+        assert!(app.show_about);
+        assert!(app.modal_open(), "About pauses shortcuts like other modals");
+        assert!(app.about_icon.is_some(), "icon texture uploaded");
+        press(&mut app, &ctx, Key::Escape, Modifiers::NONE);
+        assert!(!app.show_about, "Escape closes it");
     }
 
     #[test]

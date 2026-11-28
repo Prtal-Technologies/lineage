@@ -6,6 +6,9 @@
 
 mod app;
 mod camera;
+mod icon;
+mod menu;
+mod theme;
 
 use std::path::PathBuf;
 
@@ -14,6 +17,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Lineage")
+            .with_app_id("lineage")
+            .with_icon(icon::icon_data())
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([640.0, 400.0]),
         ..Default::default()
@@ -21,6 +26,18 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Lineage",
         options,
-        Box::new(move |_cc| Ok(Box::new(app::LineageApp::new(initial)))),
+        Box::new(move |cc| {
+            let mut app = app::LineageApp::new(initial);
+            if let Some(theme) = cc
+                .storage
+                .and_then(|s| s.get_string(theme::STORAGE_KEY))
+                .and_then(|s| theme::Theme::from_key(&s))
+            {
+                app.set_theme(theme);
+            }
+            #[cfg(target_os = "macos")]
+            app.install_native_menu(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
     )
 }

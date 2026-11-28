@@ -1,7 +1,8 @@
 //! GEDCOM 5.5.1 / 7.0 import and export.
 //!
 //! Import understands the subset of GEDCOM that maps onto the Lineage
-//! model: `INDI` records (name, birth and death date and place, notes),
+//! model: `INDI` records (name with its `NPFX` / `GIVN` / `SPFX` / `SURN` /
+//! `NSFX` pieces, birth and death date and place, notes),
 //! `FAM` records (`HUSB`/`WIFE` partners, marriage date and place, `CHIL`
 //! children) and shared `NOTE` / `SNOTE` records. Everything else is skipped and reported as a
 //! non-fatal [`GedcomWarning`]. Data that would violate a
@@ -18,6 +19,12 @@
 //! normalised standard form plus a `_FULLNAME` / `_FULLDATE` /
 //! `_FULLPLACE` extension holding the exact text; [`export_gedcom_report`] lists each such value, since other
 //! programs will only see the normalised form.
+//!
+//! Structured name parts ([`crate::NameParts`]) are exported as `NAME`
+//! pieces beside a `NAME` value built from them ("Dr. Jan /van der Berg/
+//! Jr.") only when a person has an explicit override, so the pieces of
+//! other programs' files survive a round trip. Without an override the
+//! `NAME` value is built from the parts parsed from the display name.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -29,6 +36,7 @@ use thiserror::Error;
 
 use crate::file::write_atomic;
 use crate::model::{MarriageData, PersonData, PersonId, TreeDocument, TreeError};
+use crate::names::{complete_gedcom_parts, NamePart, NameParts};
 
 /// Conventional GEDCOM file extension (without the dot).
 pub const GEDCOM_EXTENSION: &str = "ged";
@@ -118,8 +126,8 @@ pub enum GedcomWarning {
     ExtraValue { line: usize, path: String },
     /// A relationship that was dropped because Lineage cannot hold it.
     SkippedLink { line: usize, reason: String },
-    /// A value Lineage read but could not keep, e.g. a name prefix that is
-    /// not part of the `NAME` text, or a `DATE.PHRASE` next to a date value.
+    /// A value Lineage read but could not keep, e.g. a `DATE.PHRASE` next
+    /// to a date value.
     DiscardedValue {
         line: usize,
         path: String,
@@ -575,6 +583,62 @@ impl Importer {
         }
     }
 
+    /// Reads a `NAME` structure: the display name (the exact
+    /// [`FULL_NAME_TAG`] text if present, else the `NAME` value without its
+    /// slashes, else the pieces joined) and the `NPFX` / `GIVN` / `SPFX` /
+    /// `SURN` / `NSFX` pieces as structured name parts, any piece not
+    /// supplied being taken from the `NAME` value.
+    fn read_name(&mut self, node: &Node) -> (String, NameParts) {
+        let mut parts = NameParts::default();
+        let mut seen: Vec<NamePart> = Vec::new();
+        let mut full = None;
+        for gc in &node.children {
+            if let Some(part) = NamePart::from_gedcom_tag(&gc.tag) {
+                let path = format!("INDI.NAME.{}", gc.tag);
+                for ggc in &gc.children {
+                    self.skip(&path, ggc);
+                }
+                if seen.contains(&part) {
+                    self.warnings.push(GedcomWarning::ExtraValue {
+                        line: gc.line,
+                        path,
+                    });
+                    continue;
+                }
+                seen.push(part);
+                *parts.get_mut(part) = gc.text.clone();
+                continue;
+            }
+            match gc.tag.as_str() {
+                FULL_NAME_TAG if full.is_some() => self.warnings.push(GedcomWarning::ExtraValue {
+                    line: gc.line,
+                    path: format!("INDI.NAME.{FULL_NAME_TAG}"),
+                }),
+                FULL_NAME_TAG => full = Some(gc),
+                _ => self.skip("INDI.NAME", gc),
+            }
+        }
+        // Pieces not supplied are completed from the NAME value, so a
+        // partial structure still has its given names and surname.
+        let parts = if parts.is_empty() {
+            NameParts::default()
+        } else {
+            complete_gedcom_parts(&node.text, &parts)
+        };
+        let name = match full {
+            Some(f) => self.read_extension(f, "INDI.NAME"),
+            None => {
+                let name = clean_name(&node.text);
+                if name.is_empty() {
+                    parts.display()
+                } else {
+                    name
+                }
+            }
+        };
+        (name, parts)
+    }
+
     fn read_indi(
         &mut self,
         indi: &Node,
@@ -595,52 +659,9 @@ impl Importer {
                         continue;
                     }
                     name_seen = true;
-                    data.name = clean_name(&c.text);
-                    // Name pieces, ranked in their conventional order.
-                    let mut parts: Vec<(usize, &Node)> = Vec::new();
-                    let mut full = None;
-                    for gc in &c.children {
-                        match gc.tag.as_str() {
-                            "NPFX" => parts.push((0, gc)),
-                            "GIVN" => parts.push((1, gc)),
-                            "SPFX" => parts.push((2, gc)),
-                            "SURN" => parts.push((3, gc)),
-                            "NSFX" => parts.push((4, gc)),
-                            FULL_NAME_TAG if full.is_some() => {
-                                self.warnings.push(GedcomWarning::ExtraValue {
-                                    line: gc.line,
-                                    path: format!("INDI.NAME.{FULL_NAME_TAG}"),
-                                })
-                            }
-                            FULL_NAME_TAG => full = Some(gc),
-                            _ => self.skip("INDI.NAME", gc),
-                        }
-                    }
-                    parts.sort_by_key(|(rank, _)| *rank);
-                    if let Some(f) = full {
-                        data.name = self.read_extension(f, "INDI.NAME");
-                    } else if data.name.is_empty() {
-                        let joined: Vec<&str> =
-                            parts.iter().map(|(_, n)| n.text.as_str()).collect();
-                        data.name = clean_name(&joined.join(" "));
-                    } else {
-                        // Pieces spelled out in the NAME text as whole words
-                        // are duplicates; any others are lost, so say so.
-                        let name_tokens = name_tokens_of(&data.name);
-                        for (_, piece) in &parts {
-                            let text = clean_name(&piece.text);
-                            let piece_tokens = name_tokens_of(&text);
-                            if !piece_tokens.is_empty()
-                                && !contains_run(&name_tokens, &piece_tokens)
-                            {
-                                self.warnings.push(GedcomWarning::DiscardedValue {
-                                    line: piece.line,
-                                    path: format!("INDI.NAME.{}", piece.tag),
-                                    value: text,
-                                });
-                            }
-                        }
-                    }
+                    let (name, parts) = self.read_name(c);
+                    data.name = name;
+                    data.name_parts = parts;
                 }
                 "BIRT" | "DEAT" => {
                     let seen = if c.tag == "BIRT" {
@@ -726,20 +747,6 @@ struct Family {
     /// People naming this family in `FAMS` / `FAMC` (resolved ids).
     fams_members: Vec<(PersonId, usize)>,
     famc_members: Vec<(PersonId, usize)>,
-}
-
-/// Case-folded words of a name; commas (GEDCOM's list separator in name
-/// pieces) separate words too.
-fn name_tokens_of(s: &str) -> Vec<String> {
-    s.split(|c: char| c.is_whitespace() || c == ',' || c == '/')
-        .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
-        .collect()
-}
-
-/// Whether `needle` occurs as a contiguous run of whole words in `hay`.
-fn contains_run(hay: &[String], needle: &[String]) -> bool {
-    needle.len() <= hay.len() && hay.windows(needle.len()).any(|w| w == needle)
 }
 
 /// Escapes text for the exact-value extension tags: `\` → `\\` and a
@@ -1320,19 +1327,6 @@ fn is_gedcom_date(s: &str) -> bool {
     crate::dates::is_gedcom_date(s)
 }
 
-/// GEDCOM `NAME` value: the last word is marked as the surname.
-fn gedcom_name(name: &str) -> String {
-    let words: Vec<&str> = name
-        .split(|c: char| c.is_whitespace() || c == '/')
-        .filter(|w| !w.is_empty())
-        .collect();
-    match words.split_last() {
-        None => String::new(),
-        Some((only, [])) => (*only).to_owned(),
-        Some((last, given)) => format!("{} /{last}/", given.join(" ")),
-    }
-}
-
 /// Serialises `doc` as UTF-8 GEDCOM 5.5.1.
 pub fn export_gedcom(doc: &TreeDocument) -> String {
     export_gedcom_as(doc, GedcomVersion::V551)
@@ -1404,21 +1398,45 @@ pub fn export_gedcom_report(doc: &TreeDocument, version: GedcomVersion) -> Gedco
     for p in doc.people() {
         w.line(0, Some(&format!("@I{}@", p.id.0)), "INDI", "");
         let raw_name = &p.data.name;
-        let name = gedcom_name(raw_name);
-        let read_back = clean_name(&name);
-        let exact_name = raw_name.trim().is_empty() || read_back == *raw_name;
-        if !name.is_empty() || !exact_name {
+        let blank = raw_name.trim().is_empty();
+        let has_parts = p.data.has_name_override();
+        let parts = p.data.structured_name().normalized();
+        let name = parts.gedcom_value();
+        // The name an importer reads back without the exact extension.
+        let read_back = match clean_name(&name) {
+            n if n.is_empty() && has_parts => parts.display(),
+            n => n,
+        };
+        let want = if blank { "" } else { raw_name.as_str() };
+        let exact_name = read_back == want;
+        if !name.is_empty() || !exact_name || has_parts {
             w.text(1, "NAME", &name);
         }
-        if !raw_name.is_empty() && raw_name.trim().is_empty() {
+        if !raw_name.is_empty() && blank {
             lossy.push(format!("{} name is only whitespace and is left out", p.id));
         }
         if !exact_name {
-            w.extension(2, FULL_NAME_TAG, raw_name);
-            lossy.push(format!(
-                "{} name {:?} is written as {:?} for other programs",
-                p.id, raw_name, read_back
-            ));
+            w.extension(2, FULL_NAME_TAG, want);
+            if !blank {
+                lossy.push(format!(
+                    "{} name {:?} is written as {:?} for other programs",
+                    p.id, raw_name, read_back
+                ));
+            }
+        }
+        if has_parts {
+            for part in NamePart::ALL {
+                let value = parts.get(part);
+                if !value.is_empty() {
+                    w.text(2, part.gedcom_tag(), value);
+                }
+            }
+            if parts != p.data.name_parts {
+                lossy.push(format!(
+                    "{} name parts are written with whitespace tidied",
+                    p.id
+                ));
+            }
         }
         for (tag, label, date, place) in [
             ("BIRT", "birth", &p.data.birth, &p.data.birth_place),
@@ -2020,34 +2038,400 @@ mod tests {
         )));
     }
 
+    fn np(prefix: &str, given: &str, spfx: &str, surname: &str, suffix: &str) -> NameParts {
+        NameParts {
+            prefix: prefix.into(),
+            given: given.into(),
+            surname_prefix: spfx.into(),
+            surname: surname.into(),
+            suffix: suffix.into(),
+        }
+    }
+
     #[test]
-    fn name_pieces_are_kept_or_reported() {
+    fn name_pieces_are_imported_as_structured_parts() {
         let ged = format!(
             "{HEAD551}0 @A@ INDI\n1 NAME John /Smith/\n2 NPFX Dr.\n2 GIVN John\n2 SURN Smith\n2 NSFX Jr.\n\
              0 @B@ INDI\n1 NAME Dr. Ann /Lee/ III\n2 NPFX Dr.\n2 NSFX III\n\
-             0 @C@ INDI\n1 NAME\n2 NSFX Sr.\n2 SURN Doe\n2 GIVN Jo\n2 NPFX Rev.\n0 TRLR\n"
+             0 @C@ INDI\n1 NAME\n2 NSFX Sr.\n2 SURN Doe\n2 GIVN  Jo \n2 NPFX Rev.\n\
+             0 @D@ INDI\n1 NAME Jan /van der Berg/\n0 TRLR\n"
         );
         let r = import(&ged);
+        assert_eq!(r.warnings, vec![]);
         assert_eq!(
             names(&r.document),
-            ["John Smith", "Dr. Ann Lee III", "Rev. Jo Doe Sr."]
+            [
+                "John Smith",
+                "Dr. Ann Lee III",
+                "Rev. Jo Doe Sr.",
+                "Jan van der Berg"
+            ]
         );
+        let parts: Vec<NameParts> = r
+            .document
+            .people()
+            .map(|p| p.data.name_parts.clone())
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                np("Dr.", "John", "", "Smith", "Jr."),
+                np("Dr.", "Ann", "", "Lee", "III"),
+                np("Rev.", "Jo", "", "Doe", "Sr."),
+                NameParts::default(),
+            ]
+        );
+        // Without pieces the parts are still derived from the name.
+        let d = r.document.person(PersonId(4)).unwrap();
+        assert!(!d.data.has_name_override());
+        assert_eq!(
+            d.data.structured_name(),
+            np("", "Jan", "van der", "Berg", "")
+        );
+    }
+
+    #[test]
+    fn partial_name_pieces_import_edit_and_export_551_and_70() {
+        for (head, version) in [(HEAD551, GedcomVersion::V551), (HEAD70, GedcomVersion::V70)] {
+            let ged = format!(
+                "{head}0 @I1@ INDI\n1 NAME John /Smith/\n2 NPFX Dr.\n\
+                 0 @I2@ INDI\n1 NAME Jan /van der Berg/ Jr.\n2 SURN Berg\n\
+                 0 @I3@ INDI\n1 NAME Mary Ann /Lee/\n2 GIVN Mary Ann\n2 NSFX PhD\n0 TRLR\n"
+            );
+            // Import: the missing parts come from the NAME value.
+            let r = import(&ged);
+            assert_eq!(r.warnings, vec![], "{version:?}");
+            assert_eq!(
+                names(&r.document),
+                ["John Smith", "Jan van der Berg Jr.", "Mary Ann Lee"]
+            );
+            let parts: Vec<NameParts> = r
+                .document
+                .people()
+                .map(|p| p.data.name_parts.clone())
+                .collect();
+            assert_eq!(
+                parts,
+                [
+                    np("Dr.", "John", "", "Smith", ""),
+                    np("", "Jan", "van der", "Berg", "Jr."),
+                    np("", "Mary Ann", "", "Lee", "PhD"),
+                ],
+                "{version:?}"
+            );
+
+            // Unchanged export writes complete NAME values and pieces and
+            // reads back identically.
+            let text = export_gedcom_as(&r.document, version);
+            assert!(
+                text.contains(
+                    "1 NAME Dr. John /Smith/\n2 _FULLNAME John Smith\n2 NPFX Dr.\n2 GIVN John\n\
+                 2 SURN Smith\n"
+                ),
+                "{text}"
+            );
+            assert!(
+                text.contains(
+                    "1 NAME Jan /van der Berg/ Jr.\n2 GIVN Jan\n2 SPFX van der\n2 SURN Berg\n\
+                 2 NSFX Jr.\n"
+                ),
+                "{text}"
+            );
+            assert_eq!(import(&text).document, r.document, "{version:?}");
+
+            // Editing one part keeps the others and the rest of the name.
+            let mut d = r.document.clone();
+            d.person_data_mut(PersonId(1))
+                .unwrap()
+                .set_name_part(NamePart::Prefix, "Prof.");
+            let p = d.person(PersonId(1)).unwrap();
+            assert_eq!(p.data.name, "Prof. John Smith");
+            assert!(p.data.name_parts_match_name());
+            let text = export_gedcom_as(&d, version);
+            assert!(
+                text.contains(
+                    "1 NAME Prof. John /Smith/\n2 NPFX Prof.\n2 GIVN John\n2 SURN Smith\n"
+                ),
+                "{text}"
+            );
+            let back = import(&text);
+            assert_eq!(back.warnings, vec![]);
+            assert_eq!(back.document, d, "{version:?}");
+        }
+    }
+
+    /// Imports `ged`, checks the parts, re-exports unchanged and after
+    /// `edit`, checking each export reads back identically.
+    fn check_name_cycle(
+        version: GedcomVersion,
+        ged: &str,
+        want_name: &str,
+        want_parts: NameParts,
+        unchanged_export: &str,
+        // The part edited, its new value, and the name and export text
+        // expected afterwards.
+        edit: (NamePart, &str, &str, &str),
+    ) -> String {
+        let (part, value, edited_name, edited_export) = edit;
+        let r = import(ged);
+        assert_eq!(r.warnings, vec![], "{version:?}");
+        let p = r.document.person(PersonId(1)).unwrap();
+        assert_eq!(p.data.name, want_name, "{version:?}");
+        assert_eq!(p.data.name_parts, want_parts, "{version:?}");
+        let text = export_gedcom_as(&r.document, version);
+        assert!(text.contains(unchanged_export), "{version:?}\n{text}");
+        assert_eq!(import(&text).document, r.document, "{version:?}");
+        let mut d = r.document.clone();
+        d.person_data_mut(PersonId(1))
+            .unwrap()
+            .set_name_part(part, value);
+        assert_eq!(d.person(PersonId(1)).unwrap().data.name, edited_name);
+        let text = export_gedcom_as(&d, version);
+        assert!(text.contains(edited_export), "{version:?}\n{text}");
+        let back = import(&text);
+        assert_eq!(back.warnings, vec![]);
+        assert_eq!(back.document, d, "{version:?}");
+        text
+    }
+
+    #[test]
+    fn repeated_name_words_match_only_their_own_role_551_and_70() {
+        for (head, version) in [(HEAD551, GedcomVersion::V551), (HEAD70, GedcomVersion::V70)] {
+            check_name_cycle(
+                version,
+                &format!("{head}0 @I1@ INDI\n1 NAME John /John/\n2 SURN John\n0 TRLR\n"),
+                "John John",
+                np("", "John", "", "John", ""),
+                "1 NAME John /John/\n2 GIVN John\n2 SURN John\n0 ",
+                (
+                    NamePart::Given,
+                    "Johann",
+                    "Johann John",
+                    "1 NAME Johann /John/\n2 GIVN Johann\n2 SURN John\n0 ",
+                ),
+            );
+            check_name_cycle(
+                version,
+                &format!(
+                    "{head}0 @I1@ INDI\n1 NAME Jr. /Jr./ Jr.\n2 NSFX Jr.\n2 GIVN Jr.\n0 TRLR\n"
+                ),
+                "Jr. Jr. Jr.",
+                np("", "Jr.", "", "Jr.", "Jr."),
+                "1 NAME Jr. /Jr./ Jr.\n2 GIVN Jr.\n2 SURN Jr.\n2 NSFX Jr.\n0 ",
+                (
+                    NamePart::Surname,
+                    "Junior",
+                    "Jr. Junior Jr.",
+                    "1 NAME Jr. /Junior/ Jr.\n2 GIVN Jr.\n2 SURN Junior\n2 NSFX Jr.\n0 ",
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn slashless_repeated_name_words_match_their_own_role_551_and_70() {
+        for (head, version) in [(HEAD551, GedcomVersion::V551), (HEAD70, GedcomVersion::V70)] {
+            check_name_cycle(
+                version,
+                &format!("{head}0 @I1@ INDI\n1 NAME John John\n2 SURN John\n0 TRLR\n"),
+                "John John",
+                np("", "John", "", "John", ""),
+                "1 NAME John /John/\n2 GIVN John\n2 SURN John\n0 ",
+                (
+                    NamePart::Given,
+                    "Johann",
+                    "Johann John",
+                    "1 NAME Johann /John/\n2 GIVN Johann\n2 SURN John\n0 ",
+                ),
+            );
+            check_name_cycle(
+                version,
+                &format!("{head}0 @I1@ INDI\n1 NAME John John\n2 GIVN John\n0 TRLR\n"),
+                "John John",
+                np("", "John", "", "John", ""),
+                "1 NAME John /John/\n2 GIVN John\n2 SURN John\n0 ",
+                (
+                    NamePart::Suffix,
+                    "Sr.",
+                    "John John Sr.",
+                    "1 NAME John /John/ Sr.\n2 GIVN John\n2 SURN John\n2 NSFX Sr.\n0 ",
+                ),
+            );
+            check_name_cycle(
+                version,
+                &format!(
+                    "{head}0 @I1@ INDI\n1 NAME John John Jr.\n2 SURN John\n2 NSFX Jr.\n0 TRLR\n"
+                ),
+                "John John Jr.",
+                np("", "John", "", "John", "Jr."),
+                "1 NAME John /John/ Jr.\n2 GIVN John\n2 SURN John\n2 NSFX Jr.\n0 ",
+                (
+                    NamePart::Surname,
+                    "Johnson",
+                    "John Johnson Jr.",
+                    "1 NAME John /Johnson/ Jr.\n2 GIVN John\n2 SURN Johnson\n2 NSFX Jr.\n0 ",
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn conflicting_name_pieces_replace_rather_than_reclassify_551_and_70() {
+        for (head, version) in [(HEAD551, GedcomVersion::V551), (HEAD70, GedcomVersion::V70)] {
+            let text = check_name_cycle(
+                version,
+                &format!("{head}0 @I1@ INDI\n1 NAME John /Smith/\n2 GIVN Jack\n0 TRLR\n"),
+                // The NAME text stays the display name; GIVN wins in the parts.
+                "John Smith",
+                np("", "Jack", "", "Smith", ""),
+                "1 NAME Jack /Smith/\n2 _FULLNAME John Smith\n2 GIVN Jack\n2 SURN Smith\n0 ",
+                (
+                    NamePart::Suffix,
+                    "Jr.",
+                    "Jack Smith Jr.",
+                    "1 NAME Jack /Smith/ Jr.\n2 GIVN Jack\n2 SURN Smith\n2 NSFX Jr.\n0 ",
+                ),
+            );
+            assert!(!text.contains("John"), "replaced given name is gone");
+            check_name_cycle(
+                version,
+                &format!(
+                    "{head}0 @I1@ INDI\n1 NAME Dr. John /de Smith/ Sr.\n2 NPFX Prof.\n\
+                     2 SPFX van\n2 NSFX Jr.\n0 TRLR\n"
+                ),
+                "Dr. John de Smith Sr.",
+                np("Prof.", "John", "van", "Smith", "Jr."),
+                "1 NAME Prof. John /van Smith/ Jr.\n2 _FULLNAME Dr. John de Smith Sr.\n\
+                 2 NPFX Prof.\n2 GIVN John\n2 SPFX van\n2 SURN Smith\n2 NSFX Jr.\n0 ",
+                (
+                    NamePart::Given,
+                    "Johan",
+                    "Prof. Johan van Smith Jr.",
+                    "1 NAME Prof. Johan /van Smith/ Jr.\n2 NPFX Prof.\n2 GIVN Johan\n",
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_or_nested_name_pieces_are_reported() {
+        let ged = format!(
+            "{HEAD70}0 @I1@ INDI\n1 NAME Ann /Lee/\n2 GIVN Ann\n2 GIVN Anne\n2 SURN Lee\n3 TRAN x\n\
+             2 TYPE BIRTH\n0 TRLR\n"
+        );
+        let r = import(&ged);
+        let p = r.document.person(PersonId(1)).unwrap();
+        assert_eq!(p.data.name_parts, np("", "Ann", "", "Lee", ""));
         assert_eq!(
             r.warnings,
             vec![
-                GedcomWarning::DiscardedValue {
+                GedcomWarning::ExtraValue {
                     line: 7,
-                    path: "INDI.NAME.NPFX".into(),
-                    value: "Dr.".into()
+                    path: "INDI.NAME.GIVN".into()
                 },
-                GedcomWarning::DiscardedValue {
+                GedcomWarning::UnsupportedTag {
+                    path: "INDI.NAME.SURN.TRAN".into(),
+                    line: 9,
+                    count: 1
+                },
+                GedcomWarning::UnsupportedTag {
+                    path: "INDI.NAME.TYPE".into(),
                     line: 10,
-                    path: "INDI.NAME.NSFX".into(),
-                    value: "Jr.".into()
+                    count: 1
                 },
             ]
         );
-        assert!(r.warnings[0].to_string().contains("discarded"));
+    }
+
+    fn structured() -> TreeDocument {
+        let mut d = TreeDocument::new();
+        let people = [
+            (
+                "Dr. Jan van der Berg Jr.",
+                np("Dr.", "Jan", "van der", "Berg", "Jr."),
+            ),
+            // Comma-inverted display name with explicit parts.
+            ("Smith, Mary Ann", np("", "Mary Ann", "", "Smith", "")),
+            // Multi-word surname the parser alone would split differently.
+            ("Ana Cruz Garcia", np("", "Ana", "", "Cruz Garcia", "")),
+            // Parts and a name that disagree (name edited by hand).
+            ("Johnny Smith", np("", "John", "", "Smith", "")),
+            // Parts without a display name.
+            ("", np("", "Lone", "", "", "")),
+            // A slash inside a piece.
+            ("AC/DC Band", np("", "AC/DC", "", "Band", "")),
+            ("Prof., Dr. Ann Lee", np("Prof., Dr.", "Ann", "", "Lee", "")),
+        ];
+        for (name, parts) in people {
+            d.add_person(PersonData {
+                name: name.into(),
+                name_parts: parts,
+                ..PersonData::default()
+            })
+            .unwrap();
+        }
+        // No override: no pieces are written.
+        d.add_person(PersonData::named("Smith, John")).unwrap();
+        d.add_person(PersonData::named("Ludwig van Beethoven"))
+            .unwrap();
+        d
+    }
+
+    #[test]
+    fn structured_names_round_trip_551_and_70() {
+        let d = structured();
+        for version in [GedcomVersion::V551, GedcomVersion::V70] {
+            let export = export_gedcom_report(&d, version);
+            let r = import(&export.text);
+            assert_eq!(r.warnings, vec![], "{version:?}");
+            assert_eq!(r.document, d, "{version:?}");
+            assert_eq!(export_gedcom_as(&r.document, version), export.text);
+            let lossy = export.lossy.join("\n");
+            assert!(lossy.contains("\"Smith, Mary Ann\""), "{lossy}");
+            assert!(lossy.contains("\"Smith, John\""), "{lossy}");
+            assert!(!lossy.contains("Berg"), "{lossy}");
+            assert!(!lossy.contains("Beethoven"), "{lossy}");
+        }
+        let ged = export_gedcom(&d);
+        assert!(ged.contains(
+            "1 NAME Dr. Jan /van der Berg/ Jr.\n2 NPFX Dr.\n2 GIVN Jan\n2 SPFX van der\n\
+             2 SURN Berg\n2 NSFX Jr.\n"
+        ));
+        assert!(ged.contains(
+            "1 NAME Mary Ann /Smith/\n2 _FULLNAME Smith, Mary Ann\n2 GIVN Mary Ann\n2 SURN Smith\n"
+        ));
+        assert!(ged.contains("1 NAME Ana /Cruz Garcia/\n2 GIVN Ana\n2 SURN Cruz Garcia\n"));
+        assert!(ged.contains("1 NAME John /Smith/\n2 _FULLNAME Johnny Smith\n2 GIVN John\n"));
+        assert!(ged.contains("1 NAME Lone\n2 _FULLNAME\n2 GIVN Lone\n"));
+        assert!(ged.contains("1 NAME AC DC /Band/\n2 _FULLNAME AC/DC Band\n2 GIVN AC/DC\n"));
+        assert!(ged.contains("1 NAME Prof., Dr. Ann /Lee/\n2 NPFX Prof., Dr.\n"));
+        assert!(ged.contains("1 NAME John /Smith/\n2 _FULLNAME Smith, John\n0 "));
+        assert!(ged.contains("1 NAME Ludwig /van Beethoven/\n0 "));
+        assert_eq!(ged.matches("GIVN").count(), 7, "pieces only for overrides");
+    }
+
+    #[test]
+    fn untidy_name_parts_are_tidied_and_reported() {
+        let mut d = TreeDocument::new();
+        d.add_person(PersonData {
+            name: "Jan Berg".into(),
+            name_parts: np("", " Jan\n", "", "Berg  ", "   "),
+            ..PersonData::default()
+        })
+        .unwrap();
+        let export = export_gedcom_report(&d, GedcomVersion::V551);
+        assert!(export
+            .text
+            .contains("1 NAME Jan /Berg/\n2 GIVN Jan\n2 SURN Berg\n0 "));
+        assert_eq!(
+            export.lossy,
+            ["#1 name parts are written with whitespace tidied"]
+        );
+        let r = import(&export.text);
+        assert_eq!(
+            r.document.person(PersonId(1)).unwrap().data.name_parts,
+            np("", "Jan", "", "Berg", "")
+        );
     }
 
     #[test]
@@ -2091,32 +2475,6 @@ mod tests {
         // FORM's own children are covered by the GEDC.FORM entry being
         // accepted; Lineage's own header produces no warnings at all.
         assert_eq!(import(&export_gedcom(&sample())).warnings, vec![]);
-    }
-
-    #[test]
-    fn name_pieces_must_match_whole_words() {
-        let ged = format!(
-            "{HEAD551}0 @A@ INDI\n1 NAME Andrew /Smith/\n2 NPFX Drew\n2 NSFX smith\n\
-             0 @B@ INDI\n1 NAME Prof. Dr. Ann /Lee/\n2 NPFX Prof., Dr.\n2 NSFX Ann Lee\n\
-             0 @C@ INDI\n1 NAME Ann /Lee/\n2 NPFX Dr. Ann\n0 TRLR\n"
-        );
-        let r = import(&ged);
-        assert_eq!(
-            r.warnings,
-            vec![
-                GedcomWarning::DiscardedValue {
-                    line: 7,
-                    path: "INDI.NAME.NPFX".into(),
-                    value: "Drew".into()
-                },
-                GedcomWarning::DiscardedValue {
-                    line: 15,
-                    path: "INDI.NAME.NPFX".into(),
-                    value: "Dr. Ann".into()
-                },
-            ],
-            "case-insensitive whole-word runs count as present"
-        );
     }
 
     #[test]
@@ -2613,10 +2971,13 @@ mod tests {
     }
 
     #[test]
-    fn gedcom_name_marks_last_word_as_surname() {
-        assert_eq!(gedcom_name("Ada Lovelace"), "Ada /Lovelace/");
-        assert_eq!(gedcom_name("Cher"), "Cher");
-        assert_eq!(gedcom_name("  "), "");
-        assert_eq!(gedcom_name("AC/DC band"), "AC DC /band/");
+    fn gedcom_name_marks_the_parsed_surname() {
+        let g = |n: &str| crate::names::parse_name(n).gedcom_value();
+        assert_eq!(g("Ada Lovelace"), "Ada /Lovelace/");
+        assert_eq!(g("Cher"), "Cher");
+        assert_eq!(g("  "), "");
+        assert_eq!(g("AC/DC band"), "AC DC /band/");
+        assert_eq!(g("Dr. Ann Lee III"), "Dr. Ann /Lee/ III");
+        assert_eq!(g("Jan van der Berg"), "Jan /van der Berg/");
     }
 }

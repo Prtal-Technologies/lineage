@@ -9,8 +9,9 @@ use eframe::egui::{
 };
 use lineage_core::{
     card, normalize_date, normalize_place, suggest_dates, suggest_places, CardText, ExportFormat,
-    GedcomImportResult, History, MarriageData, PersonData, PersonId, PlaceSource, Restored,
-    TreeDocument, TreeLayout, TreeLayoutEngine, FILE_EXTENSION, GEDCOM_EXTENSION, MAX_PARENTS,
+    GedcomImportResult, History, MarriageData, NamePart, PersonData, PersonId, PlaceSource,
+    Restored, TreeDocument, TreeLayout, TreeLayoutEngine, FILE_EXTENSION, GEDCOM_EXTENSION,
+    MAX_PARENTS,
 };
 
 use crate::camera::Camera;
@@ -87,19 +88,26 @@ enum TextField {
     Death,
     DeathPlace,
     Notes,
+    /// One structured part of the name (an override of the parsed parts).
+    NamePart(NamePart),
     MarriageDate(PersonId),
     MarriagePlace(PersonId),
 }
 
 impl TextField {
     /// Fields of the person themself (not of a partnership).
-    const PERSON: [TextField; 6] = [
+    const PERSON: [TextField; 11] = [
         TextField::Name,
         TextField::Birth,
         TextField::BirthPlace,
         TextField::Death,
         TextField::DeathPlace,
         TextField::Notes,
+        TextField::NamePart(NamePart::Prefix),
+        TextField::NamePart(NamePart::Given),
+        TextField::NamePart(NamePart::SurnamePrefix),
+        TextField::NamePart(NamePart::Surname),
+        TextField::NamePart(NamePart::Suffix),
     ];
 
     /// Stable widget id, so its egui text-undo state can be reset.
@@ -194,6 +202,8 @@ pub struct LineageApp {
     fit_requested: bool,
     center_requested: Option<PersonId>,
     focus_name: bool,
+    /// Whether the inspector's "Name parts" section is expanded.
+    name_parts_open: bool,
     focus_search: bool,
     /// Person to scroll into view without changing zoom.
     reveal_requested: Option<PersonId>,
@@ -263,6 +273,7 @@ impl LineageApp {
             fit_requested: true,
             center_requested: None,
             focus_name: false,
+            name_parts_open: false,
             focus_search: false,
             reveal_requested: None,
             search: String::new(),
@@ -1398,6 +1409,27 @@ impl LineageApp {
         });
     }
 
+    /// Applies a "Name parts" button as its own undo step.
+    fn apply_name_action(&mut self, id: PersonId, action: NameAction) {
+        let r = self.mutate(|d| {
+            let data = d
+                .person_data_mut(id)
+                .ok_or(lineage_core::TreeError::UnknownPerson(id))?;
+            match action {
+                NameAction::ResetParts => data.clear_name_override(),
+                NameAction::NameFromParts => data.name = data.name_parts.display(),
+            }
+            Ok::<_, lineage_core::TreeError>(())
+        });
+        if r.is_ok() {
+            self.history.drop_last_if_unchanged(&self.doc);
+            // Not typing: the part fields show new text.
+            self.text_undo_epoch += 1;
+            self.revision += 1;
+            self.refresh_search();
+        }
+    }
+
     fn inspector(&mut self, ui: &mut egui::Ui) {
         ui.heading("Inspector");
         ui.separator();
@@ -1458,6 +1490,16 @@ impl LineageApp {
                     track(&r, TextField::DeathPlace);
                     ui.end_row();
                 });
+            let mut name_action = None;
+            let header = egui::CollapsingHeader::new("Name parts")
+                .id_salt("name_parts")
+                .open(Some(self.name_parts_open))
+                .show(ui, |ui| {
+                    name_action = name_parts_fields(ui, &mut data, &mut track);
+                });
+            if header.header_response.clicked() {
+                self.name_parts_open = !self.name_parts_open;
+            }
             ui.label("Notes");
             let r = ui.add(
                 egui::TextEdit::multiline(&mut data.notes)
@@ -1468,6 +1510,8 @@ impl LineageApp {
             track(&r, TextField::Notes);
             if let Some(field) = edited {
                 self.edit_text(id, field, data);
+            } else if let Some(action) = name_action {
+                self.apply_name_action(id, action);
             }
         }
 
@@ -2253,6 +2297,76 @@ impl LineageApp {
 }
 
 /// Whether `path` names a GEDCOM file, by its extension (any case).
+/// A button of the inspector's "Name parts" section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NameAction {
+    /// Drop the override so the parts follow the name again.
+    ResetParts,
+    /// Rewrite the name from the overriding parts.
+    NameFromParts,
+}
+
+/// The "Name parts" section: one field per structured part, showing the
+/// override if there is one and else the parts parsed from the name.
+/// Typing in a part makes the parts an override and rebuilds the name from
+/// them (in that field's typing session). Returns a clicked button.
+fn name_parts_fields(
+    ui: &mut egui::Ui,
+    data: &mut PersonData,
+    track: &mut impl FnMut(&egui::Response, TextField),
+) -> Option<NameAction> {
+    let mut parts = data.structured_name();
+    let mut action = None;
+    egui::Grid::new("name_part_fields")
+        .num_columns(2)
+        .spacing([8.0, 4.0])
+        .show(ui, |ui| {
+            for part in NamePart::ALL {
+                let field = TextField::NamePart(part);
+                ui.label(part.label())
+                    .on_hover_text(format!("GEDCOM {}", part.gedcom_tag()));
+                let r = ui.add(
+                    egui::TextEdit::singleline(parts.get_mut(part))
+                        .id(field.widget_id())
+                        .desired_width(f32::INFINITY),
+                );
+                if r.changed() {
+                    data.set_name_part(part, parts.get(part));
+                }
+                track(&r, field);
+                ui.end_row();
+            }
+        });
+    if data.has_name_override() {
+        if !data.name_parts_match_name() {
+            ui.label(
+                egui::RichText::new("The parts no longer match the name.")
+                    .color(ui.visuals().warn_fg_color),
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            if !data.name_parts_match_name()
+                && ui
+                    .button("Use parts as name")
+                    .on_hover_text("Rebuild the name from these parts")
+                    .clicked()
+            {
+                action = Some(NameAction::NameFromParts);
+            }
+            if ui
+                .button("Reset to automatic")
+                .on_hover_text("Forget these parts and derive them from the name")
+                .clicked()
+            {
+                action = Some(NameAction::ResetParts);
+            }
+        });
+    } else {
+        ui.weak("Derived from the name; edit a part to override.");
+    }
+    action
+}
+
 fn is_gedcom_path(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         e.eq_ignore_ascii_case(GEDCOM_EXTENSION) || e.eq_ignore_ascii_case("gedcom")
@@ -2268,7 +2382,10 @@ fn person_field(data: &PersonData, field: TextField) -> Option<&String> {
         TextField::Death => &data.death,
         TextField::DeathPlace => &data.death_place,
         TextField::Notes => &data.notes,
-        TextField::MarriageDate(_) | TextField::MarriagePlace(_) => return None,
+        // Name parts also rewrite the name, so they are never copied alone.
+        TextField::NamePart(_) | TextField::MarriageDate(_) | TextField::MarriagePlace(_) => {
+            return None
+        }
     })
 }
 
@@ -2280,7 +2397,9 @@ fn person_field_mut(data: &mut PersonData, field: TextField) -> Option<&mut Stri
         TextField::Death => &mut data.death,
         TextField::DeathPlace => &mut data.death_place,
         TextField::Notes => &mut data.notes,
-        TextField::MarriageDate(_) | TextField::MarriagePlace(_) => return None,
+        TextField::NamePart(_) | TextField::MarriageDate(_) | TextField::MarriagePlace(_) => {
+            return None
+        }
     })
 }
 
@@ -2632,6 +2751,11 @@ mod tests {
                 TextField::Death => data.death.push(ch),
                 TextField::DeathPlace => data.death_place.push(ch),
                 TextField::Notes => data.notes.push(ch),
+                TextField::NamePart(part) => {
+                    let mut text = data.structured_name().get(part).to_owned();
+                    text.push(ch);
+                    data.set_name_part(part, text);
+                }
                 TextField::MarriageDate(_) | TextField::MarriagePlace(_) => {
                     unreachable!("use type_marriage")
                 }
@@ -2750,6 +2874,206 @@ mod tests {
                 "{field:?} is shown"
             );
         }
+    }
+
+    fn name_part(app: &LineageApp, id: PersonId, part: NamePart) -> String {
+        app.doc
+            .person(id)
+            .unwrap()
+            .data
+            .structured_name()
+            .get(part)
+            .to_owned()
+    }
+
+    #[test]
+    fn name_part_typing_coalesces_and_rebuilds_the_name() {
+        let (mut app, a) = app_with_person();
+        let start = app.history.undo_len();
+        let data = |app: &LineageApp| app.doc.person(a).unwrap().data.clone();
+        assert!(!data(&app).has_name_override());
+        assert_eq!(name_part(&app, a, NamePart::Given), "New");
+        assert_eq!(name_part(&app, a, NamePart::Surname), "person");
+
+        type_into(&mut app, a, TextField::NamePart(NamePart::Prefix), "Dr.");
+        assert_eq!(app.history.undo_len(), start + 1, "one step per session");
+        assert_eq!(data(&app).name, "Dr. New person");
+        assert!(data(&app).has_name_override());
+        type_into(&mut app, a, TextField::NamePart(NamePart::Suffix), "Jr.");
+        assert_eq!(app.history.undo_len(), start + 2, "new part, new step");
+        assert_eq!(data(&app).name, "Dr. New person Jr.");
+        // Plain name typing after a part is its own step too.
+        type_into(&mut app, a, TextField::Name, "!");
+        assert_eq!(app.history.undo_len(), start + 3);
+        assert!(!data(&app).name_parts_match_name());
+        app.end_text_edit();
+
+        app.undo();
+        assert_eq!(data(&app).name, "Dr. New person Jr.");
+        app.undo();
+        assert_eq!(data(&app).name, "Dr. New person");
+        assert_eq!(name_part(&app, a, NamePart::Suffix), "");
+        app.undo();
+        assert_eq!(data(&app).name, "New person");
+        assert!(!data(&app).has_name_override(), "override undone too");
+        assert_eq!(app.history.undo_len(), start);
+        app.redo();
+        app.redo();
+        assert_eq!(data(&app).name, "Dr. New person Jr.");
+        assert_eq!(data(&app).name_parts.suffix, "Jr.");
+    }
+
+    #[test]
+    fn noop_name_part_session_is_dropped() {
+        let (mut app, a) = app_with_person();
+        let start = app.history.undo_len();
+        let data = app.doc.person(a).unwrap().data.clone();
+        app.edit_text(a, TextField::NamePart(NamePart::Given), data.clone());
+        app.end_text_edit();
+        assert_eq!(app.history.undo_len(), start);
+        assert_eq!(app.doc.person(a).unwrap().data, data, "no override appears");
+    }
+
+    #[test]
+    fn name_part_buttons_are_single_undo_steps() {
+        let (mut app, a) = app_with_person();
+        type_into(&mut app, a, TextField::NamePart(NamePart::Surname), "s");
+        type_into(&mut app, a, TextField::Name, " x");
+        app.end_text_edit();
+        let data = |app: &LineageApp| app.doc.person(a).unwrap().data.clone();
+        assert_eq!(data(&app).name, "New persons x");
+        assert_eq!(data(&app).name_parts.surname, "persons");
+        let steps = app.history.undo_len();
+
+        app.apply_name_action(a, NameAction::NameFromParts);
+        assert_eq!(app.history.undo_len(), steps + 1);
+        assert_eq!(data(&app).name, "New persons");
+        assert!(data(&app).name_parts_match_name());
+
+        app.apply_name_action(a, NameAction::ResetParts);
+        assert_eq!(app.history.undo_len(), steps + 2);
+        assert!(!data(&app).has_name_override());
+        assert_eq!(data(&app).name, "New persons", "name is kept");
+
+        app.undo();
+        assert!(data(&app).has_name_override());
+        app.undo();
+        assert_eq!(data(&app).name, "New persons x");
+        app.redo();
+        app.redo();
+        assert!(!data(&app).has_name_override());
+    }
+
+    #[test]
+    fn name_parts_section_is_collapsed_until_opened() {
+        let ctx = egui::Context::default();
+        let (mut app, _) = app_with_person();
+        let given = TextField::NamePart(NamePart::Given).widget_id();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.inspector(ui));
+        out.textures_delta.clear();
+        assert!(
+            egui::TextEdit::load_state(&ctx, given).is_none(),
+            "collapsed"
+        );
+        app.name_parts_open = true;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.inspector(ui));
+        out.textures_delta.clear();
+        for part in NamePart::ALL {
+            assert!(
+                egui::TextEdit::load_state(&ctx, TextField::NamePart(part).widget_id()).is_some(),
+                "{part:?} is shown"
+            );
+        }
+    }
+
+    #[test]
+    fn typing_in_a_name_part_through_the_ui() {
+        let ctx = egui::Context::default();
+        let (mut app, a) = app_with_person();
+        app.name_parts_open = true;
+        let start = app.history.undo_len();
+        let field = TextField::NamePart(NamePart::SurnamePrefix);
+        run_frame(&mut app, &ctx, vec![]);
+        ctx.memory_mut(|m| m.request_focus(field.widget_id()));
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![egui::Event::Text("van".into())]);
+        run_frame(&mut app, &ctx, vec![egui::Event::Text(" der".into())]);
+        let data = app.doc.person(a).unwrap().data.clone();
+        assert_eq!(data.name, "New van der person");
+        assert_eq!(data.name_parts.surname_prefix, "van der");
+        assert_eq!(app.history.undo_len(), start + 1, "one typing session");
+        app.undo();
+        assert_eq!(
+            app.doc.person(a).unwrap().data,
+            PersonData::named("New person")
+        );
+    }
+
+    #[test]
+    fn text_undo_reset_covers_name_part_fields() {
+        let ctx = egui::Context::default();
+        let wid = TextField::NamePart(NamePart::Surname).widget_id();
+        let mut state = egui::text_edit::TextEditState::default();
+        let mut undoer = state.undoer();
+        undoer.add_undo(&(Default::default(), "stale".to_string()));
+        state.set_undoer(undoer);
+        state.store(&ctx, wid);
+        clear_text_undo(&ctx, &[]);
+        assert!(!egui::TextEdit::load_state(&ctx, wid)
+            .unwrap()
+            .undoer()
+            .has_undo(&(Default::default(), "now".to_string())));
+    }
+
+    #[test]
+    fn editing_a_partial_imported_name_part_keeps_the_name() {
+        let dir = tempfile_dir("partial-names");
+        let path = dir.join("partial.ged");
+        std::fs::write(
+            &path,
+            "0 HEAD\n1 GEDC\n2 VERS 7.0\n0 @I1@ INDI\n1 NAME John /Smith/\n2 NPFX Dr.\n0 TRLR\n",
+        )
+        .unwrap();
+        let mut app = LineageApp::new(None);
+        app.import_path(&path);
+        let a = PersonId(1);
+        assert_eq!(name_part(&app, a, NamePart::Given), "John");
+        assert_eq!(name_part(&app, a, NamePart::Surname), "Smith");
+        assert_eq!(name_part(&app, a, NamePart::Prefix), "Dr.");
+        let start = app.history.undo_len();
+        type_into(&mut app, a, TextField::NamePart(NamePart::Prefix), " h.c.");
+        app.end_text_edit();
+        assert_eq!(app.history.undo_len(), start + 1);
+        assert_eq!(app.doc.person(a).unwrap().data.name, "Dr. h.c. John Smith");
+        let out = dir.join("out.ged");
+        assert!(app.export_to(&out));
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.contains("1 NAME Dr. h.c. John /Smith/\n2 NPFX Dr. h.c.\n2 GIVN John\n"));
+        app.undo();
+        assert_eq!(app.doc.person(a).unwrap().data.name, "John Smith");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn structured_names_survive_gedcom_export_and_import() {
+        let (mut app, a) = app_with_person();
+        type_into(
+            &mut app,
+            a,
+            TextField::NamePart(NamePart::SurnamePrefix),
+            "de",
+        );
+        app.end_text_edit();
+        let dir = tempfile_dir("names");
+        let path = dir.join("names.ged");
+        assert!(app.export_to(&path));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("1 NAME New /de person/\n2 GIVN New\n2 SPFX de\n2 SURN person\n"));
+        let mut other = LineageApp::new(None);
+        other.import_path(&path);
+        let p = other.doc.person(PersonId(1)).unwrap();
+        assert_eq!(p.data, app.doc.person(a).unwrap().data);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn temp_path(tag: &str) -> PathBuf {

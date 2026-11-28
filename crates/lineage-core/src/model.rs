@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::names::{parse_name, NamePart, NameParts};
+
 /// Maximum number of parents a person may have.
 pub const MAX_PARENTS: usize = 2;
 
@@ -32,7 +34,14 @@ impl std::fmt::Display for PersonId {
 /// approximate dates ("c. 1850", "1901-03") are representable.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersonData {
+    /// The display (full) name; always the primary name of the person.
     pub name: String,
+    /// Explicit structured name parts overriding the ones parsed from
+    /// [`PersonData::name`]. Empty (the default) means "derive them from
+    /// the name"; omitted from files when empty, so older files load
+    /// unchanged and files without overrides stay byte-identical.
+    #[serde(default, skip_serializing_if = "NameParts::is_empty")]
+    pub name_parts: NameParts,
     #[serde(default)]
     pub birth: String,
     /// Free-text place of birth. Omitted from files when empty, so older
@@ -54,6 +63,49 @@ impl PersonData {
             name: name.into(),
             ..Self::default()
         }
+    }
+
+    /// Whether explicit name parts are stored (rather than derived).
+    pub fn has_name_override(&self) -> bool {
+        !self.name_parts.is_empty()
+    }
+
+    /// The effective structured name: the stored override if any, else
+    /// the parts parsed from [`PersonData::name`].
+    pub fn structured_name(&self) -> NameParts {
+        if self.has_name_override() {
+            self.name_parts.clone()
+        } else {
+            parse_name(&self.name)
+        }
+    }
+
+    /// Sets one name part, turning the effective parts into an explicit
+    /// override, and rebuilds the display name from the parts. Clearing
+    /// the last non-empty part also clears the override (and the name).
+    pub fn set_name_part(&mut self, part: NamePart, value: impl Into<String>) {
+        let mut parts = self.structured_name();
+        *parts.get_mut(part) = value.into();
+        self.name = parts.display();
+        self.name_parts = if parts.is_empty() {
+            NameParts::default()
+        } else {
+            parts
+        };
+    }
+
+    /// Drops the name part override so parts are derived from the name.
+    pub fn clear_name_override(&mut self) {
+        self.name_parts = NameParts::default();
+    }
+
+    /// False when an override is stored whose display form differs from
+    /// the name (e.g. after editing the name by hand), ignoring
+    /// whitespace differences.
+    pub fn name_parts_match_name(&self) -> bool {
+        !self.has_name_override()
+            || self.name_parts.display()
+                == self.name.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 }
 
@@ -1009,5 +1061,44 @@ mod tests {
             7,
             "next_id must never collide with existing ids"
         );
+    }
+
+    #[test]
+    fn structured_name_is_derived_until_overridden() {
+        let mut p = named("Dr. Jan van der Berg");
+        assert!(!p.has_name_override());
+        assert!(p.name_parts_match_name());
+        assert_eq!(p.structured_name().surname_prefix, "van der");
+
+        p.set_name_part(NamePart::Suffix, "Jr.");
+        assert!(p.has_name_override());
+        assert_eq!(p.name, "Dr. Jan van der Berg Jr.");
+        assert_eq!(p.name_parts.given, "Jan");
+        assert_eq!(p.name_parts.suffix, "Jr.");
+        assert!(p.name_parts_match_name());
+
+        // Editing the name by hand keeps the override but flags it.
+        p.name = "Jan Berg".into();
+        assert_eq!(p.structured_name().surname_prefix, "van der");
+        assert!(!p.name_parts_match_name());
+        p.clear_name_override();
+        assert!(!p.has_name_override());
+        assert_eq!(p.structured_name().surname, "Berg");
+        assert!(p.name_parts_match_name());
+    }
+
+    #[test]
+    fn clearing_every_part_clears_the_override() {
+        let mut p = named("Ada");
+        p.set_name_part(NamePart::Given, "");
+        assert!(!p.has_name_override());
+        assert_eq!(p.name, "");
+        // Typing keeps in-progress whitespace in the part itself.
+        p.set_name_part(NamePart::Given, "Mary ");
+        assert_eq!(p.name_parts.given, "Mary ");
+        assert_eq!(p.name, "Mary");
+        p.set_name_part(NamePart::Surname, "Smith Jones");
+        assert_eq!(p.name, "Mary Smith Jones");
+        assert_eq!(p.structured_name().surname, "Smith Jones");
     }
 }

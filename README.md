@@ -65,6 +65,11 @@ Adding a child to someone with partners or co-parents, or adding a second parent
 co-parent to use (or none) and whether to also link the parents as partners.
 The inspector also edits birth and death places and, under each partner, the marriage date
 and place (each an undoable step; cards on the canvas still show only name and dates).
+A collapsible **Name parts** section breaks the name into prefix, given, surname prefix,
+surname and suffix (GEDCOM `NPFX`/`GIVN`/`SPFX`/`SURN`/`NSFX`), parsed automatically from the
+name — natural order or comma-inverted (`van der Berg, Dr. Jan, Jr.`). Editing a part stores the
+parts as an override and rebuilds the name; the name stays the primary display name, and
+**Reset to automatic** drops the override (files without overrides are unchanged).
 While typing a place, a popup suggests places already used in the tree first (best match —
 start of the place, then start of a word, then anywhere — then most frequent, with spelling
 variants merged), followed by matches from a built-in offline gazetteer of about 3,800 places written in full
@@ -88,8 +93,9 @@ exactly as typed. On GEDCOM export these standard dates are written in GEDCOM's 
 (`ABT 1920`). Turn place and date formatting off with Settings → Auto-format places and dates in
 the toolbar or View → Auto-format Places and Dates on macOS.
 
-GEDCOM: **Import GEDCOM…** replaces the tree with a GEDCOM 5.5.1 or 7.0 file (names,
-birth/death dates and places (`BIRT`/`DEAT` `DATE`/`PLAC`), notes including shared
+GEDCOM: **Import GEDCOM…** replaces the tree with a GEDCOM 5.5.1 or 7.0 file (names
+with their `NPFX`/`GIVN`/`SPFX`/`SURN`/`NSFX` pieces, which are exported again for people with
+name-part overrides, birth/death dates and places (`BIRT`/`DEAT` `DATE`/`PLAC`), notes including shared
 `NOTE`/`SNOTE` records, `FAM` partners with their `MARR` date and place, and children). The result is an unsaved tree with a fresh undo history, and any skipped tags or
 relationships are listed in a scrollable, copyable warnings panel (reopen it from the status
 bar). Save As refuses to overwrite the imported `.ged` file with a `.lineage` file. Files with ancestry cycles or partners who

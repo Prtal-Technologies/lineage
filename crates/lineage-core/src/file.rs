@@ -170,6 +170,7 @@ mod tests {
                 notes: "Line one\nLine two — ünïcödé".into(),
                 birth_place: "London, England".into(),
                 death_place: "Marylebone\n“London”".into(),
+                ..PersonData::default()
             })
             .unwrap();
         let b = d.add_partner(a, PersonData::named("William")).unwrap();
@@ -370,6 +371,27 @@ mod tests {
             "people":[{"id":1,"name":"A"}],
             "partners":[{"a":1,"b":1,"marriage_date":"1900"}]}"#;
         assert!(matches!(from_json(bad), Err(FileError::Invalid(_))));
+    }
+
+    #[test]
+    fn name_parts_are_saved_only_when_overridden() {
+        let mut d = sample();
+        let plain = to_json(&d);
+        assert!(!plain.contains("name_parts"), "no key without an override");
+        d.person_data_mut(PersonId(1))
+            .unwrap()
+            .set_name_part(crate::NamePart::Prefix, "Countess");
+        let json = to_json(&d);
+        assert!(json.contains(
+            "\"name_parts\": {\n        \"prefix\": \"Countess\",\n        \"given\": \"Ada \\\"Quoted\\\"\",\n        \"surname\": \"Lovelace\"\n      }"
+        ), "{json}");
+        let back = from_json(&json).unwrap();
+        assert_eq!(back, d);
+        assert_eq!(
+            back.person(PersonId(1)).unwrap().data.name,
+            "Countess Ada \"Quoted\" Lovelace"
+        );
+        assert_eq!(to_json(&back), json);
     }
 
     #[test]

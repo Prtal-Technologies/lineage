@@ -35,6 +35,13 @@ fn main() -> eframe::Result {
             {
                 app.set_theme(theme);
             }
+            if let Some(on) = cc
+                .storage
+                .and_then(|s| s.get_string(app::AUTO_FORMAT_PLACES_KEY))
+                .and_then(|s| s.parse::<bool>().ok())
+            {
+                app.set_auto_format_places(on);
+            }
             #[cfg(target_os = "macos")]
             app.install_native_menu(&cc.egui_ctx);
             Ok(Box::new(app))

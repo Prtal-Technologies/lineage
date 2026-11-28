@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -10,11 +11,11 @@ use eframe::egui::{
     Pos2, Rect, Sense, Stroke, StrokeKind,
 };
 use lineage_core::{
-    card, normalize_date, normalize_place, scan_duplicates, suggest_dates, suggest_places,
+    card, normalize_date, normalize_place, scan_duplicates_with, suggest_dates, suggest_places,
     CardText, Confidence, DuplicateCandidate, DuplicateScan, ExportFormat, GedcomImportResult,
-    History, MarriageData, NamePart, PersonData, PersonId, PlaceSource, Restored, TreeDocument,
-    TreeLayout, TreeLayoutEngine, DEFAULT_CANDIDATE_LIMIT, FILE_EXTENSION, GEDCOM_EXTENSION,
-    MAX_PARENTS,
+    History, MarriageData, NamePart, PersonData, PersonId, PlaceSource, Restored, ScanOptions,
+    TreeDocument, TreeLayout, TreeLayoutEngine, DEFAULT_CANDIDATE_LIMIT, FILE_EXTENSION,
+    GEDCOM_EXTENSION, MAX_PARENTS,
 };
 
 use crate::camera::Camera;
@@ -271,6 +272,9 @@ pub struct LineageApp {
     duplicates: Option<DuplicatesPanel>,
     /// Id of the latest duplicate scan request.
     duplicate_request: u64,
+    /// Makes starting a scan thread fail, to test the error path.
+    #[cfg(test)]
+    fail_duplicate_spawn: bool,
     /// Candidate pairs `(a, b)` hidden for this session; cleared when the
     /// document is replaced (New, Open, Import) and on undo / redo, which
     /// may hand a person's id to someone else.
@@ -328,6 +332,8 @@ impl LineageApp {
             zoom_requested: None,
             duplicates: None,
             duplicate_request: 0,
+            #[cfg(test)]
+            fail_duplicate_spawn: false,
             dismissed_duplicates: BTreeSet::new(),
             #[cfg(target_os = "macos")]
             native_menu: None,
@@ -814,7 +820,7 @@ impl LineageApp {
             }
             MenuAction::Undo => self.undo(),
             MenuAction::Redo => self.redo(),
-            MenuAction::FindDuplicates => self.scan_duplicates(),
+            MenuAction::FindDuplicates => self.request_duplicate_scan(),
             MenuAction::FitAll => self.fit_requested = true,
             MenuAction::ZoomIn => self.request_zoom(KEY_ZOOM_STEP),
             MenuAction::ZoomOut => self.request_zoom(1.0 / KEY_ZOOM_STEP),
@@ -1212,38 +1218,75 @@ impl LineageApp {
     // ----- duplicate detection --------------------------------------------
 
     /// Opens the "Find Duplicates" panel (or refreshes it) and scans the
-    /// current tree on a background thread. Never changes the tree. The
-    /// previous results stay visible until the new ones arrive.
-    fn scan_duplicates(&mut self) {
+    /// current tree on a background thread, leaving out dismissed pairs.
+    /// Never changes the tree. The previous results stay visible until the
+    /// new ones arrive.
+    ///
+    /// At most one scan thread runs: a request while one is running
+    /// cancels it, and the newest request starts once it has stopped.
+    fn request_duplicate_scan(&mut self) {
         self.duplicate_request += 1;
-        let request = self.duplicate_request;
+        let panel = self.duplicates.get_or_insert_with(DuplicatesPanel::default);
+        panel.request = self.duplicate_request;
+        panel.error = None;
+        match &panel.worker {
+            Some(worker) => worker.cancel(),
+            None => self.start_duplicate_worker(),
+        }
+    }
+
+    /// Starts a scan thread for the panel's latest request. If no thread
+    /// can be started, the panel shows the error; the UI never scans.
+    fn start_duplicate_worker(&mut self) {
+        let Some(panel) = &mut self.duplicates else {
+            return;
+        };
+        let request = panel.request;
         let revision = self.revision;
         let doc = self.doc.clone();
+        let exclude = self.dismissed_duplicates.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
-        let worker_tx = tx.clone();
-        let spawned = std::thread::Builder::new()
-            .name("duplicate-scan".into())
-            .spawn(move || {
-                let scan = scan_duplicates(&doc, DEFAULT_CANDIDATE_LIMIT);
-                let _ = worker_tx.send(ScanReply {
-                    request,
-                    revision,
-                    scan,
-                });
-            });
-        if spawned.is_err() {
-            // No thread available: scan here rather than not at all.
-            let scan = scan_duplicates(&self.doc, DEFAULT_CANDIDATE_LIMIT);
+        let flag = Arc::clone(&cancel);
+        let job = move || {
+            let options = ScanOptions {
+                exclude: Some(&exclude),
+                cancel: Some(&flag),
+                ..ScanOptions::new(DEFAULT_CANDIDATE_LIMIT)
+            };
+            let scan = scan_duplicates_with(&doc, &options);
             let _ = tx.send(ScanReply {
                 request,
                 revision,
                 scan,
             });
+        };
+        #[cfg(test)]
+        let spawned = if self.fail_duplicate_spawn {
+            Err(std::io::Error::other("no threads"))
+        } else {
+            std::thread::Builder::new()
+                .name("duplicate-scan".into())
+                .spawn(job)
+        };
+        #[cfg(not(test))]
+        let spawned = std::thread::Builder::new()
+            .name("duplicate-scan".into())
+            .spawn(job);
+        match spawned {
+            Ok(_) => {
+                panel.worker = Some(ScanWorker {
+                    request,
+                    cancel,
+                    rx,
+                })
+            }
+            Err(e) => {
+                let msg = format!("Could not start the duplicate scan: {e}");
+                panel.error = Some(msg.clone());
+                self.status = msg;
+            }
         }
-        let panel = self.duplicates.get_or_insert_with(DuplicatesPanel::default);
-        panel.request = request;
-        // Replacing an older receiver discards that scan's result.
-        panel.pending = Some(rx);
     }
 
     /// Clears dismissals and, if the panel is open, drops its (possibly
@@ -1253,43 +1296,59 @@ impl LineageApp {
         self.dismissed_duplicates.clear();
         if let Some(panel) = &mut self.duplicates {
             panel.result = None;
-            self.scan_duplicates();
+            self.request_duplicate_scan();
         }
     }
 
-    /// Takes a finished background scan, if any; replies to requests
-    /// other than the latest are ignored. Returns whether a scan is still
-    /// running.
+    /// Takes the running scan's reply, if it has finished. Returns whether
+    /// a scan is (still or newly) running.
     fn poll_duplicate_scan(&mut self) -> bool {
+        let Some(worker) = self.duplicates.as_ref().and_then(|p| p.worker.as_ref()) else {
+            return false;
+        };
+        match worker.rx.try_recv() {
+            Ok(reply) => self.finish_duplicate_worker(Some(reply)),
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => self.finish_duplicate_worker(None),
+        }
+        self.duplicates.as_ref().is_some_and(|p| p.worker.is_some())
+    }
+
+    /// Handles the end of the running scan (`None`: its thread died). The
+    /// reply is kept only if it answers the latest request and was not
+    /// cancelled; otherwise the latest request starts now.
+    fn finish_duplicate_worker(&mut self, reply: Option<ScanReply>) {
         let Some(panel) = &mut self.duplicates else {
-            return false;
+            return;
         };
-        let Some(rx) = &panel.pending else {
-            return false;
+        let Some(worker) = panel.worker.take() else {
+            return;
         };
-        match rx.try_recv() {
-            Ok(reply) => {
-                panel.accept(reply);
-                panel.pending.is_some()
-            }
-            Err(mpsc::TryRecvError::Empty) => true,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                panel.pending = None;
+        let answered = reply.as_ref().map_or(worker.request, |r| r.request);
+        if answered != panel.request {
+            self.start_duplicate_worker();
+            return;
+        }
+        match reply.map(|r| (r.revision, r.scan)) {
+            Some((revision, Some(scan))) => panel.result = Some((revision, scan)),
+            Some((_, None)) => self.start_duplicate_worker(),
+            None => {
+                panel.error = Some("The duplicate scan failed".into());
                 self.status = "Duplicate scan failed".into();
-                false
             }
         }
     }
 
-    /// Blocks until the running scan finishes (tests only).
+    /// Blocks until no scan is running (tests only).
     #[cfg(test)]
     fn wait_for_duplicate_scan(&mut self) {
-        let panel = self.duplicates.as_mut().expect("panel open");
-        if let Some(rx) = &panel.pending {
-            let reply = rx
-                .recv_timeout(Duration::from_secs(30))
-                .expect("scan finishes");
-            panel.accept(reply);
+        while let Some(worker) = self.duplicates.as_ref().and_then(|p| p.worker.as_ref()) {
+            let reply = worker.rx.recv_timeout(Duration::from_secs(30));
+            assert!(
+                !matches!(reply, Err(mpsc::RecvTimeoutError::Timeout)),
+                "scan finishes"
+            );
+            self.finish_duplicate_worker(reply.ok());
         }
     }
 
@@ -1346,8 +1405,26 @@ impl LineageApp {
         }
     }
 
+    /// Hides a pair for this session. When the list was cut off at the
+    /// limit, rescans so the next most likely pair takes its place.
     fn dismiss_duplicate(&mut self, pair: (PersonId, PersonId)) {
         self.dismissed_duplicates.insert(pair);
+        let truncated = self
+            .duplicates
+            .as_ref()
+            .and_then(|p| p.result.as_ref())
+            .is_some_and(|(_, scan)| scan.truncated());
+        if truncated {
+            self.request_duplicate_scan();
+        }
+    }
+
+    /// Lists dismissed pairs again (scans leave them out, so rescan).
+    fn restore_dismissed_duplicates(&mut self) {
+        self.dismissed_duplicates.clear();
+        if self.duplicates.is_some() {
+            self.request_duplicate_scan();
+        }
     }
 
     fn refresh_search(&mut self) {
@@ -1549,7 +1626,7 @@ impl LineageApp {
                 .on_hover_text("List people who may have been entered twice")
                 .clicked()
             {
-                self.scan_duplicates();
+                self.request_duplicate_scan();
             }
             ui.separator();
             if ui
@@ -2222,12 +2299,13 @@ impl LineageApp {
         let Some(panel) = self.duplicates.take() else {
             return;
         };
-        let scanning = panel.pending.is_some();
+        let scanning = panel.worker.is_some();
+        let dismissed_session = self.dismissed_duplicates.len();
         let stale = panel
             .result
             .as_ref()
             .is_some_and(|(rev, _)| *rev != self.revision);
-        let (visible, dismissed, deleted) = self.count_duplicates(panel.candidates());
+        let (visible, _, deleted) = self.count_duplicates(panel.candidates());
         let pal = self.palette();
         let mut open = true;
         let mut action = None;
@@ -2259,6 +2337,9 @@ impl LineageApp {
                         ui.colored_label(pal.warning, "Tree changed since this scan");
                     }
                 });
+                if let Some(error) = &panel.error {
+                    ui.colored_label(pal.danger, error);
+                }
                 ui.separator();
                 let Some((_, scan)) = &panel.result else {
                     return; // The first scan is still running.
@@ -2267,7 +2348,10 @@ impl LineageApp {
                     ui.vertical_centered(|ui| {
                         ui.add_space(12.0);
                         ui.heading("No duplicates found");
-                        ui.label(if dismissed > 0 {
+                        ui.label(if scan.truncated() {
+                            "More possible pairs remain beyond the listed ones: \
+                             press Refresh to list them."
+                        } else if dismissed_session > 0 {
                             "Every remaining possible pair has been dismissed."
                         } else {
                             "No two people look like the same person."
@@ -2297,12 +2381,14 @@ impl LineageApp {
                             }
                         }
                     });
-                if dismissed > 0 || deleted > 0 {
+                if dismissed_session > 0 || deleted > 0 {
                     ui.separator();
                 }
-                if dismissed > 0 {
+                if dismissed_session > 0 {
                     ui.horizontal(|ui| {
-                        ui.weak(format!("{dismissed} pair(s) dismissed this session"));
+                        ui.weak(format!(
+                            "{dismissed_session} pair(s) dismissed this session"
+                        ));
                         if ui.small_button("Show again").clicked() {
                             action = Some(DuplicateAction::Restore);
                         }
@@ -2315,14 +2401,14 @@ impl LineageApp {
                 }
             });
         if !open {
-            return; // Closing drops the panel and any running scan.
+            return; // Closing drops the panel, cancelling any running scan.
         }
         self.duplicates = Some(panel);
         match action {
             Some(DuplicateAction::Jump(id)) => self.jump_to(id),
             Some(DuplicateAction::Dismiss(pair)) => self.dismiss_duplicate(pair),
-            Some(DuplicateAction::Refresh) => self.scan_duplicates(),
-            Some(DuplicateAction::Restore) => self.dismissed_duplicates.clear(),
+            Some(DuplicateAction::Refresh) => self.request_duplicate_scan(),
+            Some(DuplicateAction::Restore) => self.restore_dismissed_duplicates(),
             None => {}
         }
     }
@@ -2893,12 +2979,15 @@ fn date_field(ui: &mut egui::Ui, text: &mut String, field: TextField) -> egui::R
 /// State of the open "Find Duplicates" panel.
 #[derive(Default)]
 struct DuplicatesPanel {
-    /// The request whose reply is awaited; other replies are ignored.
+    /// The latest scan request; only its reply is shown.
     request: u64,
-    /// The running background scan, if any.
-    pending: Option<mpsc::Receiver<ScanReply>>,
+    /// The one running scan thread, if any. When it answers an older
+    /// request it has been cancelled and the latest request starts next.
+    worker: Option<ScanWorker>,
     /// The latest finished scan and the document revision it describes.
     result: Option<(u64, DuplicateScan)>,
+    /// Why the latest scan could not run.
+    error: Option<String>,
 }
 
 impl DuplicatesPanel {
@@ -2907,20 +2996,34 @@ impl DuplicatesPanel {
             .as_ref()
             .map_or(&[], |(_, scan)| scan.candidates.as_slice())
     }
+}
 
-    fn accept(&mut self, reply: ScanReply) {
-        if reply.request == self.request {
-            self.result = Some((reply.revision, reply.scan));
-            self.pending = None;
-        }
+/// A running background duplicate scan. Dropping it (closing the panel)
+/// cancels the scan.
+struct ScanWorker {
+    request: u64,
+    cancel: Arc<AtomicBool>,
+    rx: mpsc::Receiver<ScanReply>,
+}
+
+impl ScanWorker {
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
     }
 }
 
-/// A finished background duplicate scan.
+impl Drop for ScanWorker {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// The end of a background duplicate scan; `scan` is `None` if it was
+/// cancelled.
 struct ScanReply {
     request: u64,
     revision: u64,
-    scan: DuplicateScan,
+    scan: Option<DuplicateScan>,
 }
 
 /// Whether a scanned pair is listed in the "Find Duplicates" panel.
@@ -4723,32 +4826,103 @@ mod tests {
     }
 
     #[test]
-    fn replies_to_older_scan_requests_are_ignored() {
+    fn newer_requests_cancel_the_running_scan_and_run_one_at_a_time() {
         let (d, a, b) = duplicate_tree();
         let mut app = LineageApp::new(None);
         app.replace_document(d, None);
-        app.scan_duplicates();
-        app.wait_for_duplicate_scan();
-        let panel = app.duplicates.as_mut().unwrap();
-        let old = panel.request - 1;
-        panel.accept(ScanReply {
-            request: old,
-            revision: 0,
-            scan: DuplicateScan::default(),
-        });
-        assert_eq!(app.visible_duplicates()[0].pair(), (a, b), "kept");
+        app.request_duplicate_scan();
+        let first = app.duplicates.as_ref().unwrap().worker.as_ref().unwrap();
+        let (first_request, first_cancel) = (first.request, Arc::clone(&first.cancel));
 
-        // Refreshing twice: only the latest request's reply is accepted.
-        app.scan_duplicates();
-        let first = app.duplicates.as_mut().unwrap().pending.take().unwrap();
-        app.scan_duplicates();
-        let stale = first.recv_timeout(Duration::from_secs(30)).unwrap();
-        let panel = app.duplicates.as_mut().unwrap();
-        assert_ne!(stale.request, panel.request);
-        panel.accept(stale);
-        assert!(panel.pending.is_some(), "still waiting for the latest");
+        // Undo/redo or Refresh while scanning: no second thread starts.
+        app.request_duplicate_scan();
+        app.request_duplicate_scan();
+        let panel = app.duplicates.as_ref().unwrap();
+        let worker = panel.worker.as_ref().unwrap();
+        assert_eq!(worker.request, first_request, "still the one worker");
+        assert!(first_cancel.load(Ordering::Relaxed), "first scan cancelled");
+        assert_eq!(panel.request, first_request + 2);
+
+        // Once it stops, only the newest request runs, and its result shows.
         app.wait_for_duplicate_scan();
-        assert!(app.duplicates.as_ref().unwrap().pending.is_none());
+        let panel = app.duplicates.as_ref().unwrap();
+        assert!(panel.worker.is_none());
+        assert_eq!(app.visible_duplicates()[0].pair(), (a, b));
+
+        // Closing the panel cancels a running scan.
+        app.request_duplicate_scan();
+        let cancel = Arc::clone(
+            &app.duplicates
+                .as_ref()
+                .unwrap()
+                .worker
+                .as_ref()
+                .unwrap()
+                .cancel,
+        );
+        app.duplicates = None;
+        assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn failing_to_start_a_scan_is_reported_without_scanning() {
+        let (d, _, _) = duplicate_tree();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        app.fail_duplicate_spawn = true;
+        app.request_duplicate_scan();
+        let panel = app.duplicates.as_ref().unwrap();
+        assert!(panel.worker.is_none());
+        assert!(panel.result.is_none(), "nothing scanned on the UI thread");
+        let error = panel.error.as_deref().unwrap();
+        assert!(
+            error.starts_with("Could not start the duplicate scan"),
+            "{error}"
+        );
+        assert_eq!(app.status, error);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]); // the error renders
+
+        app.fail_duplicate_spawn = false;
+        app.request_duplicate_scan();
+        assert!(app.duplicates.as_ref().unwrap().error.is_none());
+        app.wait_for_duplicate_scan();
+        assert_eq!(app.visible_duplicates().len(), 1);
+    }
+
+    #[test]
+    fn dismissing_a_truncated_list_brings_in_the_next_pair() {
+        let mut d = TreeDocument::new();
+        // 21 identical names: 210 pairs, more than the limit of 200.
+        for _ in 0..21 {
+            d.add_person(named("Ann Lee", "")).unwrap();
+        }
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        app.request_duplicate_scan();
+        app.wait_for_duplicate_scan();
+        let scan = &app.duplicates.as_ref().unwrap().result.as_ref().unwrap().1;
+        assert!(scan.truncated());
+        assert_eq!(scan.total, 210);
+        let listed: Vec<_> = app.visible_duplicates().iter().map(|c| c.pair()).collect();
+        assert_eq!(listed.len(), DEFAULT_CANDIDATE_LIMIT);
+
+        for &pair in &listed {
+            app.dismiss_duplicate(pair);
+        }
+        app.wait_for_duplicate_scan();
+        let scan = &app.duplicates.as_ref().unwrap().result.as_ref().unwrap().1;
+        assert_eq!(scan.total, 10, "dismissed pairs are left out of the scan");
+        let next = app.visible_duplicates();
+        assert_eq!(next.len(), 10, "lower-ranked pairs are now listed");
+        assert!(next.iter().all(|c| !listed.contains(&c.pair())));
+
+        // Show again lists the dismissed pairs once more.
+        app.restore_dismissed_duplicates();
+        app.wait_for_duplicate_scan();
+        assert_eq!(app.visible_duplicates().len(), DEFAULT_CANDIDATE_LIMIT);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
     }
 
     #[test]
@@ -4763,7 +4937,7 @@ mod tests {
         assert!(app.visible_duplicates().is_empty());
         assert_eq!(app.duplicate_counts(), (0, 1, 0));
         run_frame(&mut app, &ctx, vec![]); // empty state renders
-        app.scan_duplicates();
+        app.request_duplicate_scan();
         app.wait_for_duplicate_scan();
         assert!(
             app.visible_duplicates().is_empty(),
@@ -4804,7 +4978,7 @@ mod tests {
         let a = d.add_person(named("Ann Lee", "")).unwrap();
         app.replace_document(d, None);
         let b = app.mutate(|d| d.add_person(named("Ann Lee", ""))).unwrap();
-        app.scan_duplicates();
+        app.request_duplicate_scan();
         app.wait_for_duplicate_scan();
         app.dismiss_duplicate((a, b));
         assert!(app.visible_duplicates().is_empty());
@@ -4821,7 +4995,7 @@ mod tests {
         );
         let c = app.mutate(|d| d.add_person(named("Ann Lee", "1950")));
         assert_eq!(c, Ok(b), "id reused");
-        app.scan_duplicates();
+        app.request_duplicate_scan();
         app.wait_for_duplicate_scan();
         assert_eq!(app.visible_duplicates()[0].pair(), (a, b), "listed again");
 
@@ -4854,7 +5028,7 @@ mod tests {
         app.edit_text(other, TextField::Name, PersonData::named("Ann Lee"));
         let scanned = app.duplicates.as_ref().unwrap().result.as_ref().unwrap().0;
         assert_ne!(scanned, app.revision);
-        app.scan_duplicates();
+        app.request_duplicate_scan();
         app.wait_for_duplicate_scan();
         assert_eq!(app.visible_duplicates()[0].pair(), (a, other));
 

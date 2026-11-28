@@ -31,8 +31,8 @@ pub mod render_export;
 pub use card::CardText;
 pub use dates::{normalize_date, suggest_dates, DateHint, DateSuggestion};
 pub use duplicates::{
-    find_duplicate_candidates, scan_duplicates, Confidence, DuplicateCandidate, DuplicateScan,
-    DEFAULT_CANDIDATE_LIMIT,
+    find_duplicate_candidates, scan_duplicates, scan_duplicates_with, Confidence,
+    DuplicateCandidate, DuplicateScan, ScanOptions, DEFAULT_CANDIDATE_LIMIT,
 };
 pub use file::{
     backup_path, load, load_backup, load_or_recover, recover_from_backup, save, write_atomic,

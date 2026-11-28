@@ -23,7 +23,8 @@
 //!   descendant, and every pair is reported once.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use crate::dates::normalize_date;
 use crate::fuzzy;
@@ -112,32 +113,80 @@ pub fn find_duplicate_candidates(doc: &TreeDocument) -> Vec<DuplicateCandidate> 
 }
 
 /// Like [`find_duplicate_candidates`] with at most `limit` candidates.
+pub fn scan_duplicates(doc: &TreeDocument, limit: usize) -> DuplicateScan {
+    scan_duplicates_with(doc, &ScanOptions::new(limit)).expect("not cancellable")
+}
+
+/// Settings of [`scan_duplicates_with`].
+#[derive(Debug, Clone, Copy)]
+pub struct ScanOptions<'a> {
+    /// Most candidates to keep (the most likely ones).
+    pub limit: usize,
+    /// Pairs `(a, b)` with `a < b` to leave out, e.g. ones the user
+    /// dismissed, so lower-ranked pairs take their place. Excluded pairs
+    /// are not counted in [`DuplicateScan::total`].
+    pub exclude: Option<&'a BTreeSet<(PersonId, PersonId)>>,
+    /// Checked regularly; once it is `true` the scan stops and returns
+    /// `None`.
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+impl ScanOptions<'_> {
+    pub fn new(limit: usize) -> Self {
+        ScanOptions {
+            limit,
+            exclude: None,
+            cancel: None,
+        }
+    }
+}
+
+/// Pair comparisons between two checks of [`ScanOptions::cancel`].
+const CANCEL_CHECK_INTERVAL: u32 = 1024;
+
+/// [`scan_duplicates`] with exclusions and cooperative cancellation;
+/// `None` when cancelled.
 ///
 /// Rather than comparing every pair, people are grouped by the first
-/// letter of their given name (a duplicate's given names must agree
-/// exactly, by a typo or as an initial, which all keep that letter); only
-/// a typo in the first letter of a long given name crosses groups, so
-/// people with such names are also grouped by exact surname. Memory stays
-/// bounded by `limit` however many pairs match, and each person's
-/// ancestors are looked up at most once.
-pub fn scan_duplicates(doc: &TreeDocument, limit: usize) -> DuplicateScan {
+/// letter of their first given name: [`compare`] accepts a pair only when
+/// those names are equal, an initial of one another or a small typo apart,
+/// and all of these keep the first letter except a typo in the first
+/// letter itself, which is only allowed for names of at least
+/// [`fuzzy::FIRST_LETTER_TYPO_LEN`] letters. Such names are also indexed
+/// by every form with up to [`fuzzy::max_typos`] letters deleted (two
+/// words that close always share one), and people in the same index entry
+/// with different initials are compared too. Memory stays bounded by the
+/// limit however many pairs match, and each person's ancestors are looked
+/// up at most once.
+pub fn scan_duplicates_with(doc: &TreeDocument, options: &ScanOptions) -> Option<DuplicateScan> {
     let people: Vec<Features> = doc.people().filter_map(Features::of).collect();
     let mut by_initial: BTreeMap<char, Vec<usize>> = BTreeMap::new();
-    let mut by_surname: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let mut by_deletion: BTreeMap<String, BTreeMap<char, Vec<usize>>> = BTreeMap::new();
     for (i, p) in people.iter().enumerate() {
         let Some(initial) = p.initial() else {
             continue; // No given name: never matches (see `compare_given`).
         };
         by_initial.entry(initial).or_default().push(i);
-        let long = p.given[0].chars().count() >= fuzzy::FIRST_LETTER_TYPO_LEN;
-        if long && !p.surname.is_empty() {
-            by_surname.entry(&p.surname).or_default().push(i);
+        let first: Vec<char> = p.given[0].chars().collect();
+        let budget = fuzzy::max_typos(first.len());
+        if first.len() >= fuzzy::FIRST_LETTER_TYPO_LEN && budget > 0 {
+            for key in deletion_forms(&first, budget) {
+                by_deletion
+                    .entry(key)
+                    .or_default()
+                    .entry(initial)
+                    .or_default()
+                    .push(i);
+            }
         }
     }
 
     let mut scan = Scan {
         doc,
-        limit,
+        limit: options.limit,
+        exclude: options.exclude.filter(|e| !e.is_empty()),
+        cancel: options.cancel,
+        until_check: CANCEL_CHECK_INTERVAL,
         ancestors: HashMap::new(),
         out: Vec::new(),
         total: 0,
@@ -145,27 +194,60 @@ pub fn scan_duplicates(doc: &TreeDocument, limit: usize) -> DuplicateScan {
     for block in by_initial.values() {
         for (k, &i) in block.iter().enumerate() {
             for &j in &block[k + 1..] {
-                scan.consider(&people[i], &people[j]);
+                scan.consider(&people[i], &people[j])?;
             }
         }
     }
-    // Pairs with the same initial were compared above.
-    for block in by_surname.values() {
-        for (k, &i) in block.iter().enumerate() {
-            for &j in &block[k + 1..] {
-                if people[i].initial() != people[j].initial() {
-                    scan.consider(&people[i], &people[j]);
+    // Different initials, sharing a deletion form; same-initial pairs
+    // were all compared above. A pair may share several forms.
+    let mut seen: HashSet<(usize, usize)> = HashSet::new();
+    for groups in by_deletion.values() {
+        let groups: Vec<&Vec<usize>> = groups.values().collect();
+        for (g, xs) in groups.iter().enumerate() {
+            for ys in &groups[g + 1..] {
+                for &i in xs.iter() {
+                    for &j in ys.iter() {
+                        if seen.insert((i.min(j), i.max(j))) {
+                            scan.consider(&people[i], &people[j])?;
+                        }
+                    }
                 }
             }
         }
     }
-    scan.finish()
+    Some(scan.finish())
+}
+
+/// `word` with every choice of up to `max` letters deleted (including
+/// `word` itself). Two words within `max` edits (insertions, deletions,
+/// substitutions or adjacent swaps) share at least one such form.
+fn deletion_forms(word: &[char], max: usize) -> BTreeSet<String> {
+    let mut forms = BTreeSet::from([word.iter().collect::<String>()]);
+    let mut frontier = vec![word.to_vec()];
+    for _ in 0..max {
+        let mut next = Vec::new();
+        for w in &frontier {
+            for k in 0..w.len() {
+                let mut v = w.clone();
+                v.remove(k);
+                if forms.insert(v.iter().collect()) {
+                    next.push(v);
+                }
+            }
+        }
+        frontier = next;
+    }
+    forms
 }
 
 /// Bounded collection of candidates during [`scan_duplicates`].
 struct Scan<'a> {
     doc: &'a TreeDocument,
     limit: usize,
+    exclude: Option<&'a BTreeSet<(PersonId, PersonId)>>,
+    cancel: Option<&'a AtomicBool>,
+    /// Comparisons left until the next cancellation check.
+    until_check: u32,
     /// Ancestors of each person checked so far.
     ancestors: HashMap<PersonId, BTreeSet<PersonId>>,
     out: Vec<DuplicateCandidate>,
@@ -173,16 +255,30 @@ struct Scan<'a> {
 }
 
 impl Scan<'_> {
-    fn consider(&mut self, x: &Features, y: &Features) {
+    /// Compares one pair; `None` once the scan was cancelled.
+    fn consider(&mut self, x: &Features, y: &Features) -> Option<()> {
+        self.until_check -= 1;
+        if self.until_check == 0 {
+            self.until_check = CANCEL_CHECK_INTERVAL;
+            if self.cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed)) {
+                return None;
+            }
+        }
+        // Reasons name the lower id first, whatever block found the pair.
+        let (x, y) = if x.id < y.id { (x, y) } else { (y, x) };
+        let pair = (x.id, y.id);
+        if self.exclude.is_some_and(|e| e.contains(&pair)) {
+            return Some(());
+        }
         let Some(c) = compare(x, y) else {
-            return;
+            return Some(());
         };
         // Someone's partner, ancestor or descendant is someone else.
         if self.doc.are_partners(c.a, c.b)
             || self.is_ancestor(c.a, c.b)
             || self.is_ancestor(c.b, c.a)
         {
-            return;
+            return Some(());
         }
         self.total += 1;
         self.out.push(c);
@@ -190,6 +286,7 @@ impl Scan<'_> {
         if self.out.len() >= self.limit.max(16).saturating_mul(2) {
             self.trim();
         }
+        Some(())
     }
 
     fn is_ancestor(&mut self, ancestor: PersonId, of: PersonId) -> bool {
@@ -905,6 +1002,157 @@ mod tests {
         let c = find_duplicate_candidates(&d);
         assert_eq!(c.len(), 1);
         assert!(c[0].reasons[0].starts_with("Similar given names"));
+    }
+
+    #[test]
+    fn first_letter_typo_with_a_fuzzy_or_missing_surname_is_found() {
+        for other in ["Catherine Smyth", "Catherine"] {
+            let (d, _) = doc(&[
+                person("Katherine Smith", "15 Feb 1900", ""),
+                person(other, "15 Feb 1900", ""),
+            ]);
+            let c = find_duplicate_candidates(&d);
+            assert_eq!(c.len(), 1, "{other}");
+        }
+    }
+
+    #[test]
+    fn deletion_forms_cover_close_words() {
+        let f = |w: &str| deletion_forms(&w.chars().collect::<Vec<_>>(), 2);
+        for (a, b) in [
+            ("katherine", "catherine"),
+            ("jonathan", "jonathon"),
+            ("elisabeth", "lisbeth"),
+            ("marianne", "amrianne"),
+        ] {
+            assert!(!f(a).is_disjoint(&f(b)), "{a} / {b}");
+        }
+        assert_eq!(f("abc").len(), 1 + 3 + 3);
+    }
+
+    /// Every pair `compare` accepts, by brute force.
+    fn exhaustive(d: &TreeDocument) -> Vec<DuplicateCandidate> {
+        let people: Vec<Features> = d.people().filter_map(Features::of).collect();
+        let mut out = Vec::new();
+        for (i, x) in people.iter().enumerate() {
+            for y in &people[i + 1..] {
+                if let Some(c) = compare(x, y) {
+                    if !d.are_partners(c.a, c.b)
+                        && !d.is_ancestor(c.a, c.b)
+                        && !d.is_ancestor(c.b, c.a)
+                    {
+                        out.push(c);
+                    }
+                }
+            }
+        }
+        out.sort_by(rank);
+        out
+    }
+
+    #[test]
+    fn blocking_finds_exactly_the_pairs_an_exhaustive_scan_does() {
+        let given = [
+            "Katherine",
+            "Catherine",
+            "Kathryn",
+            "Jonathan",
+            "Jonathon",
+            "Johnathan",
+            "John",
+            "Jon",
+            "J.",
+            "Mary",
+            "Marie",
+            "Ann",
+            "Anne",
+            "Elisabeth",
+            "Elizabeth",
+            "Lisbeth",
+            "Christopher",
+            "Kristopher",
+            "Aleksander",
+            "Alexander",
+        ];
+        let surnames = ["Smith", "Smyth", "", "Schmidt", "Lee", "Leigh", "Jr."];
+        let births = ["", "1900", "1901", "15 Feb 1900", "3 Mar 1900", "1950"];
+        let mut d = TreeDocument::new();
+        let mut n = 0usize;
+        for g in given {
+            for s in surnames {
+                // Not every combination, to keep the brute force quick.
+                let b = births[n % births.len()];
+                n += 1;
+                d.add_person(person(&format!("{g} {s}"), b, "")).unwrap();
+                d.add_person(person(&format!("{g} {s}"), births[(n * 7) % 6], ""))
+                    .unwrap();
+            }
+        }
+        // Some relatives too: they must be skipped the same way.
+        let ids: Vec<PersonId> = d.person_ids().collect();
+        d.add_child(ids[0], person("Katherine Smith", "1930", ""))
+            .unwrap();
+        d.link_partners(ids[2], ids[40]).unwrap();
+
+        let fast = scan_duplicates(&d, usize::MAX);
+        let slow = exhaustive(&d);
+        assert!(slow.len() > 50, "the sample has many matches");
+        let label = |c: &DuplicateCandidate| {
+            let name = |id| d.person(id).map(|p| p.data.name.clone()).unwrap();
+            format!("{} / {}", name(c.a), name(c.b))
+        };
+        let missing: Vec<String> = slow
+            .iter()
+            .filter(|c| !fast.candidates.contains(c))
+            .map(label)
+            .collect();
+        let extra: Vec<String> = fast
+            .candidates
+            .iter()
+            .filter(|c| !slow.contains(c))
+            .map(label)
+            .collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "missing {missing:?}, extra {extra:?}"
+        );
+        assert_eq!(fast.candidates, slow, "same order");
+        assert_eq!(fast.total, slow.len());
+    }
+
+    #[test]
+    fn excluded_pairs_make_room_for_the_next_ones() {
+        let people: Vec<PersonData> = (0..6).map(|_| person("Ann Lee", "", "")).collect();
+        let (d, ids) = doc(&people);
+        let top = scan_duplicates(&d, 2);
+        let exclude: BTreeSet<_> = top
+            .candidates
+            .iter()
+            .map(DuplicateCandidate::pair)
+            .collect();
+        let options = ScanOptions {
+            exclude: Some(&exclude),
+            ..ScanOptions::new(2)
+        };
+        let next = scan_duplicates_with(&d, &options).unwrap();
+        assert_eq!(next.total, top.total - 2);
+        assert_eq!(next.candidates.len(), 2);
+        assert!(next.candidates.iter().all(|c| !exclude.contains(&c.pair())));
+        assert_eq!(next.candidates[0].pair(), (ids[0], ids[3]));
+    }
+
+    #[test]
+    fn cancelled_scan_returns_none() {
+        let people: Vec<PersonData> = (0..100).map(|_| person("Ann Lee", "", "")).collect();
+        let (d, _) = doc(&people);
+        let cancel = AtomicBool::new(true);
+        let options = ScanOptions {
+            cancel: Some(&cancel),
+            ..ScanOptions::new(10)
+        };
+        assert_eq!(scan_duplicates_with(&d, &options), None);
+        cancel.store(false, AtomicOrdering::Relaxed);
+        assert!(scan_duplicates_with(&d, &options).is_some());
     }
 
     #[test]

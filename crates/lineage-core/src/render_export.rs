@@ -281,6 +281,12 @@ fn fonts() -> &'static Fonts {
             options: usvg::Options {
                 font_family: family,
                 fontdb: Arc::new(db),
+                font_resolver: usvg::FontResolver {
+                    select_font: usvg::FontResolver::default_font_selector(),
+                    select_fallback: Box::new(|c, used, db| {
+                        select_fallback(db, c, used, &is_placeholder_font)
+                    }),
+                },
                 ..usvg::Options::default()
             },
             attrs,
@@ -305,26 +311,57 @@ pub fn missing_glyphs(doc: &TreeDocument) -> Vec<char> {
         .into_iter()
         .filter(|c| !c.is_whitespace() && !c.is_control())
         .filter(|&c| {
-            !db.faces().filter(|f| !is_placeholder_font(f)).any(|f| {
-                db.with_face_data(f.id, |data, index| {
-                    ttf_parser::Face::parse(data, index)
-                        .ok()
-                        .and_then(|face| face.glyph_index(c))
-                        .is_some()
-                })
-                .unwrap_or(false)
-            })
+            !db.faces()
+                .any(|f| !is_placeholder_font(f) && face_has_char(db, f.id, c))
         })
         .collect()
+}
+
+fn face_has_char(db: &usvg::fontdb::Database, id: usvg::fontdb::ID, c: char) -> bool {
+    db.with_face_data(id, |data, index| {
+        ttf_parser::Face::parse(data, index)
+            .ok()
+            .and_then(|face| face.glyph_index(c))
+            .is_some()
+    })
+    .unwrap_or(false)
+}
+
+/// Per-character fallback for text shaping: the first face, in database
+/// order, that is not already in use, is not a placeholder (`skip`), is
+/// stylistically compatible with the primary face and has a glyph for `c`.
+/// Mirrors usvg's default selector plus the placeholder filter, so the
+/// renderer and [`missing_glyphs`] agree on what counts as covered.
+fn select_fallback(
+    db: &usvg::fontdb::Database,
+    c: char,
+    used: &[usvg::fontdb::ID],
+    skip: &dyn Fn(&usvg::fontdb::FaceInfo) -> bool,
+) -> Option<usvg::fontdb::ID> {
+    let base = used.first().and_then(|id| db.face(*id));
+    db.faces()
+        .filter(|f| !used.contains(&f.id) && !skip(f))
+        .filter(|f| {
+            // Same leniency as usvg: reject only faces differing in all three.
+            base.is_none_or(|b| {
+                b.style == f.style || b.weight == f.weight || b.stretch == f.stretch
+            })
+        })
+        .find(|f| face_has_char(db, f.id, c))
+        .map(|f| f.id)
 }
 
 /// Catch-all fonts (macOS ".LastResort") map every code point to a
 /// placeholder box, so they do not count as covering a character.
 fn is_placeholder_font(face: &usvg::fontdb::FaceInfo) -> bool {
-    face.families.iter().any(|(name, _)| {
-        let n: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
-        n.eq_ignore_ascii_case("LastResort")
-    })
+    face.families
+        .iter()
+        .any(|(name, _)| is_placeholder_family(name))
+}
+
+fn is_placeholder_family(name: &str) -> bool {
+    let n: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
+    n.eq_ignore_ascii_case("LastResort")
 }
 
 /// The (truncated) name and life-span lines of every card.
@@ -346,9 +383,15 @@ fn num(v: f32) -> String {
     num_prec(v, 2)
 }
 
-/// Number formatting for transforms, where scales can be tiny: six decimals.
-fn num6(v: f32) -> String {
-    num_prec(v, 6)
+/// Number formatting for transforms, where scales can be tiny: the
+/// shortest decimal that round-trips to the same `f32` (Rust's `Display`
+/// never uses exponent notation, which SVG number syntax would also allow).
+fn num_exact(v: f32) -> String {
+    if v == 0.0 {
+        "0".to_owned()
+    } else {
+        format!("{v}")
+    }
 }
 
 fn num_prec(v: f32, decimals: usize) -> String {
@@ -448,10 +491,10 @@ fn build_svg(doc: &TreeDocument, layout: &TreeLayout, frame: Frame, font: &str) 
 
     s.push_str(&format!(
         "<g id=\"tree\" transform=\"matrix({} 0 0 {} {} {})\">\n",
-        num6(frame.scale),
-        num6(frame.scale),
-        num6(frame.tx),
-        num6(frame.ty)
+        num_exact(frame.scale),
+        num_exact(frame.scale),
+        num_exact(frame.tx),
+        num_exact(frame.ty)
     ));
 
     // Connectors first so cards sit on top of them.
@@ -882,9 +925,21 @@ mod tests {
         assert_eq!(num(1.5), "1.5");
         assert_eq!(num(-0.001), "0");
         assert_eq!(num(2.126), "2.13");
-        assert_eq!(num6(0.003256), "0.003256");
-        assert_eq!(num6(-0.0000001), "0");
-        assert_eq!(num6(-1234.5), "-1234.5");
+        assert_eq!(num_exact(0.003256), "0.003256");
+        assert_eq!(num_exact(-0.0), "0");
+        assert_eq!(num_exact(-1234.5), "-1234.5");
+        for v in [
+            3.2563e-3f32,
+            1.0e-9,
+            7.123_457e-4,
+            12_345.679,
+            -98_765.43,
+            0.1,
+        ] {
+            let s = num_exact(v);
+            assert!(!s.contains('e'), "{s}");
+            assert_eq!(s.parse::<f32>().unwrap(), v, "{s} round-trips");
+        }
     }
 
     /// Parses the SVG fed to the PDF renderer and returns the page size and
@@ -920,13 +975,107 @@ mod tests {
             b.bottom()
         );
 
-        // A tree needing a scale below 0.005 still maps onto the page.
+        // A tree needing a scale below 0.005 keeps every digit of it.
         let layout = layout_of(&doc_of(20_000));
         let frame = pdf_frame(layout.bounds);
         assert!(frame.scale < 0.005, "{}", frame.scale);
         let svg = build_svg(&doc_of(20_000), &layout, frame, &fonts().attrs);
-        assert!(svg.contains(&format!("matrix({} 0 0", num6(frame.scale))));
-        assert_ne!(num6(frame.scale), "0");
+        assert!(svg.contains(&format!("matrix({} 0 0", num_exact(frame.scale))));
+        assert_eq!(num_exact(frame.scale).parse::<f32>().unwrap(), frame.scale);
+        assert_ne!(num_exact(frame.scale), "0");
+    }
+
+    /// Two cards 4.4 million layout units apart (scale ≈ 0.0033) and one far
+    /// off the origin: the rendered cards must stay inside the margins.
+    #[test]
+    fn synthetic_huge_layout_stays_inside_pdf_margins() {
+        use crate::layout::NodeLayout;
+        let mut d = TreeDocument::new();
+        let ids: Vec<_> = (0..3)
+            .map(|i| d.add_person(PersonData::named(format!("P{i}"))).unwrap())
+            .collect();
+        let card = |x: f32, y: f32| NodeLayout {
+            rect: Rect::new(x, y, 180.0, 64.0),
+            generation: 0,
+        };
+        let mut layout = TreeLayout::default();
+        layout.nodes.insert(ids[0], card(-1_234_567.0, 0.0));
+        layout.nodes.insert(ids[1], card(3_165_253.0, 154.0));
+        layout.nodes.insert(ids[2], card(987_654.3, 77_777.0));
+        layout.bounds = layout
+            .nodes
+            .values()
+            .map(|n| n.rect)
+            .reduce(|a, b| a.union(&b))
+            .unwrap();
+        assert!(layout.bounds.w >= 4_400_000.0, "{}", layout.bounds.w);
+
+        let frame = pdf_frame(layout.bounds);
+        assert!(frame.scale < 0.005);
+        let tree = parse_svg(&build_svg(&d, &layout, frame, &fonts().attrs)).unwrap();
+        let (pw, ph) = (tree.size().width(), tree.size().height());
+        assert!(pw <= PDF_MAX_PAGE_PT + 0.01 && ph <= PDF_MAX_PAGE_PT + 0.01);
+        let b = tree.node_by_id("people").unwrap().abs_bounding_box();
+        let eps = 0.05;
+        assert!(b.left() >= PDF_MARGIN_PT - eps, "left {}", b.left());
+        assert!(b.top() >= PDF_MARGIN_PT - eps, "top {}", b.top());
+        assert!(
+            b.right() <= pw - PDF_MARGIN_PT + eps,
+            "right {} / {pw}",
+            b.right()
+        );
+        assert!(
+            b.bottom() <= ph - PDF_MARGIN_PT + eps,
+            "bottom {} / {ph}",
+            b.bottom()
+        );
+        // ...and actually span the printable width (nothing collapsed).
+        assert!(
+            (b.width() - (pw - 2.0 * PDF_MARGIN_PT)).abs() < 0.5,
+            "{}",
+            b.width()
+        );
+
+        let pdf = svg2pdf::to_pdf(
+            &tree,
+            svg2pdf::ConversionOptions::default(),
+            svg2pdf::PageOptions { dpi: 72.0 },
+        )
+        .unwrap();
+        assert_pdf(&pdf);
+        let (mw, mh) = media_box(&pdf);
+        assert!((mw - pw).abs() < 0.5 && (mh - ph).abs() < 0.5);
+    }
+
+    #[test]
+    fn fallback_skips_placeholder_faces_ordered_first() {
+        // Base face, then a "placeholder" copy of Hack, then the real Hack.
+        let mut db = usvg::fontdb::Database::new();
+        let load = |db: &mut usvg::fontdb::Database, bytes: &'static [u8]| {
+            db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(bytes)))[0]
+        };
+        let base = load(&mut db, epaint_default_fonts::UBUNTU_LIGHT);
+        let placeholder = load(&mut db, epaint_default_fonts::HACK_REGULAR);
+        let real = load(&mut db, epaint_default_fonts::HACK_REGULAR);
+        // A character Hack has and the base face lacks.
+        let c = ('\u{2500}'..='\u{25FF}')
+            .find(|&c| face_has_char(&db, placeholder, c) && !face_has_char(&db, base, c))
+            .expect("Hack covers box drawing beyond Ubuntu");
+
+        let skip_first = |f: &usvg::fontdb::FaceInfo| f.id == placeholder;
+        let no_skip = |_: &usvg::fontdb::FaceInfo| false;
+        assert_eq!(
+            select_fallback(&db, c, &[base], &no_skip),
+            Some(placeholder)
+        );
+        assert_eq!(select_fallback(&db, c, &[base], &skip_first), Some(real));
+        assert_eq!(select_fallback(&db, c, &[base, real], &skip_first), None);
+        assert_eq!(select_fallback(&db, '\u{378}', &[base], &skip_first), None);
+
+        // The production filter recognises the macOS catch-all by name.
+        assert!(is_placeholder_family(".LastResort"));
+        assert!(is_placeholder_family("Last Resort"));
+        assert!(!is_placeholder_family("Hack"));
     }
 
     #[test]
@@ -955,43 +1104,70 @@ mod tests {
         for c in "TaroZoëÑúñezἈθηνᾶИван&/".chars() {
             assert!(!missing.contains(&c), "{c:?} must be covered");
         }
-        // CJK comes from system fonts when installed; any gap is reported.
-        let has_cjk_font = !missing.contains(&'山');
-        let tree = parse_svg(&build_svg(
-            &d,
-            &layout_of(&d),
-            Frame::padded(layout_of(&d).bounds, PADDING),
-            &fonts().attrs,
-        ))
-        .unwrap();
-        let mut glyphs = 0;
-        fn count(g: &usvg::Group, n: &mut usize) {
-            for c in g.children() {
-                match c {
-                    usvg::Node::Group(g) => count(g, n),
-                    usvg::Node::Text(t) => {
-                        *n += t
-                            .layouted()
-                            .iter()
-                            .map(|s| s.positioned_glyphs.iter().filter(|g| g.id.0 != 0).count())
-                            .sum::<usize>()
-                    }
-                    _ => {}
-                }
-            }
-        }
-        count(tree.root(), &mut glyphs);
-        assert!(glyphs > 20);
-        if has_cjk_font {
-            assert!(
-                !missing.contains(&'김'),
-                "Hangul usually ships with CJK fonts"
+
+        // Every other script is checked on its own: covered scripts render
+        // with real glyphs only, uncovered ones are reported and show .notdef.
+        for (script, name) in [
+            ("Han", "山田太郎"),
+            ("Hangul", "김민준"),
+            ("Arabic", "محمد"),
+            ("Devanagari", "अर्जुन"),
+            ("Greek", "Ἀθηνᾶ"),
+            ("Cyrillic", "Иван"),
+        ] {
+            let mut one = TreeDocument::new();
+            one.add_person(PersonData::named(name)).unwrap();
+            let gaps = missing_glyphs(&one);
+            let layout = layout_of(&one);
+            let svg = build_svg(
+                &one,
+                &layout,
+                Frame::padded(layout.bounds, PADDING),
+                &fonts().attrs,
             );
+            let (real, notdef) = glyph_counts(&parse_svg(&svg).unwrap());
+            if gaps.is_empty() {
+                assert!(real > 0, "{script}: glyphs drawn");
+                assert_eq!(notdef, 0, "{script}: covered, so no .notdef boxes");
+            } else {
+                assert!(gaps.iter().all(|c| name.contains(*c)), "{script}: {gaps:?}");
+                assert!(notdef > 0, "{script}: reported gaps are visible boxes");
+                assert!(
+                    !matches!(script, "Greek" | "Cyrillic"),
+                    "{script} is in the embedded font"
+                );
+            }
         }
 
         let (w, h) = png_dims(&export_tree_png(&d).unwrap());
         assert!(w > 0 && h > 0);
         assert_pdf(&export_tree_pdf(&d).unwrap());
+    }
+
+    /// (real glyphs, .notdef glyphs) across all text in `tree`.
+    fn glyph_counts(tree: &usvg::Tree) -> (usize, usize) {
+        fn walk(g: &usvg::Group, n: &mut (usize, usize)) {
+            for c in g.children() {
+                match c {
+                    usvg::Node::Group(g) => walk(g, n),
+                    usvg::Node::Text(t) => {
+                        for span in t.layouted() {
+                            for glyph in &span.positioned_glyphs {
+                                if glyph.id.0 == 0 {
+                                    n.1 += 1;
+                                } else {
+                                    n.0 += 1;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut n = (0, 0);
+        walk(tree.root(), &mut n);
+        n
     }
 
     #[test]
@@ -1000,6 +1176,16 @@ mod tests {
         // U+0378 is unassigned, so no font can contain it.
         d.add_person(person("Ann\u{378}", "1900", "")).unwrap();
         assert_eq!(missing_glyphs(&d), vec!['\u{378}']);
+        // The renderer agrees: the gap is a .notdef box, not a placeholder
+        // face's glyph (macOS .LastResort covers every code point).
+        let layout = layout_of(&d);
+        let svg = build_svg(
+            &d,
+            &layout,
+            Frame::padded(layout.bounds, PADDING),
+            &fonts().attrs,
+        );
+        assert_eq!(glyph_counts(&parse_svg(&svg).unwrap()).1, 1);
         assert!(missing_glyphs(&family()).is_empty());
         assert!(missing_glyphs(&TreeDocument::new()).is_empty());
     }

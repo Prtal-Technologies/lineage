@@ -17,8 +17,13 @@
 //!   together with an agreeing date or place;
 //! * different suffixes ("Jr." / "Sr.") mean different people;
 //! * clearly conflicting birth or death years outweigh a matching name;
+//!   different plain dates in the same year and different places count
+//!   against a pair;
 //! * a person is never paired with themselves, a partner, an ancestor or a
 //!   descendant, and every pair is reported once.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::dates::normalize_date;
 use crate::fuzzy;
@@ -29,6 +34,9 @@ use crate::places::normalize_place;
 const MIN_SCORE: i32 = 60;
 /// Score from which a pair without conflicting facts is [`Confidence::High`].
 const HIGH_SCORE: i32 = 95;
+
+/// Candidates [`find_duplicate_candidates`] returns at most.
+pub const DEFAULT_CANDIDATE_LIMIT: usize = 200;
 
 /// Year gap (between year ranges) still counted as "close".
 const CLOSE_YEARS: u32 = 2;
@@ -74,35 +82,145 @@ impl DuplicateCandidate {
     }
 }
 
-/// Finds pairs of people in `doc` that may be duplicates.
+/// The result of [`scan_duplicates`]: the most likely candidates, at most
+/// the requested limit, and how many pairs matched in all.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DuplicateScan {
+    /// Most likely first; see [`find_duplicate_candidates`].
+    pub candidates: Vec<DuplicateCandidate>,
+    /// Number of matching pairs before the limit was applied.
+    pub total: usize,
+}
+
+impl DuplicateScan {
+    /// Whether some matching pairs were left out to respect the limit.
+    pub fn truncated(&self) -> bool {
+        self.total > self.candidates.len()
+    }
+}
+
+/// Finds pairs of people in `doc` that may be duplicates, keeping at most
+/// [`DEFAULT_CANDIDATE_LIMIT`] (the most likely ones); use
+/// [`scan_duplicates`] to choose the limit or learn whether pairs were
+/// left out.
 ///
 /// Unnamed people are skipped. The result is sorted by confidence and
 /// score (most likely first), then by the two person ids, so it is
 /// deterministic for a given tree. The tree is not modified.
 pub fn find_duplicate_candidates(doc: &TreeDocument) -> Vec<DuplicateCandidate> {
+    scan_duplicates(doc, DEFAULT_CANDIDATE_LIMIT).candidates
+}
+
+/// Like [`find_duplicate_candidates`] with at most `limit` candidates.
+///
+/// Rather than comparing every pair, people are grouped by the first
+/// letter of their given name (a duplicate's given names must agree
+/// exactly, by a typo or as an initial, which all keep that letter); only
+/// a typo in the first letter of a long given name crosses groups, so
+/// people with such names are also grouped by exact surname. Memory stays
+/// bounded by `limit` however many pairs match, and each person's
+/// ancestors are looked up at most once.
+pub fn scan_duplicates(doc: &TreeDocument, limit: usize) -> DuplicateScan {
     let people: Vec<Features> = doc.people().filter_map(Features::of).collect();
-    let mut out = Vec::new();
-    for (i, x) in people.iter().enumerate() {
-        for y in &people[i + 1..] {
-            let Some(c) = compare(x, y) else {
-                continue;
-            };
-            // Someone's partner, ancestor or descendant is someone else.
-            if doc.are_partners(c.a, c.b) || doc.is_ancestor(c.a, c.b) || doc.is_ancestor(c.b, c.a)
-            {
-                continue;
-            }
-            out.push(c);
+    let mut by_initial: BTreeMap<char, Vec<usize>> = BTreeMap::new();
+    let mut by_surname: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, p) in people.iter().enumerate() {
+        let Some(initial) = p.initial() else {
+            continue; // No given name: never matches (see `compare_given`).
+        };
+        by_initial.entry(initial).or_default().push(i);
+        let long = p.given[0].chars().count() >= fuzzy::FIRST_LETTER_TYPO_LEN;
+        if long && !p.surname.is_empty() {
+            by_surname.entry(&p.surname).or_default().push(i);
         }
     }
-    out.sort_by(|p, q| {
-        q.confidence
-            .cmp(&p.confidence)
-            .then(q.score.cmp(&p.score))
-            .then(p.a.cmp(&q.a))
-            .then(p.b.cmp(&q.b))
-    });
-    out
+
+    let mut scan = Scan {
+        doc,
+        limit,
+        ancestors: HashMap::new(),
+        out: Vec::new(),
+        total: 0,
+    };
+    for block in by_initial.values() {
+        for (k, &i) in block.iter().enumerate() {
+            for &j in &block[k + 1..] {
+                scan.consider(&people[i], &people[j]);
+            }
+        }
+    }
+    // Pairs with the same initial were compared above.
+    for block in by_surname.values() {
+        for (k, &i) in block.iter().enumerate() {
+            for &j in &block[k + 1..] {
+                if people[i].initial() != people[j].initial() {
+                    scan.consider(&people[i], &people[j]);
+                }
+            }
+        }
+    }
+    scan.finish()
+}
+
+/// Bounded collection of candidates during [`scan_duplicates`].
+struct Scan<'a> {
+    doc: &'a TreeDocument,
+    limit: usize,
+    /// Ancestors of each person checked so far.
+    ancestors: HashMap<PersonId, BTreeSet<PersonId>>,
+    out: Vec<DuplicateCandidate>,
+    total: usize,
+}
+
+impl Scan<'_> {
+    fn consider(&mut self, x: &Features, y: &Features) {
+        let Some(c) = compare(x, y) else {
+            return;
+        };
+        // Someone's partner, ancestor or descendant is someone else.
+        if self.doc.are_partners(c.a, c.b)
+            || self.is_ancestor(c.a, c.b)
+            || self.is_ancestor(c.b, c.a)
+        {
+            return;
+        }
+        self.total += 1;
+        self.out.push(c);
+        // Keep memory bounded: drop all but the best `limit` now and then.
+        if self.out.len() >= self.limit.max(16).saturating_mul(2) {
+            self.trim();
+        }
+    }
+
+    fn is_ancestor(&mut self, ancestor: PersonId, of: PersonId) -> bool {
+        let doc = self.doc;
+        self.ancestors
+            .entry(of)
+            .or_insert_with(|| doc.ancestors(of))
+            .contains(&ancestor)
+    }
+
+    fn trim(&mut self) {
+        self.out.sort_by(rank);
+        self.out.truncate(self.limit);
+    }
+
+    fn finish(mut self) -> DuplicateScan {
+        self.trim();
+        DuplicateScan {
+            candidates: self.out,
+            total: self.total,
+        }
+    }
+}
+
+/// Most likely first, then by person ids.
+fn rank(p: &DuplicateCandidate, q: &DuplicateCandidate) -> Ordering {
+    q.confidence
+        .cmp(&p.confidence)
+        .then(q.score.cmp(&p.score))
+        .then(p.a.cmp(&q.a))
+        .then(p.b.cmp(&q.b))
 }
 
 /// The comparable facts of one person, normalised once.
@@ -123,6 +241,11 @@ struct Features {
 }
 
 impl Features {
+    /// First letter of the first given name.
+    fn initial(&self) -> Option<char> {
+        self.given.first().and_then(|w| w.chars().next())
+    }
+
     fn of(p: &Person) -> Option<Features> {
         if p.data.name.trim().is_empty() && p.data.name_parts.is_empty() {
             return None;
@@ -149,10 +272,12 @@ impl Features {
     }
 }
 
-/// A date in standard form and the range of years it mentions.
+/// A date in standard form, the range of years it mentions and, for a
+/// plain date without qualifiers, its `(day, month, year)`.
 struct DateFact {
     text: String,
     years: Option<(u32, u32)>,
+    exact: Option<(Option<u32>, Option<u32>, u32)>,
 }
 
 impl DateFact {
@@ -173,9 +298,41 @@ impl DateFact {
                 Some((lo, hi)) => (lo.min(y), hi.max(y)),
             });
         }
-        DateFact { text, years }
+        let exact = exact_date(&text);
+        DateFact { text, years, exact }
     }
 }
+
+/// `(day, month, year)` of a plain date in standard form: "15 Feb 1944",
+/// "Feb 1944" or "1944"; `None` for qualified, ranged or free-form dates.
+fn exact_date(text: &str) -> Option<(Option<u32>, Option<u32>, u32)> {
+    let month = |w: &str| {
+        MONTHS
+            .iter()
+            .position(|m| m.eq_ignore_ascii_case(w))
+            .map(|i| i as u32 + 1)
+    };
+    let year = |w: &str| {
+        (w.len() <= 4 && w.chars().all(|c| c.is_ascii_digit()))
+            .then(|| w.parse::<u32>().ok())
+            .flatten()
+            .filter(|&y| y > 0)
+    };
+    let words: Vec<&str> = text.split_whitespace().collect();
+    match words[..] {
+        [y] => Some((None, None, year(y)?)),
+        [m, y] => Some((None, Some(month(m)?), year(y)?)),
+        [d, m, y] => {
+            let day = d.parse::<u32>().ok().filter(|d| (1..=31).contains(d))?;
+            Some((Some(day), Some(month(m)?), year(y)?))
+        }
+        _ => None,
+    }
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 /// A place in normalised form, plus a case-folded key and its first
 /// (most specific) segment.
@@ -183,17 +340,25 @@ struct PlaceFact {
     text: String,
     key: String,
     locality: String,
+    /// Every folded segment, most specific first.
+    segments: Vec<String>,
 }
 
 impl PlaceFact {
     fn of(raw: &str) -> PlaceFact {
         let text = normalize_place(raw);
         let key = fold(&text);
-        let locality = key.split(',').next().unwrap_or("").trim().to_owned();
+        let segments: Vec<String> = key
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let locality = segments.first().cloned().unwrap_or_default();
         PlaceFact {
             text,
             key,
             locality,
+            segments,
         }
     }
 }
@@ -236,7 +401,8 @@ fn compare(x: &Features, y: &Features) -> Option<DuplicateCandidate> {
         ("death", &x.death_place, &y.death_place),
     ] {
         if let Some((s, reason)) = compare_places(label, px, py) {
-            support = true;
+            conflict |= s < 0;
+            support |= s > 0;
             score += s;
             reasons.push(reason);
         }
@@ -323,6 +489,15 @@ fn compare_dates(
     if x.text.eq_ignore_ascii_case(&y.text) {
         return Some((same_date, format!("Same {label} date ({})", x.text)));
     }
+    // Two plain dates in the same year whose months or days disagree are
+    // different dates, not a matching year.
+    if let (Some((dx, mx, yx)), Some((dy, my, yy))) = (x.exact, y.exact) {
+        let differ =
+            |a: Option<u32>, b: Option<u32>| matches!((a, b), (Some(a), Some(b)) if a != b);
+        if yx == yy && (differ(mx, my) || differ(dx, dy)) {
+            return Some((-20, format!("{cap} dates differ ({} / {})", x.text, y.text)));
+        }
+    }
     // Gap between the two year ranges; 0 when they overlap.
     let gap = if rx.1 < ry.0 {
         ry.0 - rx.1
@@ -338,6 +513,9 @@ fn compare_dates(
     })
 }
 
+/// Points for two places of one kind: agreement, consistency (one inside
+/// the other) or a penalty for different places; `None` when either is
+/// unknown.
 fn compare_places(label: &str, x: &PlaceFact, y: &PlaceFact) -> Option<(i32, String)> {
     if x.key.is_empty() || y.key.is_empty() {
         return None;
@@ -345,13 +523,24 @@ fn compare_places(label: &str, x: &PlaceFact, y: &PlaceFact) -> Option<(i32, Str
     if x.key == y.key {
         return Some((15, format!("Same {label} place ({})", x.text)));
     }
-    if !x.locality.is_empty() && x.locality == y.locality {
+    // One place inside the other ("Leeds" / "Headingley, Leeds",
+    // "England" / "Leeds, England") is consistent; anything else names
+    // different places.
+    if y.segments.contains(&x.locality) || x.segments.contains(&y.locality) {
         return Some((
             8,
             format!("Similar {label} places ({} / {})", x.text, y.text),
         ));
     }
-    None
+    Some((
+        -15,
+        format!(
+            "{} places differ ({} / {})",
+            capitalize(label),
+            x.text,
+            y.text
+        ),
+    ))
 }
 
 /// Whether two folded words differ by a small typo: at most
@@ -624,11 +813,114 @@ mod tests {
     }
 
     #[test]
+    fn different_dates_in_the_same_year_count_against_a_pair() {
+        for (x, y) in [
+            ("15 Feb 1944", "3 Mar 1944"),
+            ("15 Feb 1944", "16 Feb 1944"),
+        ] {
+            let (d, _) = doc(&[person("Anna Berg", x, ""), person("Anna Berg", y, "")]);
+            let c = find_duplicate_candidates(&d);
+            assert_eq!(c.len(), 1, "{x} / {y}");
+            assert_eq!(c[0].confidence, Confidence::Medium);
+            assert_eq!(c[0].score, 45 + 40 - 20);
+            assert!(c[0]
+                .reasons
+                .iter()
+                .any(|r| r == &format!("Birth dates differ ({x} / {y})")));
+        }
+        // A less precise date in the same year still agrees.
+        let (d, _) = doc(&[
+            person("Anna Berg", "Feb 1944", ""),
+            person("Anna Berg", "15 Feb 1944", ""),
+        ]);
+        let c = find_duplicate_candidates(&d);
+        assert!(c[0]
+            .reasons
+            .iter()
+            .any(|r| r.starts_with("Birth years match")));
+        // Different dates don't count as support for a typo'd name.
+        let (d, _) = doc(&[
+            person("Jonathan Smith", "15 Feb 1944", ""),
+            person("Jonathon Smith", "3 Mar 1944", ""),
+        ]);
+        assert!(find_duplicate_candidates(&d).is_empty());
+    }
+
+    #[test]
+    fn different_places_count_against_a_pair() {
+        let mut a = person("Mary Jones", "1900", "");
+        a.birth_place = "York, England".into();
+        let mut b = a.clone();
+        b.birth_place = "London, England".into();
+        let (d, _) = doc(&[a.clone(), b]);
+        let c = find_duplicate_candidates(&d);
+        assert_eq!(c[0].score, 45 + 40 + 30 - 15);
+        assert_eq!(
+            c[0].confidence,
+            Confidence::Medium,
+            "conflict caps confidence"
+        );
+        assert!(c[0]
+            .reasons
+            .iter()
+            .any(|r| r == "Birth places differ (York, England / London, England)"));
+
+        // A place inside the other is consistent.
+        for other in ["England", "Acomb, York, England"] {
+            let mut b = a.clone();
+            b.birth_place = other.into();
+            let (d, _) = doc(&[a.clone(), b]);
+            let c = find_duplicate_candidates(&d);
+            assert!(
+                c[0].reasons
+                    .iter()
+                    .any(|r| r.starts_with("Similar birth places")),
+                "{other}"
+            );
+            assert_eq!(c[0].confidence, Confidence::High);
+        }
+    }
+
+    #[test]
+    fn scan_is_bounded_and_reports_truncation() {
+        let people: Vec<PersonData> = (0..30).map(|_| person("Ann Lee", "", "")).collect();
+        let (d, _) = doc(&people);
+        let scan = scan_duplicates(&d, 10);
+        assert_eq!(scan.total, 30 * 29 / 2);
+        assert_eq!(scan.candidates.len(), 10);
+        assert!(scan.truncated());
+        // The kept candidates are the first ones of the full ranking.
+        let full = scan_duplicates(&d, usize::MAX);
+        assert!(!full.truncated());
+        assert_eq!(&full.candidates[..10], &scan.candidates[..]);
+        assert_eq!(find_duplicate_candidates(&d).len(), DEFAULT_CANDIDATE_LIMIT);
+    }
+
+    #[test]
+    fn first_letter_typo_in_a_long_given_name_crosses_blocks() {
+        let (d, _) = doc(&[
+            person("Katherine Smith", "1900", ""),
+            person("Catherine Smith", "1900", ""),
+        ]);
+        let c = find_duplicate_candidates(&d);
+        assert_eq!(c.len(), 1);
+        assert!(c[0].reasons[0].starts_with("Similar given names"));
+    }
+
+    #[test]
     fn year_ranges_are_read_from_dates() {
         assert_eq!(DateFact::of("Bet 1880 and 1890").years, Some((1880, 1890)));
         assert_eq!(DateFact::of("15 Feb 1944").years, Some((1944, 1944)));
         assert_eq!(DateFact::of("1750/51").years, Some((1750, 1750)));
         assert_eq!(DateFact::of("unknown").years, None);
         assert_eq!(DateFact::of("").years, None);
+        assert_eq!(
+            DateFact::of("15 feb 1944").exact,
+            Some((Some(15), Some(2), 1944))
+        );
+        assert_eq!(DateFact::of("Feb 1944").exact, Some((None, Some(2), 1944)));
+        assert_eq!(DateFact::of("1944").exact, Some((None, None, 1944)));
+        assert_eq!(DateFact::of("Abt 1944").exact, None);
+        assert_eq!(DateFact::of("Bet 1880 and 1890").exact, None);
     }
 }

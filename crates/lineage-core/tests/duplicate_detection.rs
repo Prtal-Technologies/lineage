@@ -103,3 +103,27 @@ fn empty_and_single_person_trees_have_no_candidates() {
     d.add_person(PersonData::named("Only One")).unwrap();
     assert!(find_duplicate_candidates(&d).is_empty());
 }
+
+#[test]
+fn large_tree_with_many_identical_names_stays_bounded() {
+    use lineage_core::{scan_duplicates, DEFAULT_CANDIDATE_LIMIT};
+    let mut d = TreeDocument::new();
+    // Many distinct people (spread over name blocks) and a pathological
+    // run of identical names.
+    for i in 0..2000u32 {
+        let given = format!("{}{}", char::from(b'a' + (i % 26) as u8), i);
+        d.add_person(person(&format!("{given} Family{i}"), "", "", ""))
+            .unwrap();
+    }
+    for _ in 0..600 {
+        d.add_person(person("Ann Lee", "", "", "")).unwrap();
+    }
+    let scan = scan_duplicates(&d, DEFAULT_CANDIDATE_LIMIT);
+    assert_eq!(scan.total, 600 * 599 / 2);
+    assert_eq!(scan.candidates.len(), DEFAULT_CANDIDATE_LIMIT);
+    assert!(scan.truncated());
+    let ids: Vec<_> = scan.candidates.iter().map(|c| c.pair()).collect();
+    let mut sorted = ids.clone();
+    sorted.sort();
+    assert_eq!(ids, sorted, "equal scores are ordered by ids");
+}

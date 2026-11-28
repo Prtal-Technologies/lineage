@@ -1,0 +1,196 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Release build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-latest
+            targets: x86_64-unknown-linux-gnu
+          - name: windows-x64
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
+          - name: macos
+            os: macos-latest
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libgl1-mesa-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        shell: bash
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          set -euo pipefail
+          for TARGET in $TARGETS; do
+            echo "::group::cargo build --target $TARGET"
+            cargo build --locked --release -p lineage-app --target "$TARGET"
+            echo "::endgroup::"
+          done
+
+      - name: Package binaries
+        shell: bash
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then VERSION="$GITHUB_REF_NAME"; else VERSION="$GITHUB_SHA"; fi
+          SAFE_VERSION="$(printf '%s' "$VERSION" | tr -c 'A-Za-z0-9._-' '-')"
+          rm -rf dist
+          mkdir -p dist
+          for TARGET in $TARGETS; do
+            case "$TARGET" in
+              x86_64-unknown-linux-gnu) NAME=linux-x64; BIN=lineage; ARCHIVE_KIND=tar.gz ;;
+              x86_64-pc-windows-msvc) NAME=windows-x64; BIN=lineage.exe; ARCHIVE_KIND=zip ;;
+              aarch64-apple-darwin) NAME=macos-arm64; BIN=lineage; ARCHIVE_KIND=tar.gz ;;
+              x86_64-apple-darwin) NAME=macos-x64; BIN=lineage; ARCHIVE_KIND=tar.gz ;;
+              *) echo "::error::No packaging rule for $TARGET" >&2; exit 1 ;;
+            esac
+            ARCHIVE="lineage-${SAFE_VERSION}-${NAME}.${ARCHIVE_KIND}"
+            SRC_DIR="target/${TARGET}/release"
+            if [ "$ARCHIVE_KIND" = "zip" ]; then
+              python3 -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED); z.write(sys.argv[2], sys.argv[3]); z.close()' \
+                "dist/$ARCHIVE" "$SRC_DIR/$BIN" "$BIN"
+            else
+              chmod +x "$SRC_DIR/$BIN"
+              STAGE="$(mktemp -d)"
+              case "$TARGET" in
+                *-apple-darwin)
+                  APP="$STAGE/Lineage.app/Contents"
+                  mkdir -p "$APP/MacOS" "$APP/Resources"
+                  cp "$SRC_DIR/$BIN" "$APP/MacOS/$BIN"
+                  cp packaging/macos/Info.plist "$APP/Info.plist"
+                  cp packaging/icons/lineage.icns "$APP/Resources/lineage.icns"
+                  printf 'APPL????' > "$APP/PkgInfo"
+                  if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+                    python3 -c '
+          import plistlib, sys
+          path, version = sys.argv[1], sys.argv[2]
+          with open(path, "rb") as f:
+              info = plistlib.load(f)
+          info["CFBundleShortVersionString"] = version
+          info["CFBundleVersion"] = version
+          with open(path, "wb") as f:
+              plistlib.dump(info, f, fmt=plistlib.FMT_XML)
+          ' "$APP/Info.plist" "${GITHUB_REF_NAME#v}"
+                  fi
+                  plutil -lint "$APP/Info.plist"
+                  ;;
+                *-linux-*)
+                  cp "$SRC_DIR/$BIN" "$STAGE/$BIN"
+                  cp packaging/linux/lineage.desktop "$STAGE/lineage.desktop"
+                  cp packaging/icons/lineage-512.png "$STAGE/lineage.png"
+                  ;;
+                *)
+                  cp "$SRC_DIR/$BIN" "$STAGE/$BIN"
+                  ;;
+              esac
+              (cd "$STAGE" && COPYFILE_DISABLE=1 tar -czf - -- *) > "dist/$ARCHIVE"
+              tar -tzf "dist/$ARCHIVE"
+              rm -rf "$STAGE"
+            fi
+          done
+          ls -lh dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lineage-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect archives and checksums
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+          find artifacts -type f \( -name 'lineage-*.tar.gz' -o -name 'lineage-*.zip' \) -exec cp {} dist/ \;
+          COUNT="$(find dist -type f | wc -l | tr -d ' ')"
+          if [ "$COUNT" -lt 1 ]; then
+            echo "::error::Expected at least 1 release archive, found $COUNT" >&2
+            exit 1
+          fi
+          cd dist
+          sha256sum lineage-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          SHA256_TEXT="$(cat dist/SHA256SUMS.txt)"
+          cat > release-notes.md <<EOF
+          ## Lineage ${TAG}
+
+          Native desktop binaries for **Linux x64**, **Windows x64**, **macOS Apple Silicon**, and **macOS Intel**.
+          Binaries are unsigned. macOS archives contain \`Lineage.app\`; Linux archives include \`lineage.desktop\` and \`lineage.png\`.
+
+          ### SHA-256 Checksums
+          \`\`\`text
+          ${SHA256_TEXT}
+          \`\`\`
+          EOF
+
+          PRERELEASE_FLAG=""
+          VERSION="${TAG#v}"
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/lineage-* dist/SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --title "Lineage ${TAG}" --notes-file release-notes.md
+          else
+            # shellcheck disable=SC2086
+            gh release create "$TAG" dist/lineage-* dist/SHA256SUMS.txt \
+              --title "Lineage ${TAG}" \
+              --notes-file release-notes.md \
+              $PRERELEASE_FLAG
+          fi

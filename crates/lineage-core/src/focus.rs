@@ -133,15 +133,14 @@ impl Adjacency {
         Self::get(&self.partners, id)
     }
 
-    /// Everyone reachable from `start` by `step`, `start` excluded.
+    /// Everyone reachable from `start` by one or more `step`s.
     fn reach(
         &self,
         start: impl IntoIterator<Item = PersonId>,
         step: impl Fn(PersonId) -> Vec<PersonId>,
     ) -> BTreeSet<PersonId> {
-        let start: Vec<PersonId> = start.into_iter().collect();
         let mut seen = BTreeSet::new();
-        let mut queue: VecDeque<PersonId> = start.iter().copied().collect();
+        let mut queue: VecDeque<PersonId> = start.into_iter().collect();
         while let Some(cur) = queue.pop_front() {
             for next in step(cur) {
                 if seen.insert(next) {
@@ -149,9 +148,9 @@ impl Adjacency {
                 }
             }
         }
-        for s in start {
-            seen.remove(&s);
-        }
+        // Start nodes are only included when reached from another start
+        // node (one collapsed person below another); the parent graph is
+        // acyclic, so nobody reaches themselves.
         seen
     }
 }
@@ -242,8 +241,11 @@ impl TreeView {
             // A child may be entered from a visible parent only if none of
             // its parents is collapsed.
             let open_child = |c: PersonId| base_parents(c).iter().all(|p| !wanted.contains(p));
-            // Edges a person has towards the hidden candidates, leaving
-            // out a collapsed person's edges to their own children.
+            // Whether a person is tied into a hidden subtree: a hidden
+            // parent or partner, or a hidden child whose other parent is
+            // hidden too (a family formed inside the subtree). A child of
+            // the collapsed person themselves is not such a tie, so a
+            // co-parent of the collapsed person (partnered or not) stays.
             let touches_hidden = |id: PersonId| {
                 let up_or_side = adj
                     .parents(id)
@@ -251,7 +253,10 @@ impl TreeView {
                     .chain(adj.partners(id))
                     .any(|w| candidates.contains(w));
                 let down = !wanted.contains(&id)
-                    && adj.children(id).iter().any(|w| candidates.contains(w));
+                    && adj.children(id).iter().any(|w| {
+                        candidates.contains(w)
+                            && adj.parents(*w).iter().any(|p| candidates.contains(p))
+                    });
                 up_or_side || down
             };
             // Start from everyone the collapse cannot have cut off: the
@@ -556,6 +561,47 @@ mod tests {
         let v = TreeView::compute(&f.doc, BranchFocus::All, &set(&[f.kid]));
         assert_eq!(v.hidden_descendants_of(f.kid), 1);
         assert!(v.is_visible(f.kid_spouse), "kid's spouse still has kid");
+    }
+
+    #[test]
+    fn unpartnered_co_parent_of_the_collapsed_person_stays_visible() {
+        // a -> c <- b, with no partnership between a and b.
+        let mut d = TreeDocument::new();
+        let mut add = |n: &str| d.add_person(PersonData::named(n)).unwrap();
+        let a = add("a");
+        let b = add("b");
+        let c = add("c");
+        d.link_parent(a, c).unwrap();
+        d.link_parent(b, c).unwrap();
+        let v = TreeView::compute(&d, BranchFocus::All, &set(&[a]));
+        assert!(!v.is_visible(c), "a's child hides");
+        assert!(v.is_visible(a));
+        assert!(v.is_visible(b), "b is not a descendant of a");
+        assert_eq!(v.hidden_descendants_of(a), 1);
+        assert_eq!(v.visible, set(&[a, b]));
+
+        // But an unpartnered co-parent of a hidden descendant's child,
+        // tied only to the hidden subtree, hides with it.
+        let mut d2 = d.clone();
+        let x = d2.add_person(PersonData::named("x")).unwrap();
+        let gc = d2.add_child(c, PersonData::named("gc")).unwrap();
+        d2.link_parent(x, gc).unwrap();
+        let v = TreeView::compute(&d2, BranchFocus::All, &set(&[a]));
+        assert_eq!(v.visible, set(&[a, b]), "x and gc hide with c");
+        assert_eq!(v.hidden_descendants_of(a), 2);
+
+        // Collapsing b too keeps both parents visible and c hidden.
+        let v = TreeView::compute(&d, BranchFocus::All, &set(&[a, b]));
+        assert_eq!(v.visible, set(&[a, b]));
+    }
+
+    #[test]
+    fn collapsed_person_below_another_collapse_hides_with_their_family() {
+        let f = family();
+        let v = TreeView::compute(&f.doc, BranchFocus::All, &set(&[f.me, f.gpa]));
+        assert_eq!(v.visible, set(&[f.gpa, f.gma, f.loner]));
+        assert!(!v.is_collapsed(f.me), "hidden, so no badge");
+        assert_eq!(v.hidden_descendants_of(f.gpa), 6);
     }
 
     #[test]

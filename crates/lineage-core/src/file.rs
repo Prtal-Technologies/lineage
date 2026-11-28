@@ -11,7 +11,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::model::{Person, PersonId, TreeDocument};
+use crate::model::{MarriageData, Person, PersonId, TreeDocument};
 
 /// File extension (without the dot).
 pub const FILE_EXTENSION: &str = "lineage";
@@ -40,10 +40,16 @@ struct ParentLink {
     child: PersonId,
 }
 
+/// Marriage fields are omitted when empty, so files without marriage
+/// details are byte-identical to those written before they existed.
 #[derive(Serialize, Deserialize)]
 struct PartnerLink {
     a: PersonId,
     b: PersonId,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    marriage_date: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    marriage_place: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -73,7 +79,15 @@ pub fn to_json(doc: &TreeDocument) -> String {
             .collect(),
         partners: doc
             .partner_links()
-            .map(|(a, b)| PartnerLink { a, b })
+            .map(|(a, b)| {
+                let m = doc.marriage(a, b).cloned().unwrap_or_default();
+                PartnerLink {
+                    a,
+                    b,
+                    marriage_date: m.date,
+                    marriage_place: m.place,
+                }
+            })
             .collect(),
     };
     serde_json::to_string_pretty(&repr).expect("document serialisation cannot fail")
@@ -96,7 +110,16 @@ pub fn from_json(json: &str) -> Result<TreeDocument, FileError> {
             .into_iter()
             .map(|l| (l.parent, l.child))
             .collect(),
-        repr.partners.into_iter().map(|l| (l.a, l.b)).collect(),
+        repr.partners
+            .into_iter()
+            .map(|l| {
+                let marriage = MarriageData {
+                    date: l.marriage_date,
+                    place: l.marriage_place,
+                };
+                (l.a, l.b, marriage)
+            })
+            .collect(),
     )
     .map_err(FileError::Invalid)
 }
@@ -145,9 +168,20 @@ mod tests {
                 birth: "1815-12-10".into(),
                 death: "1852".into(),
                 notes: "Line one\nLine two — ünïcödé".into(),
+                birth_place: "London, England".into(),
+                death_place: "Marylebone\n“London”".into(),
             })
             .unwrap();
         let b = d.add_partner(a, PersonData::named("William")).unwrap();
+        d.set_marriage(
+            a,
+            b,
+            MarriageData {
+                date: "8 JUL 1835".into(),
+                place: "Fordhook, Ealing".into(),
+            },
+        )
+        .unwrap();
         let c = d.add_child(a, PersonData::named("Byron")).unwrap();
         d.add_parent(a, PersonData::named("Annabella")).unwrap();
         let gone = d.add_person(PersonData::named("Temp")).unwrap();
@@ -269,6 +303,73 @@ mod tests {
         back.person_data_mut(last).unwrap().notes = "edited".into();
         save(&back, &path).unwrap();
         assert_eq!(load(&path).unwrap(), back);
+    }
+
+    #[test]
+    fn files_without_places_or_marriages_load_and_save_byte_identically() {
+        // A file written before places and marriage details existed.
+        let old = r#"{
+  "format": "lineage",
+  "version": 1,
+  "next_id": 2,
+  "people": [
+    {
+      "id": 1,
+      "name": "A",
+      "birth": "1900",
+      "death": "",
+      "notes": ""
+    },
+    {
+      "id": 2,
+      "name": "B",
+      "birth": "",
+      "death": "",
+      "notes": ""
+    }
+  ],
+  "parent_child": [],
+  "partners": [
+    {
+      "a": 1,
+      "b": 2
+    }
+  ]
+}"#;
+        let d = from_json(old).unwrap();
+        let p = d.person(PersonId(1)).unwrap();
+        assert_eq!(
+            (p.data.birth_place.as_str(), p.data.death_place.as_str()),
+            ("", "")
+        );
+        assert_eq!(
+            d.marriage(PersonId(1), PersonId(2)),
+            Some(&MarriageData::default())
+        );
+        assert_eq!(to_json(&d), old, "no new keys appear when unused");
+    }
+
+    #[test]
+    fn places_and_marriage_details_are_saved_and_reloaded() {
+        let d = sample();
+        let json = to_json(&d);
+        assert!(json.contains("\"birth_place\": \"London, England\""));
+        assert!(json.contains("\"marriage_date\": \"8 JUL 1835\""));
+        assert!(json.contains("\"marriage_place\": \"Fordhook, Ealing\""));
+        let back = from_json(&json).unwrap();
+        let m = back.marriage(PersonId(2), PersonId(1)).unwrap();
+        assert_eq!(m.place, "Fordhook, Ealing");
+        assert_eq!(
+            back.person(PersonId(1)).unwrap().data.death_place,
+            "Marylebone\n“London”"
+        );
+
+        // Marriage details on a link that is not a valid partnership still
+        // fail validation like any other bad link.
+        let bad = r#"{"format":"lineage","version":1,
+            "people":[{"id":1,"name":"A"}],
+            "partners":[{"a":1,"b":1,"marriage_date":"1900"}]}"#;
+        assert!(matches!(from_json(bad), Err(FileError::Invalid(_))));
     }
 
     #[test]

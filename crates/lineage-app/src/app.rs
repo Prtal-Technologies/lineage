@@ -7,8 +7,9 @@ use eframe::egui::{
     Pos2, Rect, Sense, Stroke, StrokeKind,
 };
 use lineage_core::{
-    card, CardText, ExportFormat, GedcomImportResult, History, PersonData, PersonId, Restored,
-    TreeDocument, TreeLayout, TreeLayoutEngine, FILE_EXTENSION, GEDCOM_EXTENSION, MAX_PARENTS,
+    card, CardText, ExportFormat, GedcomImportResult, History, MarriageData, PersonData, PersonId,
+    Restored, TreeDocument, TreeLayout, TreeLayoutEngine, FILE_EXTENSION, GEDCOM_EXTENSION,
+    MAX_PARENTS,
 };
 
 use crate::camera::Camera;
@@ -74,19 +75,27 @@ impl LinkKind {
 }
 
 /// Inspector text field, used to coalesce typing into one undo step.
+/// Marriage fields name the partner whose partnership they edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum TextField {
     Name,
     Birth,
+    BirthPlace,
     Death,
+    DeathPlace,
     Notes,
+    MarriageDate(PersonId),
+    MarriagePlace(PersonId),
 }
 
 impl TextField {
-    const ALL: [TextField; 4] = [
+    /// Fields of the person themself (not of a partnership).
+    const PERSON: [TextField; 6] = [
         TextField::Name,
         TextField::Birth,
+        TextField::BirthPlace,
         TextField::Death,
+        TextField::DeathPlace,
         TextField::Notes,
     ];
 
@@ -552,17 +561,38 @@ impl LineageApp {
         r
     }
 
-    /// Applies an inspector text edit. The first change in a field opens a
-    /// session and records one undo step; further keystrokes extend it.
-    fn edit_text(&mut self, id: PersonId, field: TextField, data: PersonData) {
+    /// Opens a typing session for `field` of `id` unless it is already the
+    /// open one; opening records one undo step for the whole session.
+    fn begin_text_edit(&mut self, id: PersonId, field: TextField) {
         if self.text_edit != Some((id, field)) {
             self.end_text_edit();
             self.history.record(self.doc.clone(), self.selected);
             self.text_edit = Some((id, field));
         }
+    }
+
+    /// Applies an inspector text edit. The first change in a field opens a
+    /// session and records one undo step; further keystrokes extend it.
+    fn edit_text(&mut self, id: PersonId, field: TextField, data: PersonData) {
+        self.begin_text_edit(id, field);
         if self.doc.update_person(id, data).is_ok() {
             self.revision += 1;
             self.refresh_search();
+        }
+    }
+
+    /// Applies an edit of the marriage details of `id` and `partner`,
+    /// coalesced into sessions exactly like [`Self::edit_text`].
+    fn edit_marriage(
+        &mut self,
+        id: PersonId,
+        partner: PersonId,
+        field: TextField,
+        data: MarriageData,
+    ) {
+        self.begin_text_edit(id, field);
+        if self.doc.set_marriage(id, partner, data).is_ok() {
+            self.revision += 1;
         }
     }
 
@@ -1046,7 +1076,7 @@ impl LineageApp {
         };
 
         if self.take_text_undo_reset(id) {
-            clear_text_undo(ui.ctx());
+            clear_text_undo(ui.ctx(), &self.doc.partners_of(id));
         }
 
         // Edit a copy so the pre-edit document is still intact when the
@@ -1086,6 +1116,14 @@ impl LineageApp {
                     );
                     track(&r, TextField::Birth);
                     ui.end_row();
+                    ui.label("Birth place");
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut data.birth_place)
+                            .id(TextField::BirthPlace.widget_id())
+                            .desired_width(f32::INFINITY),
+                    );
+                    track(&r, TextField::BirthPlace);
+                    ui.end_row();
                     ui.label("Died");
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut data.death)
@@ -1093,6 +1131,14 @@ impl LineageApp {
                             .desired_width(f32::INFINITY),
                     );
                     track(&r, TextField::Death);
+                    ui.end_row();
+                    ui.label("Death place");
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut data.death_place)
+                            .id(TextField::DeathPlace.widget_id())
+                            .desired_width(f32::INFINITY),
+                    );
+                    track(&r, TextField::DeathPlace);
                     ui.end_row();
                 });
             ui.label("Notes");
@@ -1149,6 +1195,7 @@ impl LineageApp {
             ("Children", LinkKind::Child, self.doc.children_of(id)),
         ];
         let mut unlink = None;
+        let mut marriage_edit = None;
         for (label, kind, ids) in groups {
             ui.strong(label);
             if ids.is_empty() {
@@ -1172,8 +1219,16 @@ impl LineageApp {
                         self.center_requested = Some(rid);
                     }
                 });
+                if kind == LinkKind::Partner {
+                    if let Some(edit) = self.marriage_fields(ui, id, rid) {
+                        marriage_edit = Some(edit);
+                    }
+                }
             }
             ui.add_space(4.0);
+        }
+        if let Some((rid, field, data)) = marriage_edit {
+            self.edit_marriage(id, rid, field, data);
         }
         if let Some((rid, kind)) = unlink {
             self.unlink(id, rid, kind);
@@ -1221,6 +1276,46 @@ impl LineageApp {
         if let Some(other) = chosen {
             self.link_existing(id, other, self.link_kind);
         }
+    }
+
+    /// Marriage date and place of `id` and `partner`, indented under the
+    /// partner's row. Returns the edited details and field, if any changed.
+    fn marriage_fields(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: PersonId,
+        partner: PersonId,
+    ) -> Option<(PersonId, TextField, MarriageData)> {
+        // Edit a copy, as for the person fields above.
+        let mut data = self.doc.marriage(id, partner)?.clone();
+        let mut edited = None;
+        ui.indent(("marriage", partner), |ui| {
+            egui::Grid::new(("marriage_fields", partner))
+                .num_columns(2)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    let fields = [
+                        ("Married", TextField::MarriageDate(partner), &mut data.date),
+                        ("Place", TextField::MarriagePlace(partner), &mut data.place),
+                    ];
+                    for (label, field, text) in fields {
+                        ui.label(label);
+                        let r = ui.add(
+                            egui::TextEdit::singleline(text)
+                                .id(field.widget_id())
+                                .desired_width(f32::INFINITY),
+                        );
+                        if r.changed() {
+                            edited = Some(field);
+                        }
+                        if r.has_focus() {
+                            self.text_focus = Some((id, field));
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+        edited.map(|field| (partner, field, data))
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui) {
@@ -1797,9 +1892,13 @@ fn candidate_label(p: &lineage_core::Person) -> String {
     }
 }
 
-/// Empties the egui text-undo stacks of every inspector field.
-fn clear_text_undo(ctx: &egui::Context) {
-    for field in TextField::ALL {
+/// Empties the egui text-undo stacks of every inspector field, including
+/// the marriage fields shown for each of `partners`.
+fn clear_text_undo(ctx: &egui::Context, partners: &[PersonId]) {
+    let marriage = partners
+        .iter()
+        .flat_map(|&p| [TextField::MarriageDate(p), TextField::MarriagePlace(p)]);
+    for field in TextField::PERSON.into_iter().chain(marriage) {
         let wid = field.widget_id();
         if let Some(mut state) = egui::TextEdit::load_state(ctx, wid) {
             state.clear_undoer();
@@ -2051,10 +2150,127 @@ mod tests {
             match field {
                 TextField::Name => data.name.push(ch),
                 TextField::Birth => data.birth.push(ch),
+                TextField::BirthPlace => data.birth_place.push(ch),
                 TextField::Death => data.death.push(ch),
+                TextField::DeathPlace => data.death_place.push(ch),
                 TextField::Notes => data.notes.push(ch),
+                TextField::MarriageDate(_) | TextField::MarriagePlace(_) => {
+                    unreachable!("use type_marriage")
+                }
             }
             app.edit_text(id, field, data);
+        }
+    }
+
+    fn type_marriage(app: &mut LineageApp, id: PersonId, field: TextField, text: &str) {
+        for ch in text.chars() {
+            let (partner, place) = match field {
+                TextField::MarriageDate(p) => (p, false),
+                TextField::MarriagePlace(p) => (p, true),
+                _ => unreachable!("use type_into"),
+            };
+            let mut data = app.doc.marriage(id, partner).unwrap().clone();
+            if place {
+                data.place.push(ch);
+            } else {
+                data.date.push(ch);
+            }
+            app.edit_marriage(id, partner, field, data);
+        }
+    }
+
+    #[test]
+    fn place_fields_coalesce_and_undo_like_other_fields() {
+        let (mut app, a) = app_with_person();
+        let start = app.history.undo_len();
+        type_into(&mut app, a, TextField::BirthPlace, "Leeds");
+        assert_eq!(app.history.undo_len(), start + 1, "one step per session");
+        type_into(&mut app, a, TextField::DeathPlace, "York");
+        assert_eq!(app.history.undo_len(), start + 2, "new field, new step");
+        app.end_text_edit();
+        let p = &app.doc.person(a).unwrap().data;
+        assert_eq!(
+            (p.birth_place.as_str(), p.death_place.as_str()),
+            ("Leeds", "York")
+        );
+        app.undo();
+        assert_eq!(app.doc.person(a).unwrap().data.death_place, "");
+        assert_eq!(app.doc.person(a).unwrap().data.birth_place, "Leeds");
+        app.undo();
+        assert_eq!(app.doc.person(a).unwrap().data.birth_place, "");
+        app.redo();
+        app.redo();
+        assert_eq!(app.doc.person(a).unwrap().data.death_place, "York");
+        // Cards still show only the name and dates.
+        let text = CardText::new(app.doc.person(a).unwrap(), 400.0, &mut |t, size| {
+            t.chars().count() as f32 * size
+        });
+        assert!(!format!("{text:?}").contains("York"), "{text:?}");
+    }
+
+    #[test]
+    fn marriage_fields_coalesce_and_undo_redo() {
+        let (mut app, a) = app_with_person();
+        let b = app
+            .mutate(|d| d.add_partner(a, PersonData::named("B")))
+            .unwrap();
+        let start = app.history.undo_len();
+        type_marriage(&mut app, a, TextField::MarriageDate(b), "1900");
+        assert_eq!(app.history.undo_len(), start + 1);
+        type_marriage(&mut app, a, TextField::MarriagePlace(b), "Ely");
+        assert_eq!(app.history.undo_len(), start + 2);
+        app.end_text_edit();
+        assert_eq!(
+            app.doc.marriage(b, a),
+            Some(&MarriageData {
+                date: "1900".into(),
+                place: "Ely".into()
+            })
+        );
+        app.undo();
+        assert_eq!(app.doc.marriage(a, b).unwrap().place, "");
+        assert_eq!(app.doc.marriage(a, b).unwrap().date, "1900");
+        app.undo();
+        assert_eq!(app.doc.marriage(a, b), Some(&MarriageData::default()));
+        app.redo();
+        app.redo();
+        assert_eq!(app.doc.marriage(a, b).unwrap().place, "Ely");
+
+        // A no-op session leaves no step; unlinking removes the details and
+        // undoing the unlink brings them back.
+        let steps = app.history.undo_len();
+        type_marriage(&mut app, a, TextField::MarriagePlace(b), "x");
+        let mut m = app.doc.marriage(a, b).unwrap().clone();
+        m.place.pop();
+        app.edit_marriage(a, b, TextField::MarriagePlace(b), m);
+        app.end_text_edit();
+        assert_eq!(app.history.undo_len(), steps);
+        app.unlink(a, b, LinkKind::Partner);
+        assert_eq!(app.doc.marriage(a, b), None);
+        app.undo();
+        assert_eq!(app.doc.marriage(a, b).unwrap().place, "Ely");
+    }
+
+    #[test]
+    fn inspector_shows_place_and_marriage_fields() {
+        let ctx = egui::Context::default();
+        let (mut app, a) = app_with_person();
+        let b = app
+            .mutate(|d| d.add_partner(a, PersonData::named("B")))
+            .unwrap();
+        app.selected = Some(a);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.inspector(ui));
+        out.textures_delta.clear();
+        for field in [
+            TextField::BirthPlace,
+            TextField::DeathPlace,
+            TextField::MarriageDate(b),
+            TextField::MarriagePlace(b),
+        ] {
+            assert!(
+                egui::TextEdit::load_state(&ctx, field.widget_id()).is_some(),
+                "{field:?} is shown"
+            );
         }
     }
 
@@ -2699,7 +2915,7 @@ mod tests {
             .undoer()
             .has_undo(&(Default::default(), "now".to_string())));
 
-        clear_text_undo(&ctx);
+        clear_text_undo(&ctx, &[]);
         assert!(!egui::TextEdit::load_state(&ctx, wid)
             .unwrap()
             .undoer()

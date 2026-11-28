@@ -6,7 +6,8 @@
 //! * the parent→child graph is acyclic (nobody is their own ancestor);
 //! * a child has at most [`MAX_PARENTS`] parents;
 //! * partners are never ancestor/descendant of each other;
-//! * links are unique (partner links are unordered).
+//! * links are unique (partner links are unordered);
+//! * marriage details exist only for current partner pairs.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -34,8 +35,15 @@ pub struct PersonData {
     pub name: String,
     #[serde(default)]
     pub birth: String,
+    /// Free-text place of birth. Omitted from files when empty, so older
+    /// files load unchanged and files without places stay byte-identical.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub birth_place: String,
     #[serde(default)]
     pub death: String,
+    /// Free-text place of death; see [`PersonData::birth_place`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub death_place: String,
     #[serde(default)]
     pub notes: String,
 }
@@ -46,6 +54,21 @@ impl PersonData {
             name: name.into(),
             ..Self::default()
         }
+    }
+}
+
+/// Details of a partnership. Like person dates, both fields are free text.
+/// An empty value means "unknown"; a partnership without any details is
+/// still a partnership.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MarriageData {
+    pub date: String,
+    pub place: String,
+}
+
+impl MarriageData {
+    pub fn is_empty(&self) -> bool {
+        self.date.is_empty() && self.place.is_empty()
     }
 }
 
@@ -98,6 +121,8 @@ pub enum TreeError {
     PartnerIsRelative,
     #[error("no more person ids are available in this document")]
     IdsExhausted,
+    #[error("{0} and {1} are not partners")]
+    NotPartners(PersonId, PersonId),
 }
 
 /// The whole family tree: the unit that is opened, edited and saved.
@@ -107,8 +132,10 @@ pub struct TreeDocument {
     people: BTreeMap<PersonId, Person>,
     /// (parent, child)
     parent_child: BTreeSet<(PersonId, PersonId)>,
-    /// Normalised so that `.0 < .1`.
-    partners: BTreeSet<(PersonId, PersonId)>,
+    /// Keys normalised so that `.0 < .1`; values hold marriage details.
+    /// Keeping the details in the partner map means removing a partnership
+    /// (unlinking or deleting a person) removes its details too.
+    partners: BTreeMap<(PersonId, PersonId), MarriageData>,
 }
 
 fn partner_key(a: PersonId, b: PersonId) -> (PersonId, PersonId) {
@@ -158,7 +185,13 @@ impl TreeDocument {
 
     /// All partner links (lower id first) in deterministic order.
     pub fn partner_links(&self) -> impl Iterator<Item = (PersonId, PersonId)> + '_ {
-        self.partners.iter().copied()
+        self.partners.keys().copied()
+    }
+
+    /// Marriage details of the partners `a` and `b` (in either order), or
+    /// `None` if they are not partners.
+    pub fn marriage(&self, a: PersonId, b: PersonId) -> Option<&MarriageData> {
+        self.partners.get(&partner_key(a, b))
     }
 
     /// Parents of `id`, ascending by id.
@@ -182,7 +215,7 @@ impl TreeDocument {
     pub fn partners_of(&self, id: PersonId) -> Vec<PersonId> {
         let mut v: Vec<PersonId> = self
             .partners
-            .iter()
+            .keys()
             .filter_map(|&(a, b)| {
                 if a == id {
                     Some(b)
@@ -198,7 +231,7 @@ impl TreeDocument {
     }
 
     pub fn are_partners(&self, a: PersonId, b: PersonId) -> bool {
-        self.partners.contains(&partner_key(a, b))
+        self.partners.contains_key(&partner_key(a, b))
     }
 
     /// All transitive ancestors of `id` (excluding `id`).
@@ -274,9 +307,15 @@ impl TreeDocument {
                     2
                 } else if name.contains(&q) {
                     3
-                } else if [&p.data.birth, &p.data.death, &p.data.notes]
-                    .iter()
-                    .any(|f| f.to_lowercase().contains(&q))
+                } else if [
+                    &p.data.birth,
+                    &p.data.birth_place,
+                    &p.data.death,
+                    &p.data.death_place,
+                    &p.data.notes,
+                ]
+                .iter()
+                .any(|f| f.to_lowercase().contains(&q))
                 {
                     4
                 } else {
@@ -351,7 +390,7 @@ impl TreeDocument {
         above.insert(parent);
         let mut below = self.descendants(child);
         below.insert(child);
-        let spans = self.partners.iter().any(|(a, b)| {
+        let spans = self.partners.keys().any(|(a, b)| {
             (above.contains(a) && below.contains(b)) || (above.contains(b) && below.contains(a))
         });
         if spans {
@@ -386,7 +425,25 @@ impl TreeDocument {
     /// Links two existing people as partners.
     pub fn link_partners(&mut self, a: PersonId, b: PersonId) -> Result<(), TreeError> {
         self.can_link_partners(a, b)?;
-        self.partners.insert(partner_key(a, b));
+        self.partners
+            .insert(partner_key(a, b), MarriageData::default());
+        Ok(())
+    }
+
+    /// Replaces the marriage details of the partners `a` and `b`.
+    pub fn set_marriage(
+        &mut self,
+        a: PersonId,
+        b: PersonId,
+        data: MarriageData,
+    ) -> Result<(), TreeError> {
+        self.require(a)?;
+        self.require(b)?;
+        let slot = self
+            .partners
+            .get_mut(&partner_key(a, b))
+            .ok_or(TreeError::NotPartners(a, b))?;
+        *slot = data;
         Ok(())
     }
 
@@ -415,7 +472,8 @@ impl TreeDocument {
         self.parent_child.insert((id, child));
         if let ([other], true) = (existing.as_slice(), partner_with_existing) {
             // A brand-new person can never be a relative of `other`.
-            self.partners.insert(partner_key(id, *other));
+            self.partners
+                .insert(partner_key(id, *other), MarriageData::default());
         }
         Ok(id)
     }
@@ -428,7 +486,8 @@ impl TreeDocument {
     ) -> Result<PersonId, TreeError> {
         self.require(person)?;
         let id = self.add_person(data)?;
-        self.partners.insert(partner_key(id, person));
+        self.partners
+            .insert(partner_key(id, person), MarriageData::default());
         Ok(id)
     }
 
@@ -474,9 +533,10 @@ impl TreeDocument {
         self.parent_child.remove(&(parent, child))
     }
 
-    /// Removes the partner link between `a` and `b`. Returns whether it existed.
+    /// Removes the partner link between `a` and `b`, and with it their
+    /// marriage details. Returns whether it existed.
     pub fn unlink_partners(&mut self, a: PersonId, b: PersonId) -> bool {
-        self.partners.remove(&partner_key(a, b))
+        self.partners.remove(&partner_key(a, b)).is_some()
     }
 
     /// Deletes a person and every relationship that references them.
@@ -486,7 +546,7 @@ impl TreeDocument {
             .remove(&id)
             .ok_or(TreeError::UnknownPerson(id))?;
         self.parent_child.retain(|&(p, c)| p != id && c != id);
-        self.partners.retain(|&(a, b)| a != id && b != id);
+        self.partners.retain(|&(a, b), _| a != id && b != id);
         Ok(person)
     }
 
@@ -497,11 +557,12 @@ impl TreeDocument {
     }
 
     /// Rebuilds a document from raw parts, validating every invariant.
+    /// Each partner link carries its marriage details.
     pub(crate) fn from_parts(
         next_id: u64,
         people: Vec<Person>,
         parent_child: Vec<(PersonId, PersonId)>,
-        partners: Vec<(PersonId, PersonId)>,
+        partners: Vec<(PersonId, PersonId, MarriageData)>,
     ) -> Result<Self, String> {
         let mut doc = TreeDocument::new();
         for p in people {
@@ -519,9 +580,10 @@ impl TreeDocument {
             doc.link_parent(p, c)
                 .map_err(|e| format!("invalid parent link {} -> {}: {e}", p.0, c.0))?;
         }
-        for (a, b) in partners {
+        for (a, b, marriage) in partners {
             doc.link_partners(a, b)
                 .map_err(|e| format!("invalid partner link {} - {}: {e}", a.0, b.0))?;
+            doc.partners.insert(partner_key(a, b), marriage);
         }
         Ok(doc)
     }
@@ -774,6 +836,91 @@ mod tests {
         assert_eq!(d.parents_of(c), vec![b]);
     }
 
+    fn wed(date: &str, place: &str) -> MarriageData {
+        MarriageData {
+            date: date.into(),
+            place: place.into(),
+        }
+    }
+
+    #[test]
+    fn marriage_details_belong_to_the_partnership() {
+        let mut d = TreeDocument::new();
+        let a = d.add_person(named("A")).unwrap();
+        let b = d.add_partner(a, named("B")).unwrap();
+        let c = d.add_person(named("C")).unwrap();
+        assert_eq!(d.marriage(a, b), Some(&MarriageData::default()));
+        assert_eq!(d.marriage(a, c), None);
+        d.set_marriage(b, a, wed("1900", "Ely")).unwrap();
+        assert_eq!(d.marriage(a, b), Some(&wed("1900", "Ely")), "unordered");
+        assert_eq!(
+            d.set_marriage(a, c, wed("x", "")),
+            Err(TreeError::NotPartners(a, c))
+        );
+        assert_eq!(
+            d.set_marriage(a, PersonId(99), wed("x", "")),
+            Err(TreeError::UnknownPerson(PersonId(99)))
+        );
+
+        // Unlinking drops the details; relinking starts empty.
+        assert!(d.unlink_partners(a, b));
+        assert_eq!(d.marriage(a, b), None);
+        d.link_partners(a, b).unwrap();
+        assert_eq!(d.marriage(a, b), Some(&MarriageData::default()));
+
+        // Deleting a person drops their marriages only.
+        d.set_marriage(a, b, wed("1900", "")).unwrap();
+        d.link_partners(b, c).unwrap();
+        d.set_marriage(b, c, wed("", "York")).unwrap();
+        d.delete_person(a).unwrap();
+        assert_eq!(d.marriage(a, b), None);
+        assert_eq!(d.marriage(c, b), Some(&wed("", "York")));
+        assert_eq!(d.partner_links().collect::<Vec<_>>(), vec![(b, c)]);
+    }
+
+    #[test]
+    fn from_parts_keeps_marriage_details() {
+        let p = |id: u64| Person {
+            id: PersonId(id),
+            data: named("x"),
+        };
+        let doc = TreeDocument::from_parts(
+            2,
+            vec![p(1), p(2)],
+            vec![],
+            vec![(PersonId(2), PersonId(1), wed("1900", "Ely"))],
+        )
+        .unwrap();
+        assert_eq!(
+            doc.marriage(PersonId(1), PersonId(2)),
+            Some(&wed("1900", "Ely"))
+        );
+        assert!(TreeDocument::from_parts(
+            2,
+            vec![p(1), p(2)],
+            vec![],
+            vec![
+                (PersonId(1), PersonId(2), wed("1900", "")),
+                (PersonId(2), PersonId(1), wed("1910", "")),
+            ],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn search_matches_places_as_other_fields() {
+        let mut d = TreeDocument::new();
+        let a = d
+            .add_person(PersonData {
+                name: "Zed".into(),
+                death_place: "Leeds".into(),
+                ..PersonData::default()
+            })
+            .unwrap();
+        let b = d.add_person(named("Leeds Smith")).unwrap();
+        assert_eq!(d.search_people("leeds"), vec![b, a]);
+    }
+
     #[test]
     fn update_and_edit_fields() {
         let mut d = TreeDocument::new();
@@ -787,6 +934,7 @@ mod tests {
                 birth: "1815".into(),
                 death: "1852".into(),
                 notes: "Mathematician".into(),
+                ..PersonData::default()
             },
         )
         .unwrap();

@@ -1,9 +1,9 @@
 //! GEDCOM 5.5.1 / 7.0 import and export.
 //!
 //! Import understands the subset of GEDCOM that maps onto the Lineage
-//! model: `INDI` records (name, birth date, death date, notes), `FAM`
-//! records (`HUSB`/`WIFE` partners, `CHIL` children) and shared `NOTE` /
-//! `SNOTE` records. Everything else is skipped and reported as a
+//! model: `INDI` records (name, birth and death date and place, notes),
+//! `FAM` records (`HUSB`/`WIFE` partners, marriage date and place, `CHIL`
+//! children) and shared `NOTE` / `SNOTE` records. Everything else is skipped and reported as a
 //! non-fatal [`GedcomWarning`]. Data that would violate a
 //! [`TreeDocument`] invariant in a way that cannot be safely dropped
 //! (ancestry cycles, partners who are ancestor and descendant) is
@@ -13,10 +13,10 @@
 //! [`export_gedcom_as`]). Imported people always get fresh sequential ids
 //! in file order (external xrefs are never trusted as ids), so exporting a
 //! gap-free document and importing it again reproduces it exactly.
-//! Names and dates that standard GEDCOM cannot carry verbatim (a literal
-//! `/`, line breaks, irregular whitespace) are written in their normalised
-//! standard form plus a `_FULLNAME` / `_FULLDATE` extension holding the
-//! exact text; [`export_gedcom_report`] lists each such value, since other
+//! Names, dates and places that standard GEDCOM cannot carry verbatim (a
+//! literal `/`, line breaks, irregular whitespace) are written in their
+//! normalised standard form plus a `_FULLNAME` / `_FULLDATE` /
+//! `_FULLPLACE` extension holding the exact text; [`export_gedcom_report`] lists each such value, since other
 //! programs will only see the normalised form.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -28,7 +28,7 @@ use std::path::Path;
 use thiserror::Error;
 
 use crate::file::write_atomic;
-use crate::model::{PersonData, PersonId, TreeDocument, TreeError};
+use crate::model::{MarriageData, PersonData, PersonId, TreeDocument, TreeError};
 
 /// Conventional GEDCOM file extension (without the dot).
 pub const GEDCOM_EXTENSION: &str = "ged";
@@ -50,7 +50,11 @@ const FULL_NAME_TAG: &str = "_FULLNAME";
 /// standard date value or phrase would not read back identically.
 const FULL_DATE_TAG: &str = "_FULLDATE";
 
-/// Sub-tag of [`FULL_NAME_TAG`] / [`FULL_DATE_TAG`] naming how their value
+/// Extension tag under `PLAC` holding the exact Lineage place text when the
+/// standard place value would not read back identically.
+const FULL_PLACE_TAG: &str = "_FULLPLACE";
+
+/// Sub-tag of the exact-value extensions naming how their value
 /// is encoded. Without it the value is taken literally.
 const ENCODING_TAG: &str = "_ENC";
 
@@ -467,9 +471,10 @@ impl Importer {
         }
     }
 
-    /// Reads the date of a `BIRT`/`DEAT` event.
-    fn read_event(&mut self, event: &Node, path: &str) -> String {
+    /// Reads the date and place of a `BIRT`/`DEAT`/`MARR` event.
+    fn read_event(&mut self, event: &Node, path: &str) -> EventData {
         let mut date: Option<String> = None;
+        let mut place: Option<String> = None;
         for c in &event.children {
             match c.tag.as_str() {
                 "DATE" => {
@@ -484,12 +489,7 @@ impl Importer {
                     let full = child(c, FULL_DATE_TAG);
                     // Only the first PHRASE / exact-date extension is read.
                     for tag in ["PHRASE", FULL_DATE_TAG] {
-                        for extra in c.children.iter().filter(|g| g.tag == tag).skip(1) {
-                            self.warnings.push(GedcomWarning::ExtraValue {
-                                line: extra.line,
-                                path: format!("{path}.DATE.{tag}"),
-                            });
-                        }
+                        self.extra_children(c, tag, &format!("{path}.DATE"));
                     }
                     let d = match full {
                         // Exact Lineage text wins; the standard forms beside
@@ -516,10 +516,46 @@ impl Importer {
                     }
                     date = Some(d);
                 }
+                "PLAC" => {
+                    if place.is_some() {
+                        self.warnings.push(GedcomWarning::ExtraValue {
+                            line: c.line,
+                            path: format!("{path}.PLAC"),
+                        });
+                        continue;
+                    }
+                    let plac_path = format!("{path}.PLAC");
+                    self.extra_children(c, FULL_PLACE_TAG, &plac_path);
+                    let p = match child(c, FULL_PLACE_TAG) {
+                        Some(f) => self.read_extension(f, &plac_path),
+                        None => c.text.trim().to_owned(),
+                    };
+                    // Place hierarchy, coordinates, translations and the
+                    // like have no home in Lineage.
+                    for gc in &c.children {
+                        if gc.tag != FULL_PLACE_TAG {
+                            self.skip(&plac_path, gc);
+                        }
+                    }
+                    place = Some(p);
+                }
                 _ => self.skip(path, c),
             }
         }
-        date.unwrap_or_default()
+        EventData {
+            date: date.unwrap_or_default(),
+            place: place.unwrap_or_default(),
+        }
+    }
+
+    /// Reports every `tag` child of `node` after the first as an extra value.
+    fn extra_children(&mut self, node: &Node, tag: &str, path: &str) {
+        for extra in node.children.iter().filter(|g| g.tag == tag).skip(1) {
+            self.warnings.push(GedcomWarning::ExtraValue {
+                line: extra.line,
+                path: format!("{path}.{tag}"),
+            });
+        }
     }
 
     fn read_note(&mut self, node: &Node, notes: &HashMap<String, String>) -> Option<String> {
@@ -619,11 +655,13 @@ impl Importer {
                         continue;
                     }
                     *seen = true;
-                    let date = self.read_event(c, &path);
+                    let event = self.read_event(c, &path);
                     if c.tag == "BIRT" {
-                        data.birth = date;
+                        data.birth = event.date;
+                        data.birth_place = event.place;
                     } else {
-                        data.death = date;
+                        data.death = event.date;
+                        data.death_place = event.place;
                     }
                 }
                 "NOTE" | "SNOTE" => {
@@ -660,6 +698,13 @@ impl Importer {
     }
 }
 
+/// Date and place of one event. Either may be empty.
+#[derive(Debug, Default)]
+struct EventData {
+    date: String,
+    place: String,
+}
+
 /// An INDI-side `FAMC`/`FAMS` link to a family.
 struct Membership {
     as_child: bool,
@@ -676,6 +721,8 @@ struct Family {
     chil: Vec<(String, usize)>,
     /// Exported by Lineage for co-parents who are not partners.
     not_partners: bool,
+    /// The first `MARR` event and its line.
+    marriage: Option<(MarriageData, usize)>,
     /// People naming this family in `FAMS` / `FAMC` (resolved ids).
     fams_members: Vec<(PersonId, usize)>,
     famc_members: Vec<(PersonId, usize)>,
@@ -872,6 +919,7 @@ fn read_fam(imp: &mut Importer, fam: &Node) -> Family {
         wife: None,
         chil: Vec::new(),
         not_partners: false,
+        marriage: None,
         fams_members: Vec::new(),
         famc_members: Vec::new(),
     };
@@ -910,6 +958,18 @@ fn read_fam(imp: &mut Importer, fam: &Node) -> Family {
                 }
             }
             NOT_PARTNERS_TAG => f.not_partners = true,
+            "MARR" if f.marriage.is_some() => imp.warnings.push(GedcomWarning::ExtraValue {
+                line: c.line,
+                path: "FAM.MARR".into(),
+            }),
+            "MARR" => {
+                let event = imp.read_event(c, "FAM.MARR");
+                let marriage = MarriageData {
+                    date: event.date,
+                    place: event.place,
+                };
+                f.marriage = Some((marriage, c.line));
+            }
             _ => imp.skip("FAM", c),
         }
     }
@@ -962,9 +1022,10 @@ fn link_family(
     }
     let invalid = |line: usize, reason: String| GedcomError::InvalidTree { line, reason };
 
+    let mut couple = None;
     if let (Some(h), Some(w), false) = (husb, wife, fam.not_partners) {
         match doc.link_partners(h, w) {
-            Ok(()) | Err(TreeError::DuplicateLink) => {}
+            Ok(()) | Err(TreeError::DuplicateLink) => couple = Some((h, w)),
             Err(TreeError::PartnerIsRelative) => {
                 return Err(invalid(
                     fam.line,
@@ -979,6 +1040,31 @@ fn link_family(
             Err(e) => imp.warnings.push(GedcomWarning::SkippedLink {
                 line: fam.line,
                 reason: format!("{}: {e}", fam.label),
+            }),
+        }
+    }
+    if let Some((marriage, line)) = fam.marriage.as_ref().filter(|(m, _)| !m.is_empty()) {
+        match couple {
+            // Another family of the same couple already gave the details.
+            Some((h, w)) if doc.marriage(h, w).is_some_and(|m| !m.is_empty()) => {
+                imp.warnings.push(GedcomWarning::ExtraValue {
+                    line: *line,
+                    path: "FAM.MARR".into(),
+                })
+            }
+            Some((h, w)) => {
+                doc.set_marriage(h, w, marriage.clone())
+                    .expect("the couple was just linked as partners");
+            }
+            // A marriage needs a Lineage partnership to belong to.
+            None => imp.warnings.push(GedcomWarning::DiscardedValue {
+                line: *line,
+                path: "FAM.MARR".into(),
+                value: [marriage.date.trim(), marriage.place.trim()]
+                    .into_iter()
+                    .filter(|v| !v.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", "),
             }),
         }
     }
@@ -1130,6 +1216,61 @@ impl Writer {
         }
         self.extension(level + 1, FULL_DATE_TAG, date);
         Some(read_back)
+    }
+
+    /// Writes a `PLAC`. Returns the normalised text other programs will
+    /// read if it differs from `place` (the exact text then also goes in a
+    /// [`FULL_PLACE_TAG`] extension).
+    fn place(&mut self, level: usize, place: &str) -> Option<String> {
+        let norm = place.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.text(level, "PLAC", &norm);
+        if norm == place {
+            return None;
+        }
+        self.extension(level + 1, FULL_PLACE_TAG, place);
+        Some(norm)
+    }
+
+    /// Writes an event (`BIRT`, `DEAT`, `MARR`) with its date and place,
+    /// or nothing when both are empty. `subject` ("#1 birth") prefixes the
+    /// notes pushed to `lossy`; whitespace-only values are left out.
+    fn event(
+        &mut self,
+        level: usize,
+        tag: &str,
+        subject: &str,
+        date: &str,
+        place: &str,
+        lossy: &mut Vec<String>,
+    ) {
+        let mut has = [false; 2];
+        for (i, (what, value)) in [("date", date), ("place", place)].into_iter().enumerate() {
+            if !value.is_empty() && value.trim().is_empty() {
+                lossy.push(format!(
+                    "{subject} {what} is only whitespace and is left out"
+                ));
+            } else {
+                has[i] = !value.is_empty();
+            }
+        }
+        if !has.contains(&true) {
+            return;
+        }
+        self.line(level, None, tag, "");
+        if has[0] {
+            if let Some(read_back) = self.date(level + 1, date) {
+                lossy.push(format!(
+                    "{subject} date {date:?} is written as {read_back:?} for other programs"
+                ));
+            }
+        }
+        if has[1] {
+            if let Some(read_back) = self.place(level + 1, place) {
+                lossy.push(format!(
+                    "{subject} place {place:?} is written as {read_back:?} for other programs"
+                ));
+            }
+        }
     }
 }
 
@@ -1283,24 +1424,12 @@ pub fn export_gedcom_report(doc: &TreeDocument, version: GedcomVersion) -> Gedco
                 p.id, raw_name, read_back
             ));
         }
-        for (tag, label, date) in [
-            ("BIRT", "birth", &p.data.birth),
-            ("DEAT", "death", &p.data.death),
+        for (tag, label, date, place) in [
+            ("BIRT", "birth", &p.data.birth, &p.data.birth_place),
+            ("DEAT", "death", &p.data.death, &p.data.death_place),
         ] {
-            if !date.is_empty() && date.trim().is_empty() {
-                lossy.push(format!(
-                    "{} {label} date is only whitespace and is left out",
-                    p.id
-                ));
-            } else if !date.is_empty() {
-                w.line(1, None, tag, "");
-                if let Some(read_back) = w.date(2, date) {
-                    lossy.push(format!(
-                        "{} {label} date {date:?} is written as {read_back:?} for other programs",
-                        p.id
-                    ));
-                }
-            }
+            let subject = format!("{} {label}", p.id);
+            w.event(1, tag, &subject, date, place, &mut lossy);
         }
         if !p.data.notes.is_empty() {
             w.text(1, "NOTE", &p.data.notes);
@@ -1321,6 +1450,10 @@ pub fn export_gedcom_report(doc: &TreeDocument, version: GedcomVersion) -> Gedco
         }
         if b.is_some_and(|b| !doc.are_partners(*a, b)) {
             w.line(1, None, NOT_PARTNERS_TAG, "Y");
+        }
+        if let Some((b, m)) = b.and_then(|b| doc.marriage(*a, b).map(|m| (b, m))) {
+            let subject = format!("{a} and {b} marriage");
+            w.event(1, "MARR", &subject, &m.date, &m.place, &mut lossy);
         }
         for c in children {
             w.line(1, None, "CHIL", &format!("@I{}@", c.0));
@@ -1365,6 +1498,7 @@ mod tests {
                     "Line one\nLine two — ünïcödé\n\nmail: ada@example.com\n@start\n{}",
                     "long words ".repeat(60).trim_end()
                 ),
+                ..PersonData::default()
             })
             .unwrap();
         let b = d.add_partner(a, PersonData::named("William")).unwrap();
@@ -1382,7 +1516,7 @@ mod tests {
             name: String::new(),
             birth: "ABT 1900".into(),
             death: "(c. 1950)".into(),
-            notes: String::new(),
+            ..PersonData::default()
         })
         .unwrap();
         let _ = (b, c);
@@ -1543,7 +1677,7 @@ mod tests {
     #[test]
     fn unsupported_tags_are_reported_once_per_path() {
         let ged = format!(
-            "{HEAD551}0 @I1@ INDI\n1 SEX M\n1 BIRT\n2 PLAC London\n0 @I2@ INDI\n1 SEX F\n1 NAME A\n1 NAME B\n0 @F1@ FAM\n1 MARR\n1 CHIL @I7@\n0 @S1@ SOUR\n1 TITL x\n"
+            "{HEAD551}0 @I1@ INDI\n1 SEX M\n1 BIRT\n2 AGE 0\n0 @I2@ INDI\n1 SEX F\n1 NAME A\n1 NAME B\n0 @F1@ FAM\n1 DIV\n1 CHIL @I7@\n0 @S1@ SOUR\n1 TITL x\n"
         );
         let r = import(&ged);
         assert_eq!(r.document.len(), 2);
@@ -1565,12 +1699,12 @@ mod tests {
                     count: 2
                 },
                 GedcomWarning::UnsupportedTag {
-                    path: "INDI.BIRT.PLAC".into(),
+                    path: "INDI.BIRT.AGE".into(),
                     line: 8,
                     count: 1
                 },
                 GedcomWarning::UnsupportedTag {
-                    path: "FAM.MARR".into(),
+                    path: "FAM.DIV".into(),
                     line: 14,
                     count: 1
                 },
@@ -2110,7 +2244,7 @@ mod tests {
                 name: name.into(),
                 birth: birth.into(),
                 death: death.into(),
-                notes: String::new(),
+                ..PersonData::default()
             })
             .unwrap();
         }
@@ -2157,6 +2291,270 @@ mod tests {
             ged.contains("2 DATE (10/12/1850)\n1 NAME") || ged.contains("2 DATE (10/12/1850)\n0 ")
         );
         assert!(!ged.contains("_FULLNAME Plain"));
+    }
+
+    /// People with places and couples with marriage details, including
+    /// values that need the exact-value extension.
+    fn with_places() -> TreeDocument {
+        let mut d = TreeDocument::new();
+        let a = d
+            .add_person(PersonData {
+                name: "Ada Lovelace".into(),
+                birth: "10 DEC 1815".into(),
+                birth_place: "London, England".into(),
+                death: "27 NOV 1852".into(),
+                death_place: "Marylebone,  London\n(home)".into(),
+                ..PersonData::default()
+            })
+            .unwrap();
+        let b = d.add_partner(a, PersonData::named("William King")).unwrap();
+        d.set_marriage(
+            a,
+            b,
+            MarriageData {
+                date: "8 JUL 1835".into(),
+                place: "St George's, Hanover Square".into(),
+            },
+        )
+        .unwrap();
+        // Place only, no date: the event is still written.
+        let c = d
+            .add_person(PersonData {
+                name: "Placed".into(),
+                death_place: "@sea \\ back\r\nslash".into(),
+                ..PersonData::default()
+            })
+            .unwrap();
+        let e = d.add_partner(c, PersonData::named("Spouse")).unwrap();
+        d.set_marriage(
+            c,
+            e,
+            MarriageData {
+                date: "c. 1900".into(),
+                place: String::new(),
+            },
+        )
+        .unwrap();
+        // Partners without details, and a place-only marriage.
+        let f = d.add_partner(c, PersonData::named("Other")).unwrap();
+        let g = d.add_partner(f, PersonData::named("Third")).unwrap();
+        d.set_marriage(
+            f,
+            g,
+            MarriageData {
+                date: String::new(),
+                place: " Gretna  Green ".into(),
+            },
+        )
+        .unwrap();
+        d
+    }
+
+    #[test]
+    fn places_and_marriages_round_trip_551_and_70() {
+        let d = with_places();
+        for version in [GedcomVersion::V551, GedcomVersion::V70] {
+            let export = export_gedcom_report(&d, version);
+            let r = import(&export.text);
+            assert_eq!(r.version, version);
+            assert_eq!(r.warnings, vec![], "{version:?}");
+            assert_eq!(r.document, d, "{version:?}");
+            assert_eq!(
+                export_gedcom_report(&r.document, version),
+                export,
+                "{version:?}: export is deterministic"
+            );
+            for line in export.text.lines() {
+                assert!(line.len() <= 255, "{line}");
+                assert!(!line.contains('\r'), "{line:?}");
+            }
+            let ged = &export.text;
+            assert!(
+                ged.contains("1 BIRT\n2 DATE 10 DEC 1815\n2 PLAC London, England\n"),
+                "{ged}"
+            );
+            assert!(
+                ged.contains("1 MARR\n2 DATE 8 JUL 1835\n2 PLAC St George's, Hanover Square\n"),
+                "{ged}"
+            );
+            // Exact values that standard PLAC cannot carry.
+            assert!(ged.contains(
+                "2 PLAC Marylebone, London (home)\n3 _FULLPLACE Marylebone,  London\n4 CONT (home)\n"
+            ));
+            assert!(ged.contains("1 MARR\n2 PLAC Gretna Green\n3 _FULLPLACE  Gretna  Green \n"));
+            assert!(ged.contains("3 _FULLPLACE @"));
+            assert!(ged.contains("4 _ENC esc1\n"));
+            let lossy = export.lossy.join("\n");
+            assert!(lossy.contains("#1 death place"), "{lossy}");
+            assert!(lossy.contains("#3 death place"), "{lossy}");
+            assert!(lossy.contains("#5 and #6 marriage place"), "{lossy}");
+            assert!(!lossy.contains("London, England"), "{lossy}");
+            assert!(!lossy.contains("Hanover"), "{lossy}");
+        }
+        // Partners without details export no MARR; the date-only marriage
+        // has no PLAC.
+        let ged = export_gedcom(&d);
+        assert_eq!(ged.matches("1 MARR\n").count(), 3);
+        assert!(
+            ged.contains("1 MARR\n2 DATE (c. 1900)\n1 CHIL")
+                || ged.contains("1 MARR\n2 DATE (c. 1900)\n0 ")
+        );
+        assert!(
+            ged.contains("1 DEAT\n2 PLAC @@sea"),
+            "5.5.1 doubles @: {ged}"
+        );
+        let ged70 = export_gedcom_as(&d, GedcomVersion::V70);
+        assert!(ged70.contains("1 MARR\n2 DATE\n3 PHRASE c. 1900\n"));
+        assert!(
+            ged70.contains("1 DEAT\n2 PLAC @@sea"),
+            "7.0 doubles leading @"
+        );
+    }
+
+    #[test]
+    fn foreign_places_and_marriages_import() {
+        for head in [HEAD551, HEAD70] {
+            let ged = format!(
+                "{head}0 @I1@ INDI\n1 NAME Jo /Bloggs/\n1 BIRT\n2 PLAC  Leeds, Yorkshire \n3 FORM City, County\n\
+                 1 DEAT Y\n2 PLAC York\n2 PLAC Hull\n0 @I2@ INDI\n1 NAME Al /Smith/\n\
+                 0 @F1@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n1 MARR\n2 DATE 1 MAY 1900\n2 PLAC Ripon\n3 MAP\n4 LATI N54.1\n\
+                 2 TYPE civil\n1 MARR\n2 DATE 1901\n0 TRLR\n"
+            );
+            let r = import(&ged);
+            let d = &r.document;
+            let jo = d.person(PersonId(1)).unwrap();
+            assert_eq!(jo.data.birth_place, "Leeds, Yorkshire", "trimmed");
+            assert_eq!(jo.data.death_place, "York", "first PLAC kept");
+            assert_eq!(jo.data.death, "");
+            let m = d.marriage(PersonId(1), PersonId(2)).unwrap();
+            assert_eq!(m.date, "1 MAY 1900");
+            assert_eq!(m.place, "Ripon");
+            // Body lines are numbered after the header.
+            let o = head.lines().count();
+            assert_eq!(
+                r.warnings,
+                vec![
+                    GedcomWarning::ExtraValue {
+                        line: o + 8,
+                        path: "INDI.DEAT.PLAC".into()
+                    },
+                    GedcomWarning::ExtraValue {
+                        line: o + 20,
+                        path: "FAM.MARR".into()
+                    },
+                    GedcomWarning::UnsupportedTag {
+                        path: "INDI.BIRT.PLAC.FORM".into(),
+                        line: o + 5,
+                        count: 1
+                    },
+                    GedcomWarning::UnsupportedTag {
+                        path: "FAM.MARR.PLAC.MAP".into(),
+                        line: o + 17,
+                        count: 1
+                    },
+                    GedcomWarning::UnsupportedTag {
+                        path: "FAM.MARR.TYPE".into(),
+                        line: o + 19,
+                        count: 1
+                    },
+                ],
+                "{head}"
+            );
+        }
+    }
+
+    #[test]
+    fn marriages_without_a_partnership_are_reported() {
+        let ged = format!(
+            "{HEAD551}0 @I1@ INDI\n1 NAME A\n0 @I2@ INDI\n1 NAME B\n\
+             0 @F1@ FAM\n1 HUSB @I1@\n1 MARR\n2 DATE 1900\n2 PLAC Ely\n\
+             0 @F2@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n1 _NOPARTNER Y\n1 MARR\n2 PLAC Bath\n\
+             0 @F3@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n1 MARR Y\n\
+             0 @F4@ FAM\n1 HUSB @I2@\n1 WIFE @I1@\n1 MARR\n2 _FULLDATE x\n0 TRLR\n"
+        );
+        let r = import(&ged);
+        // F3 links the partners (an empty MARR is fine); F4's MARR has no
+        // date or place Lineage reads, so the details stay empty.
+        assert_eq!(
+            r.document.marriage(PersonId(1), PersonId(2)),
+            Some(&MarriageData::default())
+        );
+        assert_eq!(
+            r.warnings,
+            vec![
+                GedcomWarning::DiscardedValue {
+                    line: 11,
+                    path: "FAM.MARR".into(),
+                    value: "1900, Ely".into()
+                },
+                GedcomWarning::DiscardedValue {
+                    line: 18,
+                    path: "FAM.MARR".into(),
+                    value: "Bath".into()
+                },
+                GedcomWarning::UnsupportedTag {
+                    path: "FAM.MARR._FULLDATE".into(),
+                    line: 28,
+                    count: 1
+                },
+            ]
+        );
+        for w in &r.warnings {
+            assert!(!w.to_string().is_empty());
+        }
+
+        // Two families of one couple: the first details win.
+        let ged = format!(
+            "{HEAD70}0 @I1@ INDI\n0 @I2@ INDI\n\
+             0 @F1@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n1 MARR\n2 DATE 1900\n\
+             0 @F2@ FAM\n1 HUSB @I2@\n1 WIFE @I1@\n1 MARR\n2 DATE 1910\n0 TRLR\n"
+        );
+        let r = import(&ged);
+        assert_eq!(
+            r.document.marriage(PersonId(2), PersonId(1)).unwrap().date,
+            "1900"
+        );
+        assert_eq!(
+            r.warnings,
+            vec![GedcomWarning::ExtraValue {
+                line: 14,
+                path: "FAM.MARR".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn whitespace_only_places_are_left_out_and_reported() {
+        let mut d = TreeDocument::new();
+        let a = d
+            .add_person(PersonData {
+                name: "A".into(),
+                birth_place: "  ".into(),
+                ..PersonData::default()
+            })
+            .unwrap();
+        let b = d.add_partner(a, PersonData::named("B")).unwrap();
+        d.set_marriage(
+            a,
+            b,
+            MarriageData {
+                date: "1900".into(),
+                place: "\t".into(),
+            },
+        )
+        .unwrap();
+        let export = export_gedcom_report(&d, GedcomVersion::V551);
+        assert!(!export.text.contains("BIRT"));
+        assert!(export.text.contains("1 MARR\n2 DATE 1900\n0 "));
+        let lossy = export.lossy.join("\n");
+        assert!(
+            lossy.contains("#1 birth place is only whitespace"),
+            "{lossy}"
+        );
+        assert!(
+            lossy.contains("#1 and #2 marriage place is only whitespace"),
+            "{lossy}"
+        );
     }
 
     #[test]

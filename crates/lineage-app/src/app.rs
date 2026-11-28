@@ -21,6 +21,7 @@ use lineage_core::{
 
 use crate::camera::Camera;
 use crate::menu::MenuAction;
+use crate::ribbon_icons::{self, IconColors, RibbonIcon};
 use crate::theme::{Palette, Theme};
 
 const FIT_MARGIN: f32 = 40.0;
@@ -339,6 +340,10 @@ struct RibbonLayout {
     search: Option<Rect>,
     body: Option<Rect>,
     groups: Vec<(&'static str, Rect)>,
+    /// The caption under each group.
+    group_labels: Vec<(&'static str, Rect)>,
+    /// The slots of the vertical lines between groups.
+    dividers: Vec<Rect>,
     items: Vec<(String, Rect)>,
     body_scroll: Option<RibbonScroll>,
     /// Search match navigation: next, then previous.
@@ -1905,16 +1910,17 @@ impl LineageApp {
                 .inner_margin(egui::Margin {
                     left: 8,
                     right: 8,
-                    top: 6,
+                    top: 5,
                     bottom: 3,
                 })
                 .show(ui, |ui| {
-                    // One clean row at normal widths; scrolls sideways when
-                    // the window is too narrow for every group.
+                    // Groups fill the bar at normal widths; the body
+                    // scrolls sideways when the window is too narrow.
+                    let avail = ui.available_width();
                     let _scroll = egui::ScrollArea::horizontal()
                         .id_salt("ribbon_body_scroll")
                         .auto_shrink([false, true])
-                        .show(ui, |ui| self.ribbon_body(ui, pal));
+                        .show(ui, |ui| self.ribbon_body(ui, pal, avail));
                     #[cfg(test)]
                     {
                         self.ribbon_layout.body_scroll = Some(RibbonScroll {
@@ -2066,88 +2072,153 @@ impl LineageApp {
         }
     }
 
-    fn ribbon_body(&mut self, ui: &mut egui::Ui, pal: &'static Palette) {
-        let mut chosen = None;
-        ui.horizontal(|ui| {
-            for (i, group) in self.ribbon.tab.groups().iter().enumerate() {
-                if i > 0 {
-                    ribbon_divider(ui, pal);
+    /// The active tab's groups, side by side. `avail` is the visible
+    /// width: when the groups' natural width is smaller they grow to fill
+    /// it (each keeps its controls centred), otherwise they keep their
+    /// natural size and the surrounding scroll area scrolls.
+    fn ribbon_body(&mut self, ui: &mut egui::Ui, pal: &'static Palette, avail: f32) {
+        let groups = self.ribbon.tab.groups();
+        let button_font = egui::TextStyle::Button.resolve(ui.style());
+        let label_font = egui::TextStyle::Small.resolve(ui.style());
+        let measure = |text: &str, font: &FontId| {
+            ui.painter()
+                .layout_no_wrap(text.into(), font.clone(), pal.text)
+                .size()
+        };
+        let (theme, zoom) = (self.theme, self.camera.zoom);
+        let plans: Vec<GroupPlan> = groups
+            .iter()
+            .map(|g| {
+                let (content, items) = layout_group(g.items, |item, size| {
+                    let label = ribbon_item_label(item, theme, zoom);
+                    ribbon_item_width(item, size, measure(&label, &button_font).x)
+                });
+                let label = measure(g.label, &label_font);
+                GroupPlan {
+                    content,
+                    natural: content.max(label.x) + 2.0 * RIBBON_GROUP_PAD,
+                    items,
+                    label_height: label.y,
                 }
-                let _group = ui
-                    .vertical(|ui| {
-                        let row = ui
-                            .horizontal(|ui| {
-                                for &item in group.items {
-                                    if let Some(action) = self.ribbon_item(ui, item) {
-                                        chosen = Some(action);
-                                    }
-                                }
-                            })
-                            .response
-                            .rect;
-                        ui.add_space(2.0);
-                        ui.allocate_ui_with_layout(
-                            vec2(row.width(), 0.0),
-                            egui::Layout::top_down(egui::Align::Center),
-                            |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(group.label)
-                                            .small()
-                                            .color(pal.ribbon_label),
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                );
-                            },
-                        );
-                    })
-                    .response
-                    .rect;
+            })
+            .collect();
+        let label_height = plans.iter().map(|p| p.label_height).fold(0.0, f32::max);
+        let natural_sum: f32 = plans.iter().map(|p| p.natural).sum();
+        let dividers = RIBBON_DIVIDER_WIDTH * plans.len().saturating_sub(1) as f32;
+        // Whole points, so a filled body never overflows into a scroll.
+        let extra = (avail.floor() - natural_sum - dividers).max(0.0);
+        let height = RIBBON_TOOL_HEIGHT + RIBBON_LABEL_GAP + label_height + 1.0;
+        let (body, _) =
+            ui.allocate_exact_size(vec2(natural_sum + dividers + extra, height), Sense::hover());
+
+        let mut chosen = None;
+        let mut x = body.left();
+        for (gi, (group, plan)) in groups.iter().zip(&plans).enumerate() {
+            if gi > 0 {
+                let slot =
+                    Rect::from_min_size(pos2(x, body.top()), vec2(RIBBON_DIVIDER_WIDTH, height));
+                ui.painter().vline(
+                    slot.center().x,
+                    (slot.top() + 2.0)..=(slot.bottom() - 1.0),
+                    Stroke::new(1.0, pal.ribbon_divider),
+                );
                 #[cfg(test)]
-                self.ribbon_layout.groups.push((group.label, _group));
+                self.ribbon_layout.dividers.push(slot);
+                x += RIBBON_DIVIDER_WIDTH;
             }
-        });
+            // Spare width is shared out in proportion to each group's size.
+            let width = plan.natural + extra * plan.natural / natural_sum.max(1.0);
+            let rect = Rect::from_min_size(pos2(x, body.top()), vec2(width, height));
+            x += width;
+            let origin = pos2(rect.center().x - plan.content / 2.0, rect.top());
+            let mut segments: Vec<Rect> = Vec::new();
+            for (ii, &(item, size, at)) in plan.items.iter().enumerate() {
+                let at = at.translate(origin.to_vec2());
+                let id = ui.scope_id().with(("ribbon_item", group.label, ii));
+                if let Some(action) = self.ribbon_item(ui, item, size, at, id, pal) {
+                    chosen = Some(action);
+                }
+                if size == ItemSize::Compact {
+                    match segments.last_mut() {
+                        Some(last) if (last.right() - at.left()).abs() < 0.5 => {
+                            *last = last.union(at)
+                        }
+                        _ => segments.push(at),
+                    }
+                }
+            }
+            // A segmented control's outline, over the hover fills.
+            for seg in segments {
+                ui.painter().rect_stroke(
+                    seg,
+                    CornerRadius::same(4),
+                    Stroke::new(1.0, pal.ribbon_divider),
+                    StrokeKind::Inside,
+                );
+            }
+            let label_top = rect.top() + RIBBON_TOOL_HEIGHT + RIBBON_LABEL_GAP;
+            let _label = ui.painter().text(
+                pos2(rect.center().x, label_top),
+                Align2::CENTER_TOP,
+                group.label,
+                label_font.clone(),
+                pal.ribbon_label,
+            );
+            #[cfg(test)]
+            {
+                self.ribbon_layout.groups.push((group.label, rect));
+                self.ribbon_layout.group_labels.push((group.label, _label));
+            }
+        }
         if let Some(action) = chosen {
             self.ribbon_action(ui.ctx(), action);
         }
     }
 
-    /// Draws one ribbon control. Plain buttons return their menu command,
-    /// run after the body is drawn; the rest act directly.
-    fn ribbon_item(&mut self, ui: &mut egui::Ui, item: RibbonItem) -> Option<MenuAction> {
+    /// Draws one ribbon control at `rect`. Plain buttons return their menu
+    /// command, run after the body is drawn; the rest act directly.
+    fn ribbon_item(
+        &mut self,
+        ui: &mut egui::Ui,
+        item: RibbonItem,
+        size: ItemSize,
+        rect: Rect,
+        id: egui::Id,
+        pal: &'static Palette,
+    ) -> Option<MenuAction> {
         let label = ribbon_item_label(item, self.theme, self.camera.zoom);
-        let _resp = match item {
+        let icon = ribbon_item_icon(item, self.theme);
+        let enabled = match item {
+            RibbonItem::Action(MenuAction::Undo) => self.history.can_undo(),
+            RibbonItem::Action(MenuAction::Redo) => self.history.can_redo(),
+            _ => true,
+        };
+        // Zoom in / out are icon-only in their segmented control.
+        let text = match item {
+            RibbonItem::Action(MenuAction::ZoomIn | MenuAction::ZoomOut) => None,
+            _ => Some(label.as_str()),
+        };
+        let resp = ribbon_button(ui, id, rect, size, icon, text, &label, enabled, pal);
+        #[cfg(test)]
+        self.ribbon_layout.items.push((label.clone(), resp.rect));
+        match item {
             RibbonItem::Action(action) => {
-                let enabled = match action {
-                    MenuAction::Undo => self.history.can_undo(),
-                    MenuAction::Redo => self.history.can_redo(),
-                    _ => true,
-                };
-                let resp = ui
-                    .add_enabled(enabled, egui::Button::new(&label))
-                    .on_hover_text(ribbon_action_hint(action, self.theme));
-                #[cfg(test)]
-                self.ribbon_layout.items.push((label, resp.rect));
+                let resp = resp.on_hover_text(ribbon_action_hint(action, self.theme));
                 return resp.clicked().then_some(action);
             }
             RibbonItem::AddPerson => {
-                let resp = ui.button(&label).on_hover_text("Add an unconnected person");
-                if resp.clicked() {
+                if resp.on_hover_text("Add an unconnected person").clicked() {
                     self.add_unconnected();
                 }
-                resp
             }
             RibbonItem::ZoomLevel => {
-                let resp = ui
-                    .add(egui::Button::new(&label).min_size(vec2(48.0, 0.0)))
-                    .on_hover_text("Current zoom; click for 100%");
-                if resp.clicked() {
+                if resp.on_hover_text("Current zoom; click for 100%").clicked() {
                     self.request_zoom(1.0 / self.camera.zoom.max(f32::EPSILON));
                 }
-                resp
             }
-            RibbonItem::ExportImage => ui
-                .menu_button(&label, |ui| {
+            RibbonItem::ExportImage => {
+                let resp = resp.on_hover_text("Save the whole tree as a PNG, SVG or PDF image");
+                egui::Popup::menu(&resp).show(|ui| {
                     for (format, hint) in [
                         (ExportFormat::Png, "Raster image of the whole tree"),
                         (ExportFormat::Svg, "Scalable vector image of the whole tree"),
@@ -2162,11 +2233,11 @@ impl LineageApp {
                             self.image_export_dialog(format);
                         }
                     }
-                })
-                .response
-                .on_hover_text("Save the whole tree as a PNG, SVG or PDF image"),
-            RibbonItem::Settings => ui
-                .menu_button(&label, |ui| {
+                });
+            }
+            RibbonItem::Settings => {
+                let resp = resp.on_hover_text("App preferences");
+                egui::Popup::menu(&resp).show(|ui| {
                     let mut on = self.auto_format_places;
                     if ui
                         .checkbox(&mut on, "Auto-format places and dates")
@@ -2179,12 +2250,9 @@ impl LineageApp {
                     {
                         self.toggle_auto_format_places();
                     }
-                })
-                .response
-                .on_hover_text("App preferences"),
-        };
-        #[cfg(test)]
-        self.ribbon_layout.items.push((label, _resp.rect));
+                });
+            }
+        }
         None
     }
 
@@ -3598,17 +3666,257 @@ impl LineageApp {
     }
 }
 
-/// A subtle vertical line between two ribbon groups.
-fn ribbon_divider(ui: &mut egui::Ui, pal: &Palette) {
-    let height = ui
-        .available_height()
-        .max(ui.spacing().interact_size.y * 2.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(9.0, height), Sense::hover());
-    ui.painter().vline(
-        rect.center().x,
-        (rect.top() + 2.0)..=(rect.bottom() - 2.0),
-        Stroke::new(1.0, pal.ribbon_divider),
-    );
+/// Height of the ribbon's tool area: one tall button, or two stacked
+/// small ones.
+const RIBBON_TOOL_HEIGHT: f32 = 48.0;
+/// Clear space between the tool buttons and the group captions below.
+const RIBBON_LABEL_GAP: f32 = 7.0;
+/// Space left and right of a group's controls, inside its dividers.
+const RIBBON_GROUP_PAD: f32 = 10.0;
+/// Width of the slot holding the line between two groups.
+const RIBBON_DIVIDER_WIDTH: f32 = 9.0;
+/// Space between neighbouring columns of controls in a group.
+const RIBBON_COLUMN_GAP: f32 = 6.0;
+/// Height of a small (stacked or compact) button.
+const RIBBON_SMALL_HEIGHT: f32 = 22.0;
+/// Vertical space between stacked small buttons.
+const RIBBON_STACK_GAP: f32 = 4.0;
+/// Most small buttons stacked in one column.
+const RIBBON_STACK_ROWS: usize = 2;
+const RIBBON_LARGE_ICON: f32 = 24.0;
+const RIBBON_SMALL_ICON: f32 = 16.0;
+
+/// How a ribbon control is drawn, Office style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemSize {
+    /// Tall: icon above its label. Primary commands.
+    Large,
+    /// Icon left of its label, stacked two to a column. Secondary pairs.
+    Small,
+    /// Butted together into one segmented control (the zoom row).
+    Compact,
+}
+
+fn item_size(item: RibbonItem) -> ItemSize {
+    match item {
+        RibbonItem::Action(
+            MenuAction::Save | MenuAction::SaveAs | MenuAction::Undo | MenuAction::Redo,
+        ) => ItemSize::Small,
+        RibbonItem::Action(MenuAction::ZoomOut | MenuAction::ZoomIn) | RibbonItem::ZoomLevel => {
+            ItemSize::Compact
+        }
+        _ => ItemSize::Large,
+    }
+}
+
+/// Icon of a ribbon control; the theme toggle shows the theme it switches to.
+fn ribbon_item_icon(item: RibbonItem, theme: Theme) -> RibbonIcon {
+    match item {
+        RibbonItem::Action(action) => match action {
+            MenuAction::New => RibbonIcon::New,
+            MenuAction::Open => RibbonIcon::Open,
+            MenuAction::Save => RibbonIcon::Save,
+            MenuAction::SaveAs => RibbonIcon::SaveAs,
+            MenuAction::Undo => RibbonIcon::Undo,
+            MenuAction::Redo => RibbonIcon::Redo,
+            MenuAction::FitAll => RibbonIcon::FitAll,
+            MenuAction::ZoomOut => RibbonIcon::ZoomOut,
+            MenuAction::ZoomIn => RibbonIcon::ZoomIn,
+            MenuAction::FindRelationship => RibbonIcon::FindRelationship,
+            MenuAction::FindDuplicates => RibbonIcon::FindDuplicates,
+            MenuAction::ImportGedcom => RibbonIcon::ImportGedcom,
+            MenuAction::ExportGedcom => RibbonIcon::ExportGedcom,
+            MenuAction::ToggleTheme => match theme.toggled() {
+                Theme::Light => RibbonIcon::LightTheme,
+                Theme::Dark => RibbonIcon::DarkTheme,
+            },
+            _ => RibbonIcon::Settings,
+        },
+        RibbonItem::AddPerson => RibbonIcon::AddPerson,
+        RibbonItem::ZoomLevel => RibbonIcon::ZoomReset,
+        RibbonItem::ExportImage => RibbonIcon::ExportImage,
+        RibbonItem::Settings => RibbonIcon::Settings,
+    }
+}
+
+/// Width of a ribbon control whose label is `text_width` wide.
+fn ribbon_item_width(item: RibbonItem, size: ItemSize, text_width: f32) -> f32 {
+    match (size, item) {
+        (ItemSize::Large, _) => (text_width + 16.0).max(60.0),
+        (ItemSize::Small, _) => 5.0 + RIBBON_SMALL_ICON + 6.0 + text_width + 8.0,
+        (ItemSize::Compact, RibbonItem::ZoomLevel) => {
+            5.0 + RIBBON_SMALL_ICON + 4.0 + text_width + 7.0
+        }
+        (ItemSize::Compact, _) => 26.0,
+    }
+}
+
+/// One group's controls laid out, before it is placed in the body.
+struct GroupPlan {
+    /// Width of the controls.
+    content: f32,
+    /// Smallest width of the whole group, padding and caption included.
+    natural: f32,
+    /// Controls and their rects, relative to the controls' top left.
+    items: Vec<(RibbonItem, ItemSize, Rect)>,
+    label_height: f32,
+}
+
+/// Lays a group's controls out in columns: each tall button is a column,
+/// runs of small buttons stack two to a column, and runs of compact
+/// buttons share one centred row. Returns the controls' width and rects
+/// relative to their top left; `width_of` measures one control.
+fn layout_group(
+    items: &[RibbonItem],
+    width_of: impl Fn(RibbonItem, ItemSize) -> f32,
+) -> (f32, Vec<(RibbonItem, ItemSize, Rect)>) {
+    let mut out = Vec::with_capacity(items.len());
+    let mut x = 0.0;
+    let mut i = 0;
+    while i < items.len() {
+        let size = item_size(items[i]);
+        let mut j = i + 1;
+        let max_run = match size {
+            ItemSize::Large => 1,
+            ItemSize::Small => RIBBON_STACK_ROWS,
+            ItemSize::Compact => usize::MAX,
+        };
+        while j < items.len() && item_size(items[j]) == size && j - i < max_run {
+            j += 1;
+        }
+        let run = &items[i..j];
+        if i > 0 {
+            x += RIBBON_COLUMN_GAP;
+        }
+        match size {
+            ItemSize::Large => {
+                let w = width_of(run[0], size);
+                let r = Rect::from_min_size(pos2(x, 0.0), vec2(w, RIBBON_TOOL_HEIGHT));
+                out.push((run[0], size, r));
+                x += w;
+            }
+            ItemSize::Small => {
+                let w = run.iter().map(|&it| width_of(it, size)).fold(0.0, f32::max);
+                let rows = run.len() as f32;
+                let h = rows * RIBBON_SMALL_HEIGHT + (rows - 1.0) * RIBBON_STACK_GAP;
+                let mut y = (RIBBON_TOOL_HEIGHT - h) / 2.0;
+                for &it in run {
+                    let r = Rect::from_min_size(pos2(x, y), vec2(w, RIBBON_SMALL_HEIGHT));
+                    out.push((it, size, r));
+                    y += RIBBON_SMALL_HEIGHT + RIBBON_STACK_GAP;
+                }
+                x += w;
+            }
+            ItemSize::Compact => {
+                let y = (RIBBON_TOOL_HEIGHT - RIBBON_SMALL_HEIGHT) / 2.0;
+                for &it in run {
+                    let w = width_of(it, size);
+                    let r = Rect::from_min_size(pos2(x, y), vec2(w, RIBBON_SMALL_HEIGHT));
+                    out.push((it, size, r));
+                    x += w;
+                }
+            }
+        }
+        i = j;
+    }
+    (x, out)
+}
+
+/// Icon colours of the ribbon in a palette.
+fn ribbon_icon_colors(pal: &Palette) -> IconColors {
+    IconColors {
+        ink: pal.text,
+        accent: pal.ribbon_accent,
+        accent2: pal.path_highlight,
+    }
+}
+
+/// A flat Office-style ribbon button with a painted icon: frameless until
+/// hovered. `text` is the visible label (none for icon-only buttons);
+/// `name` is what screen readers announce.
+#[allow(clippy::too_many_arguments)]
+fn ribbon_button(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    rect: Rect,
+    size: ItemSize,
+    icon: RibbonIcon,
+    text: Option<&str>,
+    name: &str,
+    enabled: bool,
+    pal: &Palette,
+) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let resp = ui.interact(rect, id, sense);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let painter = ui.painter();
+    let widgets = &ui.visuals().widgets;
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+    if enabled && (resp.is_pointer_button_down_on() || open) {
+        // The hover fill keeps icons readable; the outline marks the press.
+        painter.rect(
+            rect,
+            CornerRadius::same(4),
+            widgets.hovered.weak_bg_fill,
+            widgets.active.bg_stroke,
+            StrokeKind::Inside,
+        );
+    } else if enabled && resp.hovered() {
+        painter.rect(
+            rect,
+            CornerRadius::same(4),
+            widgets.hovered.weak_bg_fill,
+            widgets.hovered.bg_stroke,
+            StrokeKind::Inside,
+        );
+    }
+    let mut colors = ribbon_icon_colors(pal);
+    let mut text_color = pal.text;
+    if !enabled {
+        colors = colors.disabled();
+        text_color = pal.ribbon_label.gamma_multiply(0.6);
+    }
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let galley = text.map(|t| painter.layout_no_wrap(t.into(), font, text_color));
+    match size {
+        ItemSize::Large => {
+            let icon_rect = Rect::from_center_size(
+                pos2(rect.center().x, rect.top() + 3.0 + RIBBON_LARGE_ICON / 2.0),
+                vec2(RIBBON_LARGE_ICON, RIBBON_LARGE_ICON),
+            );
+            ribbon_icons::paint(painter, icon_rect, icon, colors);
+            if let Some(g) = galley {
+                let top = icon_rect.bottom() + 3.0;
+                painter.galley(pos2(rect.center().x - g.size().x / 2.0, top), g, text_color);
+            }
+        }
+        ItemSize::Small | ItemSize::Compact => {
+            let icon_rect = match galley {
+                Some(_) => Rect::from_center_size(
+                    pos2(rect.left() + 5.0 + RIBBON_SMALL_ICON / 2.0, rect.center().y),
+                    vec2(RIBBON_SMALL_ICON, RIBBON_SMALL_ICON),
+                ),
+                None => Rect::from_center_size(
+                    rect.center(),
+                    vec2(RIBBON_SMALL_ICON, RIBBON_SMALL_ICON),
+                ),
+            };
+            ribbon_icons::paint(painter, icon_rect, icon, colors);
+            if let Some(g) = galley {
+                let gap = if size == ItemSize::Small { 6.0 } else { 4.0 };
+                let at = pos2(icon_rect.right() + gap, rect.center().y - g.size().y / 2.0);
+                painter.galley(at, g, text_color);
+            }
+        }
+    }
+    resp
 }
 
 /// The collapse / expand button: a painted chevron pointing up while the
@@ -7888,5 +8196,227 @@ mod tests {
 
     fn ribbon_nav_rects(app: &LineageApp) -> Vec<Rect> {
         app.ribbon_layout.search_nav.clone()
+    }
+
+    // ----- ribbon polish: spacing, full width, icons -------------------------
+
+    /// One frame at `width` × 800, time moving on.
+    fn sized_frame(app: &mut LineageApp, ctx: &egui::Context, width: f32) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.0))),
+            time: Some(ctx.input(|i| i.time) + 0.05),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame_ui(ui));
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn group_labels_sit_clear_below_the_buttons() {
+        for width in [1200.0, NARROW.x] {
+            for tab in RibbonTab::ALL {
+                let mut app = LineageApp::new(None);
+                app.ribbon.tab = tab;
+                let ctx = egui::Context::default();
+                for _ in 0..2 {
+                    sized_frame(&mut app, &ctx, width);
+                }
+                let l = &app.ribbon_layout;
+                let body = l.body.expect("body drawn");
+                assert_eq!(l.group_labels.len(), tab.groups().len(), "{tab:?}");
+                for ((name, group), (label_name, label)) in l.groups.iter().zip(&l.group_labels) {
+                    assert_eq!(name, label_name);
+                    let buttons: Vec<Rect> = l
+                        .items
+                        .iter()
+                        .map(|(_, r)| *r)
+                        .filter(|r| group.x_range().contains(r.center().x))
+                        .collect();
+                    assert!(!buttons.is_empty(), "{tab:?}/{name} has buttons");
+                    let lowest = buttons.iter().map(|r| r.bottom()).fold(f32::MIN, f32::max);
+                    assert!(
+                        label.top() - lowest >= 6.0,
+                        "{tab:?}/{name} at {width}: gap {} under the buttons",
+                        label.top() - lowest
+                    );
+                    assert!(
+                        (label.center().x - group.center().x).abs() <= 1.0,
+                        "{tab:?}/{name}: caption centred under its group"
+                    );
+                    assert!(label.bottom() <= body.bottom(), "{name}: caption in body");
+                    for b in &buttons {
+                        assert!(b.top() >= body.top(), "{name}: buttons in body");
+                    }
+                }
+                // Clean vertical dividers between neighbouring groups,
+                // running the height of buttons and captions.
+                assert_eq!(l.dividers.len(), l.groups.len().saturating_sub(1));
+                for (d, pair) in l.dividers.iter().zip(l.groups.windows(2)) {
+                    assert!(pair[0].1.right() <= d.left() + 0.5, "divider after group");
+                    assert!(d.right() <= pair[1].1.left() + 0.5, "divider before group");
+                    let label_bottom = l
+                        .group_labels
+                        .iter()
+                        .map(|(_, r)| r.bottom())
+                        .fold(f32::MIN, f32::max);
+                    assert!(d.bottom() >= label_bottom, "divider spans the captions");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ribbon_groups_fill_the_top_bar_at_normal_width() {
+        for theme in [Theme::Light, Theme::Dark] {
+            for tab in RibbonTab::ALL {
+                let mut app = LineageApp::new(None);
+                app.set_theme(theme);
+                app.ribbon.tab = tab;
+                let ctx = egui::Context::default();
+                for _ in 0..2 {
+                    sized_frame(&mut app, &ctx, 1200.0);
+                }
+                let l = &app.ribbon_layout;
+                let view = l.body_scroll.expect("body drawn").viewport;
+                assert!(view.width() > 1150.0, "viewport spans the window");
+                let first = l.groups.first().unwrap().1;
+                let last = l.groups.last().unwrap().1;
+                assert!(
+                    (first.left() - view.left()).abs() <= 1.0,
+                    "{tab:?}: groups start at the left edge"
+                );
+                assert!(
+                    (view.right() - last.right()).abs() <= 1.5,
+                    "{tab:?}: groups reach the right edge ({} vs {})",
+                    last.right(),
+                    view.right()
+                );
+                // Groups are butted against their dividers: no empty bar.
+                let covered: f32 = l.groups.iter().map(|(_, r)| r.width()).sum::<f32>()
+                    + l.dividers.iter().map(|r| r.width()).sum::<f32>();
+                assert!(
+                    covered >= view.width() - 1.5,
+                    "{tab:?}: groups cover {covered} of {}",
+                    view.width()
+                );
+                let scroll = l.body_scroll.unwrap();
+                assert!(
+                    scroll.content_width <= view.width(),
+                    "{tab:?}: no scrolling"
+                );
+                for (label, r) in &l.items {
+                    assert!(view.contains_rect(*r), "{tab:?}: {label} visible");
+                }
+                // Each group's controls sit centred in their wider group.
+                for (name, g) in &l.groups {
+                    let items: Vec<Rect> = l
+                        .items
+                        .iter()
+                        .map(|(_, r)| *r)
+                        .filter(|r| g.x_range().contains(r.center().x))
+                        .collect();
+                    let left = items.iter().map(|r| r.left()).fold(f32::MAX, f32::min);
+                    let right = items.iter().map(|r| r.right()).fold(f32::MIN, f32::max);
+                    assert!(
+                        ((left + right) / 2.0 - g.center().x).abs() <= 1.0,
+                        "{tab:?}/{name}: controls centred"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ribbon_uses_office_style_button_sizes() {
+        let sizes: Vec<(String, ItemSize)> = HOME_GROUPS
+            .iter()
+            .flat_map(|g| g.items.iter())
+            .map(|&i| (ribbon_item_label(i, Theme::Light, 1.0), item_size(i)))
+            .collect();
+        let size_of = |l: &str| sizes.iter().find(|(s, _)| s == l).unwrap().1;
+        for l in ["New", "Open…", "+ Person", "Fit All"] {
+            assert_eq!(size_of(l), ItemSize::Large, "{l}");
+        }
+        for l in ["Save", "Save As…", "Undo", "Redo"] {
+            assert_eq!(size_of(l), ItemSize::Small, "{l}");
+        }
+        for l in ["−", "100%", "+"] {
+            assert_eq!(size_of(l), ItemSize::Compact, "{l}");
+        }
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        let r = |l: &str| item_rect(&app, l).unwrap();
+        // Tall buttons are taller than stacked ones; pairs stack.
+        assert!(r("New").height() > 2.0 * r("Save").height());
+        assert!(
+            r("Save").bottom() <= r("Save As…").top(),
+            "Save above Save As"
+        );
+        assert!((r("Save").left() - r("Save As…").left()).abs() < 0.5);
+        assert!(r("Undo").bottom() <= r("Redo").top(), "Undo above Redo");
+        // Zoom controls form one row.
+        assert!((r("−").center().y - r("+").center().y).abs() < 0.5);
+        assert!(r("−").right() <= r("100%").left() + 0.5);
+        assert!(r("100%").right() <= r("+").left() + 0.5);
+    }
+
+    #[test]
+    fn every_ribbon_button_has_its_own_icon() {
+        for theme in [Theme::Light, Theme::Dark] {
+            let mut seen = Vec::new();
+            for tab in RibbonTab::ALL {
+                for g in tab.groups() {
+                    for &item in g.items {
+                        let icon = ribbon_item_icon(item, theme);
+                        assert!(!seen.contains(&icon), "{item:?} shares {icon:?}");
+                        seen.push(icon);
+                    }
+                }
+            }
+        }
+        let toggle = RibbonItem::Action(MenuAction::ToggleTheme);
+        assert_eq!(
+            ribbon_item_icon(toggle, Theme::Light),
+            RibbonIcon::DarkTheme
+        );
+        assert_eq!(
+            ribbon_item_icon(toggle, Theme::Dark),
+            RibbonIcon::LightTheme
+        );
+    }
+
+    #[test]
+    fn ribbon_icons_and_labels_are_readable_in_light_and_dark() {
+        use crate::theme::contrast;
+        for theme in [Theme::Light, Theme::Dark] {
+            let p = theme.palette();
+            let name = theme.label();
+            let mut app = LineageApp::new(None);
+            app.set_theme(theme);
+            let ctx = egui::Context::default();
+            run_frame(&mut app, &ctx, vec![]);
+            run_frame(&mut app, &ctx, vec![]);
+            let w = ctx.global_style().visuals.widgets.clone();
+            let icons = ribbon_icon_colors(p);
+            for (bg, where_) in [
+                (p.ribbon_body, "body"),
+                (w.hovered.weak_bg_fill, "hovered button"),
+            ] {
+                assert!(contrast(p.text, bg) >= 4.5, "{name}: label on {where_}");
+                // Non-text graphics need 3:1 (WCAG 1.4.11).
+                for (c, what) in [
+                    (icons.ink, "icon outline"),
+                    (icons.accent, "icon accent"),
+                    (icons.accent2, "icon highlight"),
+                ] {
+                    assert!(contrast(c, bg) >= 3.0, "{name}: {what} on {where_}");
+                }
+            }
+            assert!(
+                contrast(p.ribbon_label, p.ribbon_body) >= 4.5,
+                "{name}: group captions"
+            );
+        }
     }
 }

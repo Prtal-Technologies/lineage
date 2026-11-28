@@ -8,6 +8,7 @@ mod app;
 mod camera;
 mod icon;
 mod menu;
+mod ribbon_icons;
 mod theme;
 
 use std::path::PathBuf;

@@ -1,7 +1,7 @@
 //! Lineage core: a headless genealogy domain model, a deterministic
 //! generational layout engine, the `.lineage` file format and GEDCOM
-//! 5.5.1 / 7.0 import and export, and SVG / PNG / PDF image export of
-//! the whole tree.
+//! 5.5.1 / 7.0 import and export, SVG / PNG / PDF image export of
+//! the whole tree, optional modules and declarative data packs.
 //!
 //! This crate has no GUI dependencies so it can be tested and reused
 //! independently of the desktop application.
@@ -27,6 +27,7 @@ pub mod layout;
 pub mod model;
 pub mod modules;
 pub mod names;
+pub mod packs;
 pub mod places;
 pub mod relationships;
 pub mod render_export;
@@ -60,6 +61,11 @@ pub use modules::{
     MODULE_API_VERSION,
 };
 pub use names::{complete_gedcom_parts, parse_name, NamePart, NameParts};
+pub use packs::{
+    sha256_hex, InstallReport, InstalledPack, PackCategory, PackDependency, PackError, PackFile,
+    PackIssue, PackLimits, PackManager, PackManifest, PackStatus, PackStore, PackVersion,
+    PACK_FORMAT_VERSION,
+};
 pub use places::{gazetteer, normalize_place, suggest_places, PlaceSource, PlaceSuggestion};
 pub use relationships::{
     find_relationships, BloodLine, PathKind, RelationshipPath, RelationshipStep,

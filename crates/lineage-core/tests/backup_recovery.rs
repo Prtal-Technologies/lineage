@@ -79,6 +79,6 @@ fn gedcom_header_carries_the_app_version() {
         );
     }
     if option_env!("LINEAGE_RELEASE_VERSION").is_none_or(str::is_empty) {
-        assert_eq!(APP_VERSION, "0.4.2-alpha");
+        assert_eq!(APP_VERSION, "0.4.3-alpha");
     }
 }

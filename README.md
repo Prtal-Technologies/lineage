@@ -6,7 +6,7 @@ A simple, fast, local-first cross-platform genealogy application for Windows, Li
 
 | Crate | Purpose |
 |---|---|
-| `crates/lineage-core` | Headless domain model (`TreeDocument`), deterministic generational `TreeLayoutEngine`, atomic `.lineage` JSON save/load, GEDCOM 5.5.1 / 7.0 import and export, whole-tree SVG / PNG / PDF image export (pure Rust: `resvg`, `svg2pdf`). No GUI dependencies. |
+| `crates/lineage-core` | Headless domain model (`TreeDocument`), deterministic generational `TreeLayoutEngine`, atomic `.lineage` JSON save/load, GEDCOM 5.5.1 / 7.0 import and export, whole-tree SVG / PNG / PDF image export (pure Rust: `resvg`, `svg2pdf`), optional modules, and the offline declarative data-pack manager (`packs`: manifest validation, SHA-256 integrity, local store). No GUI dependencies. |
 | `crates/lineage-app` | `eframe`/`egui` desktop binary `lineage`: pan/zoom tree canvas, Fit All, search-and-center, native Open/Save/Save As, inspector. |
 
 ```sh
@@ -117,6 +117,20 @@ feature modules with their version, description and dependencies, and switches e
 The choice is an app preference, never stored in a tree; turning a module off only hides its
 tools and visuals, and everything it shows stays in your files. The **Dynasty** module below is
 off by default. See [docs/architecture/modular-engine.md](docs/architecture/modular-engine.md).
+
+Data packs: **View → Data Packs…** (also on the ribbon's View tab) manages declarative data
+packs — gazetteers, historical places, custom calendars, themes, heraldry assets, name
+dictionaries, localization and historical reference datasets. A pack is a local folder with a
+`manifest.json` (id, name, SemVer version, category, author, license, attribution, minimum
+Lineage version, dependencies, conflicts, and every data file with its SHA-256 and size).
+**Install from Folder…** verifies the manifest, compatibility, paths, file types and contents,
+size limits and checksums, then copies the pack into the data packs folder (shown in the dialog
+and changeable; by default `packs` in Lineage's app data folder); installing a newer version
+updates it in place and a failed update keeps the old one. Each pack shows its category,
+version, license / attribution and integrity / compatibility status, and can be enabled
+(together with its dependencies; conflicting packs are refused) or removed. Packs never contain
+programs or scripts (SVG is refused for now because it can embed scripts), and Lineage never downloads them. Enabled packs and the folder are app
+preferences. See [docs/architecture/data-packs.md](docs/architecture/data-packs.md).
 
 Houses, titles and succession (the opt-in **Dynasty** module): the Inspector's **Dynasty &
 Title** section holds a **House**

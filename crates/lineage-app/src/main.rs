@@ -53,6 +53,15 @@ fn main() -> eframe::Result {
             if let Some(ids) = cc.storage.and_then(|s| s.get_string(app::MODULES_KEY)) {
                 app.set_enabled_modules_from_storage(&ids);
             }
+            // Data packs: a local folder only (offline; nothing is fetched).
+            app.set_default_pack_dir(eframe::storage_dir("lineage").map(|d| d.join("packs")));
+            if let Some(dir) = cc.storage.and_then(|s| s.get_string(app::PACK_DIR_KEY)) {
+                app.set_pack_dir_from_storage(&dir);
+            }
+            if let Some(ids) = cc.storage.and_then(|s| s.get_string(app::PACKS_KEY)) {
+                app.set_enabled_packs_from_storage(&ids);
+            }
+            app.refresh_packs();
             #[cfg(target_os = "macos")]
             app.install_native_menu(&cc.egui_ctx);
             Ok(Box::new(app))

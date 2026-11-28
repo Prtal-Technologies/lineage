@@ -1,7 +1,7 @@
 //! Lineage core: a headless genealogy domain model, a deterministic
 //! generational layout engine, the `.lineage` file format and GEDCOM
 //! 5.5.1 / 7.0 import and export, SVG / PNG / PDF image export of
-//! the whole tree, optional modules and declarative data packs.
+//! the whole tree, optional modules, declarative data packs and offline gazetteer packs.
 //!
 //! This crate has no GUI dependencies so it can be tested and reused
 //! independently of the desktop application.
@@ -21,6 +21,7 @@ pub mod duplicates;
 pub mod file;
 pub mod focus;
 mod fuzzy;
+pub mod gazetteer_packs;
 pub mod gedcom;
 pub mod history;
 pub mod layout;
@@ -45,6 +46,11 @@ pub use file::{
     SaveReport, BACKUP_SUFFIX, FILE_EXTENSION, FORMAT_VERSION, MIN_SUPPORTED_VERSION,
 };
 pub use focus::{prune_collapsed, BranchFocus, TreeView};
+pub use gazetteer_packs::{
+    load_gazetteer_packs, GazetteerCache, GazetteerDataset, GazetteerEntry, GazetteerError,
+    GazetteerLoad, GazetteerPackData, GazetteerPackFailure, GazetteerPackInfo,
+    GAZETTEER_FORMAT_VERSION,
+};
 pub use gedcom::{
     export_gedcom, export_gedcom_as, export_gedcom_report, import_gedcom, load_gedcom_file,
     save_gedcom_file, GedcomError, GedcomExport, GedcomImportResult, GedcomVersion, GedcomWarning,
@@ -66,7 +72,10 @@ pub use packs::{
     PackIssue, PackLimits, PackManager, PackManifest, PackStatus, PackStore, PackVersion,
     PACK_FORMAT_VERSION,
 };
-pub use places::{gazetteer, normalize_place, suggest_places, PlaceSource, PlaceSuggestion};
+pub use places::{
+    gazetteer, normalize_place, suggest_places, suggest_places_with, Coordinates, PackPlace,
+    PlaceIndex, PlaceRecord, PlaceSource, PlaceSuggestion,
+};
 pub use relationships::{
     find_relationships, BloodLine, PathKind, RelationshipPath, RelationshipStep,
     RelationshipSummary, StepKind, MAX_RELATIONSHIP_PATHS,

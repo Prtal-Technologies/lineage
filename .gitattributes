@@ -1,0 +1,5 @@
+# Test fixtures are compared byte for byte (and pack fixtures carry
+# SHA-256 checksums of their files), so keep LF line endings everywhere,
+# including Windows checkouts with core.autocrlf.
+*.lineage text eol=lf
+crates/lineage-core/tests/fixtures/gazetteer_packs/** text eol=lf

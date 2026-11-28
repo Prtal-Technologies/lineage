@@ -6,7 +6,7 @@ A simple, fast, local-first cross-platform genealogy application for Windows, Li
 
 | Crate | Purpose |
 |---|---|
-| `crates/lineage-core` | Headless domain model (`TreeDocument`), deterministic generational `TreeLayoutEngine`, atomic `.lineage` JSON save/load, GEDCOM 5.5.1 / 7.0 import and export, whole-tree SVG / PNG / PDF image export (pure Rust: `resvg`, `svg2pdf`), optional modules, and the offline declarative data-pack manager (`packs`: manifest validation, SHA-256 integrity, local store). No GUI dependencies. |
+| `crates/lineage-core` | Headless domain model (`TreeDocument`), deterministic generational `TreeLayoutEngine`, atomic `.lineage` JSON save/load, GEDCOM 5.5.1 / 7.0 import and export, whole-tree SVG / PNG / PDF image export (pure Rust: `resvg`, `svg2pdf`), optional modules, the offline declarative data-pack manager (`packs`: manifest validation, SHA-256 integrity, local store) and offline gazetteer packs (`gazetteer_packs`: typed place data with aliases and coordinates, indexed place autocomplete). No GUI dependencies. |
 | `crates/lineage-app` | `eframe`/`egui` desktop binary `lineage`: pan/zoom tree canvas, Fit All, search-and-center, native Open/Save/Save As, inspector. |
 
 ```sh
@@ -131,6 +131,20 @@ version, license / attribution and integrity / compatibility status, and can be 
 (together with its dependencies; conflicting packs are refused) or removed. Packs never contain
 programs or scripts (SVG is refused for now because it can embed scripts), and Lineage never downloads them. Enabled packs and the folder are app
 preferences. See [docs/architecture/data-packs.md](docs/architecture/data-packs.md).
+
+Gazetteer packs: an enabled data pack of category `gazetteer` adds its places to place
+autocomplete straight away (and drops them again when disabled, updated or removed), after the
+tree's own places and next to the built-in gazetteer. Each place carries its administrative
+levels (town / county / state or province / country), so places of the same name are told apart
+(`Springfield, Windsor County, Vermont, United States`), and may list historical names and other
+spellings: typing `Constantinople`, `Leningrad` or `Dade County` suggests `Istanbul, Turkey`,
+`Saint Petersburg, Russia` or `Miami-Dade County, Florida, United States`, with the matched name,
+kind of place and pack shown next to the suggestion. Optional coordinates, the pack's
+attribution and dataset versions are kept, and the Data Packs dialog shows how many places each
+pack adds. Packs are read only when a place is first looked up; one whose data is damaged or in
+an unknown format is left out with a clear message, and suggestions fall back to the built-in
+gazetteer. Everything stays offline. See
+[docs/architecture/gazetteer-packs.md](docs/architecture/gazetteer-packs.md).
 
 Houses, titles and succession (the opt-in **Dynasty** module): the Inspector's **Dynasty &
 Title** section holds a **House**

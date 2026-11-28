@@ -1,0 +1,105 @@
+{
+  "gazetteer_format": 1,
+  "dataset": {
+    "name": "Historical aliases (sample)",
+    "version": "1.0",
+    "source": "Hand-compiled for Lineage tests"
+  },
+  "entries": [
+    {
+      "name": "Istanbul",
+      "kind": "city",
+      "country": "Turkey",
+      "aliases": [
+        "Constantinople",
+        "Byzantium"
+      ],
+      "lat": 41.0082,
+      "lon": 28.9784,
+      "note": "Officially Istanbul since 1930"
+    },
+    {
+      "name": "Saint Petersburg",
+      "kind": "city",
+      "country": "Russia",
+      "aliases": [
+        "St. Petersburg",
+        "Petrograd",
+        "Leningrad"
+      ],
+      "lat": 59.9375,
+      "lon": 30.3086,
+      "note": "Petrograd 1914–1924, Leningrad 1924–1991"
+    },
+    {
+      "name": "Gdańsk",
+      "kind": "city",
+      "admin1": "Pomeranian Voivodeship",
+      "country": "Poland",
+      "aliases": [
+        "Danzig"
+      ],
+      "lat": 54.352,
+      "lon": 18.6466
+    },
+    {
+      "name": "Bratislava",
+      "kind": "city",
+      "country": "Slovakia",
+      "aliases": [
+        "Pressburg",
+        "Pozsony"
+      ]
+    },
+    {
+      "name": "Tallinn",
+      "kind": "city",
+      "country": "Estonia",
+      "aliases": [
+        "Reval"
+      ]
+    },
+    {
+      "name": "Ottawa",
+      "kind": "city",
+      "admin1": "Ontario",
+      "country": "Canada",
+      "aliases": [
+        "Bytown, Canada West"
+      ],
+      "note": "Bytown until 1855"
+    },
+    {
+      "name": "Mumbai",
+      "kind": "city",
+      "country": "India",
+      "aliases": [
+        "Bombay"
+      ]
+    },
+    {
+      "name": "Kolkata",
+      "kind": "city",
+      "country": "India",
+      "aliases": [
+        "Calcutta"
+      ]
+    },
+    {
+      "name": "Harare",
+      "kind": "city",
+      "country": "Zimbabwe",
+      "aliases": [
+        "Salisbury, Rhodesia"
+      ]
+    },
+    {
+      "name": "Czechia",
+      "kind": "country",
+      "aliases": [
+        "Czech Republic",
+        "Bohemia"
+      ]
+    }
+  ]
+}

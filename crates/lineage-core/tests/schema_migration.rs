@@ -329,3 +329,68 @@ fn unknown_fields_in_v1_files_are_kept_through_migration() {
     assert!(out.contains("\"plugin_data\""));
     assert!(out.contains("\"custom\": 1"));
 }
+
+#[test]
+fn reversed_partner_link_keeps_endpoint_relative_unknown_fields_with_their_person() {
+    let text = fixture("v2_reversed_partner_link.lineage");
+    let (james, margaret, archibald) = (PersonId(2), PersonId(1), PersonId(3));
+    let doc = from_json(&text).unwrap();
+    assert_eq!(
+        doc.partner_link_endpoints(margaret, james),
+        Some((james, margaret)),
+        "a = James, b = Margaret, as in the file"
+    );
+    let ext = doc.partner_link_extensions(margaret, james).unwrap();
+    assert_eq!(
+        (&ext["a_role"], &ext["b_role"]),
+        (&"husband".into(), &"wife".into())
+    );
+    // A link without unknown fields has nothing to protect: lower id first.
+    assert_eq!(
+        doc.partner_link_endpoints(archibald, margaret),
+        Some((margaret, archibald))
+    );
+    assert_eq!(doc.partner_link_endpoints(james, archibald), None);
+
+    // Saved back unchanged: "husband" still belongs to James (a = 2).
+    assert_eq!(to_json(&doc) + "\n", text);
+
+    // Editing the marriage keeps the orientation and the fields.
+    let mut edited = doc.clone();
+    edited
+        .set_marriage(
+            margaret,
+            james,
+            lineage_core::MarriageData {
+                date: "8 AUG 1503".into(),
+                place: "Holyrood Abbey".into(),
+            },
+        )
+        .unwrap();
+    let out = to_json(&edited);
+    let reloaded = from_json(&out).unwrap();
+    assert_eq!(reloaded, edited);
+    assert_eq!(
+        reloaded.partner_link_endpoints(james, margaret),
+        Some((james, margaret))
+    );
+    assert!(out.contains("\"a\": 2,\n      \"b\": 1,"), "{out}");
+
+    // Undo / redo restore the orientation with the rest of the document.
+    let mut history = lineage_core::History::new(10);
+    let mut current = doc.clone();
+    history.record(current.clone(), None);
+    assert!(current.unlink_partners(james, margaret));
+    assert_eq!(current.partner_link_endpoints(james, margaret), None);
+    let undone = history.undo(current.clone(), None).unwrap().doc;
+    assert_eq!(undone, doc);
+    assert_eq!(to_json(&undone) + "\n", text);
+    let redone = history.redo(undone, None).unwrap().doc;
+    assert_eq!(redone, current);
+
+    // Through the file API: save, reload, still oriented.
+    let (_dir, path) = copy_fixture("v2_reversed_partner_link.lineage");
+    let d = load(&path).unwrap();
+    save(&d, &path).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+}

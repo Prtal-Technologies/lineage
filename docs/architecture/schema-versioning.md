@@ -46,7 +46,9 @@ the release number. Many releases share one schema version.
   usual `<name>.lineage.bak`. The copy is created only if none exists yet (no-clobber rename), so
   later saves, and later upgrades of a file restored from it, never replace it. If any backup
   cannot be written, the save is aborted and the file is left untouched. `save_with_report`
-  returns what was preserved, and the app's status bar shows it.
+  returns what was preserved (`pre_migration_backup_created` is false when an earlier copy was
+  kept). The app's status bar names the file that really holds the overwritten original: the
+  versioned copy if this save created it, otherwise `<name>.lineage.bak`.
 - After an upgrade, older Lineage builds can no longer open the saved file: they refuse it as a
   newer version. Opening `<name>.lineage.v1.bak` in such a build (after renaming it) gets the
   original back.
@@ -79,6 +81,11 @@ the older v2 builds in between do not lose them:
 - On save they are written back after the known fields, with keys in sorted order. A file written
   by Lineage therefore round-trips byte for byte (see `v2_with_unknown_fields.lineage`). A file
   written by another tool keeps all of its data, but its key order may change.
+- A partner link is unordered, but unknown fields may refer to its endpoints by position (for
+  example `a_role` / `b_role`). So a partner link that carries unknown fields is written back
+  with `a` and `b` in the order the file gave them (`TreeDocument::partner_link_endpoints`), not
+  lowest id first. Editing the marriage, undo and redo all keep that order. Links without unknown
+  fields are still written lowest id first.
 - Editing a person keeps that person's extensions. Removing a link, or deleting a person, drops
   the extensions attached to those links and that person. Re-creating a link does not bring
   them back.

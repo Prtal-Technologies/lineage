@@ -41,7 +41,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-use crate::model::{DocumentExtensions, Extensions, MarriageData, Person, PersonId, TreeDocument};
+use crate::model::{
+    DocumentExtensions, Extensions, MarriageData, PartnerLinkExtensions, Person, PersonId,
+    TreeDocument,
+};
 
 /// File extension (without the dot).
 pub const FILE_EXTENSION: &str = "lineage";
@@ -303,7 +306,14 @@ impl FileRepr {
         let mut partners = Vec::with_capacity(self.partners.len());
         for l in self.partners {
             let key = if l.a <= l.b { (l.a, l.b) } else { (l.b, l.a) };
-            ext.partner_links.insert(key, l.extensions);
+            ext.partner_links.insert(
+                key,
+                PartnerLinkExtensions {
+                    a: l.a,
+                    b: l.b,
+                    fields: l.extensions,
+                },
+            );
             let marriage = MarriageData {
                 date: l.marriage_date,
                 place: l.marriage_place,
@@ -339,8 +349,11 @@ pub fn to_json(doc: &TreeDocument) -> String {
             .collect(),
         partners: doc
             .partner_links()
-            .map(|(a, b)| {
-                let m = doc.marriage(a, b).cloned().unwrap_or_default();
+            .map(|(lo, hi)| {
+                let m = doc.marriage(lo, hi).cloned().unwrap_or_default();
+                // Keep the file's endpoint order for links with unknown
+                // fields, which may refer to `a` / `b` by position.
+                let (a, b) = doc.partner_link_endpoints(lo, hi).unwrap_or((lo, hi));
                 PartnerLink {
                     a,
                     b,
@@ -932,7 +945,7 @@ mod tests {
     }
 
     #[test]
-    fn partner_link_unknown_fields_follow_the_normalised_pair() {
+    fn partner_link_unknown_fields_keep_the_file_endpoint_order() {
         let json = r#"{"format":"lineage","version":2,
             "people":[{"id":1,"name":"A"},{"id":2,"name":"B"},{"id":3,"name":"C"}],
             "partners":[{"a":2,"b":1,"marriage_date":"1900","witnesses":["X"]}]}"#;
@@ -947,6 +960,12 @@ mod tests {
         );
         let out = to_json(&d);
         assert!(out.contains("\"witnesses\""), "{out}");
+        assert_eq!(
+            d.partner_link_endpoints(PersonId(1), PersonId(2)),
+            Some((PersonId(2), PersonId(1))),
+            "file order kept for a link with unknown fields"
+        );
+        assert!(out.contains("\"a\": 2,\n      \"b\": 1,"), "{out}");
         assert_eq!(from_json(&out).unwrap(), d);
         d.delete_person(PersonId(2)).unwrap();
         assert!(!to_json(&d).contains("witnesses"));

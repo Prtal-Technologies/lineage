@@ -759,16 +759,24 @@ impl LineageApp {
                 self.status = format!("Opened {} ({n} people)", display_file(path));
                 if report.migrated() {
                     // The file is only upgraded on disk when it is saved,
-                    // and the original is kept beside it then.
+                    // and the original is kept beside it then: in the
+                    // versioned copy, unless an earlier one already exists
+                    // (never replaced), in which case only `.bak` holds it.
+                    let versioned =
+                        lineage_core::pre_migration_backup_path(path, report.source_version);
+                    let kept = if versioned.exists() {
+                        format!(
+                            "{} (the existing {} is left unchanged)",
+                            display_file(&lineage_core::backup_path(path)),
+                            display_file(&versioned)
+                        )
+                    } else {
+                        display_file(&versioned)
+                    };
                     self.status.push_str(&format!(
                         ". Older file format (version {}): saving upgrades it to version {} \
-                         and keeps the original as {}",
-                        report.source_version,
-                        report.target_version,
-                        display_file(&lineage_core::pre_migration_backup_path(
-                            path,
-                            report.source_version
-                        ))
+                         and keeps the original as {kept}",
+                        report.source_version, report.target_version,
                     ));
                 }
             }
@@ -1040,14 +1048,27 @@ impl LineageApp {
                 self.path = Some(path.to_path_buf());
                 self.history.mark_saved();
                 self.status = format!("Saved {}", display_file(path));
-                if let (Some(from), Some(original)) =
-                    (report.upgraded_from, &report.pre_migration_backup)
-                {
+                if let Some(from) = report.upgraded_from {
+                    // Name the file that really holds the overwritten
+                    // original: the versioned copy only if this save wrote
+                    // it; an older one is never replaced, so then only the
+                    // ordinary backup has it.
+                    let kept = match (&report.pre_migration_backup, &report.backup) {
+                        (Some(versioned), _) if report.pre_migration_backup_created => {
+                            display_file(versioned)
+                        }
+                        (Some(versioned), Some(bak)) => format!(
+                            "{} (the existing {} was left unchanged)",
+                            display_file(bak),
+                            display_file(versioned)
+                        ),
+                        (_, Some(bak)) => display_file(bak),
+                        (_, None) => display_file(&lineage_core::backup_path(path)),
+                    };
                     self.status.push_str(&format!(
                         ", upgraded from file format version {from} to {}; the original is \
-                         kept as {}",
+                         kept as {kept}",
                         lineage_core::FORMAT_VERSION,
-                        display_file(original)
                     ));
                 }
                 true
@@ -8248,6 +8269,12 @@ mod tests {
             "{}",
             app.status
         );
+        assert!(
+            app.status
+                .ends_with("the original is kept as old.lineage.v1.bak"),
+            "{}",
+            app.status
+        );
         let original = lineage_core::pre_migration_backup_path(&path, 1);
         assert_eq!(std::fs::read_to_string(original).unwrap(), v1);
         let (_, report) = lineage_core::load_with_report(&path).unwrap();
@@ -8258,6 +8285,41 @@ mod tests {
         assert_eq!(app.status, "Opened old.lineage (1 people)");
         assert!(app.save());
         assert_eq!(app.status, "Saved old.lineage");
+    }
+
+    #[test]
+    fn upgrade_messages_name_the_real_original_when_a_versioned_backup_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.lineage");
+        let v1 = r#"{"format":"lineage","version":1,"people":[{"id":1,"name":"A"}]}"#;
+        std::fs::write(&path, v1).unwrap();
+        let versioned = lineage_core::pre_migration_backup_path(&path, 1);
+        std::fs::write(&versioned, "an earlier original").unwrap();
+
+        let mut app = LineageApp::new(None);
+        app.open_path(&path);
+        assert!(
+            app.status.ends_with(
+                "keeps the original as old.lineage.bak \
+                 (the existing old.lineage.v1.bak is left unchanged)"
+            ),
+            "{}",
+            app.status
+        );
+
+        assert!(app.save());
+        assert_eq!(
+            app.status,
+            "Saved old.lineage, upgraded from file format version 1 to 2; the original is \
+             kept as old.lineage.bak (the existing old.lineage.v1.bak was left unchanged)"
+        );
+        // The message is true: .bak holds this file's original, .v1.bak is untouched.
+        let bak = lineage_core::backup_path(&path);
+        assert_eq!(std::fs::read_to_string(bak).unwrap(), v1);
+        assert_eq!(
+            std::fs::read_to_string(&versioned).unwrap(),
+            "an earlier original"
+        );
     }
 
     #[test]

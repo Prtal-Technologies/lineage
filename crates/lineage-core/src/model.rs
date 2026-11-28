@@ -285,7 +285,19 @@ pub(crate) struct DocumentExtensions {
     /// Keyed by (parent, child).
     pub(crate) parent_links: BTreeMap<(PersonId, PersonId), Extensions>,
     /// Keyed by the normalised partner pair (lower id first).
-    pub(crate) partner_links: BTreeMap<(PersonId, PersonId), Extensions>,
+    pub(crate) partner_links: BTreeMap<(PersonId, PersonId), PartnerLinkExtensions>,
+}
+
+/// Unknown fields of a partner link, with the link's endpoints in the order
+/// the file gave them. Unknown fields may refer to an endpoint by position
+/// (say `a_role`), so the link is written back as `a`/`b` in that same
+/// order rather than normalised, or their meaning would move to the other
+/// partner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PartnerLinkExtensions {
+    pub(crate) a: PersonId,
+    pub(crate) b: PersonId,
+    pub(crate) fields: Extensions,
 }
 
 fn partner_key(a: PersonId, b: PersonId) -> (PersonId, PersonId) {
@@ -862,7 +874,27 @@ impl TreeDocument {
     /// Unknown fields of the partner link between `a` and `b` (either
     /// order), if any were read.
     pub fn partner_link_extensions(&self, a: PersonId, b: PersonId) -> Option<&Extensions> {
-        self.extensions.partner_links.get(&partner_key(a, b))
+        self.extensions
+            .partner_links
+            .get(&partner_key(a, b))
+            .map(|e| &e.fields)
+    }
+
+    /// The partner link between `a` and `b` (either order) as `(a, b)` in
+    /// the order the file stored it, when it carries unknown fields (which
+    /// may refer to its endpoints by position); otherwise lower id first.
+    /// `None` if they are not partners.
+    pub fn partner_link_endpoints(&self, a: PersonId, b: PersonId) -> Option<(PersonId, PersonId)> {
+        let key = partner_key(a, b);
+        if !self.partners.contains_key(&key) {
+            return None;
+        }
+        Some(
+            self.extensions
+                .partner_links
+                .get(&key)
+                .map_or(key, |e| (e.a, e.b)),
+        )
     }
 
     /// Attaches unknown fields read from a file. Entries for links that do
@@ -871,7 +903,7 @@ impl TreeDocument {
         ext.parent_links
             .retain(|k, e| !e.is_empty() && self.parent_child.contains(k));
         ext.partner_links
-            .retain(|k, e| !e.is_empty() && self.partners.contains_key(k));
+            .retain(|k, e| !e.fields.is_empty() && self.partners.contains_key(k));
         self.extensions = ext;
     }
 

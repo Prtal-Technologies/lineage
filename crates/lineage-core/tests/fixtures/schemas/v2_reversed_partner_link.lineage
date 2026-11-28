@@ -1,0 +1,43 @@
+{
+  "format": "lineage",
+  "version": 2,
+  "next_id": 3,
+  "people": [
+    {
+      "id": 1,
+      "name": "Margaret Tudor",
+      "birth": "1489",
+      "death": "1541",
+      "notes": ""
+    },
+    {
+      "id": 2,
+      "name": "James Stewart",
+      "birth": "1473",
+      "death": "1513",
+      "notes": ""
+    },
+    {
+      "id": 3,
+      "name": "Archibald Douglas",
+      "birth": "1489",
+      "death": "1557",
+      "notes": ""
+    }
+  ],
+  "parent_child": [],
+  "partners": [
+    {
+      "a": 2,
+      "b": 1,
+      "marriage_date": "8 AUG 1503",
+      "a_role": "husband",
+      "b_role": "wife"
+    },
+    {
+      "a": 1,
+      "b": 3,
+      "marriage_date": "6 AUG 1514"
+    }
+  ]
+}

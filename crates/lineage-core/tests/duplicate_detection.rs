@@ -127,3 +127,28 @@ fn large_tree_with_many_identical_names_stays_bounded() {
     sorted.sort();
     assert_eq!(ids, sorted, "equal scores are ordered by ids");
 }
+
+#[test]
+fn deep_chain_of_same_named_relatives_has_no_candidates() {
+    // Every pair matches by name and birth date, but each is an ancestor
+    // and descendant of the other: none may be reported. Only one
+    // person's relatives are held at a time, so memory stays linear.
+    let mut d = TreeDocument::new();
+    let mut parent = d
+        .add_person(person("John Smith", "1900", "Leeds", ""))
+        .unwrap();
+    for _ in 1..1200 {
+        parent = d
+            .add_child(parent, person("John Smith", "1900", "Leeds", ""))
+            .unwrap();
+    }
+    // One unrelated record of the same name, by contrast, is a possible
+    // duplicate of every person in the chain.
+    assert!(find_duplicate_candidates(&d).is_empty());
+    let loner = d
+        .add_person(person("John Smith", "1900", "Leeds", ""))
+        .unwrap();
+    let scan = lineage_core::scan_duplicates(&d, usize::MAX);
+    assert_eq!(scan.total, 1200);
+    assert!(scan.candidates.iter().all(|c| c.b == loner));
+}

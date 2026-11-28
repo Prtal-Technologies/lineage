@@ -156,8 +156,8 @@ const CANCEL_CHECK_INTERVAL: u32 = 1024;
 /// by every form with up to [`fuzzy::max_typos`] letters deleted (two
 /// words that close always share one), and people in the same index entry
 /// with different initials are compared too. Memory stays bounded by the
-/// limit however many pairs match, and each person's ancestors are looked
-/// up at most once.
+/// limit however many pairs match, and only one person's ancestors and
+/// descendants are held at a time.
 pub fn scan_duplicates_with(doc: &TreeDocument, options: &ScanOptions) -> Option<DuplicateScan> {
     let cancelled = || {
         options
@@ -207,7 +207,8 @@ pub fn scan_duplicates_with(doc: &TreeDocument, options: &ScanOptions) -> Option
         exclude: options.exclude.filter(|e| !e.is_empty()),
         cancel: options.cancel,
         until_check: CANCEL_CHECK_INTERVAL,
-        ancestors: HashMap::new(),
+        relatives: None,
+        family: None,
         out: Vec::new(),
         total: 0,
     };
@@ -283,15 +284,24 @@ struct Scan<'a> {
     cancel: Option<&'a AtomicBool>,
     /// Comparisons left until the next cancellation check.
     until_check: u32,
-    /// Ancestors of each person checked so far.
-    ancestors: HashMap<PersonId, BTreeSet<PersonId>>,
+    /// Ancestors and descendants of the person currently compared with
+    /// the others (the outer loop's person), computed when first needed.
+    /// Only one person's relatives are kept, so memory stays linear in the
+    /// tree size, and each is computed once per outer person since the
+    /// scan compares one person with all their partners in a row.
+    relatives: Option<(PersonId, BTreeSet<PersonId>)>,
+    /// Parents and children of everyone, indexed once when first needed
+    /// ([`TreeDocument::parents_of`] scans every link on each call).
+    family: Option<Family>,
     out: Vec<DuplicateCandidate>,
     total: usize,
 }
 
 impl Scan<'_> {
-    /// Compares one pair; `None` once the scan was cancelled.
-    fn consider(&mut self, x: &Features, y: &Features) -> Option<()> {
+    /// Compares `outer` (the person of the outer loop) with `other`;
+    /// `None` once the scan was cancelled.
+    fn consider(&mut self, outer: &Features, other: &Features) -> Option<()> {
+        let (x, y) = (outer, other);
         self.until_check -= 1;
         if self.until_check == 0 {
             self.until_check = CANCEL_CHECK_INTERVAL;
@@ -309,10 +319,7 @@ impl Scan<'_> {
             return Some(());
         };
         // Someone's partner, ancestor or descendant is someone else.
-        if self.doc.are_partners(c.a, c.b)
-            || self.is_ancestor(c.a, c.b)
-            || self.is_ancestor(c.b, c.a)
-        {
+        if self.doc.are_partners(c.a, c.b) || self.related(outer.id, other.id) {
             return Some(());
         }
         self.total += 1;
@@ -324,12 +331,18 @@ impl Scan<'_> {
         Some(())
     }
 
-    fn is_ancestor(&mut self, ancestor: PersonId, of: PersonId) -> bool {
-        let doc = self.doc;
-        self.ancestors
-            .entry(of)
-            .or_insert_with(|| doc.ancestors(of))
-            .contains(&ancestor)
+    /// Whether `other` is an ancestor or descendant of `outer`.
+    fn related(&mut self, outer: PersonId, other: PersonId) -> bool {
+        if !matches!(&self.relatives, Some((id, _)) if *id == outer) {
+            let doc = self.doc;
+            let family = self.family.get_or_insert_with(|| Family::of(doc));
+            let mut r = family.reachable(outer, &family.parents);
+            r.extend(family.reachable(outer, &family.children));
+            self.relatives = Some((outer, r));
+        }
+        self.relatives
+            .as_ref()
+            .is_some_and(|(_, r)| r.contains(&other))
     }
 
     fn trim(&mut self) {
@@ -343,6 +356,45 @@ impl Scan<'_> {
             candidates: self.out,
             total: self.total,
         }
+    }
+}
+
+/// Parent and child lists of every person, for walking the tree in time
+/// proportional to the people reached.
+struct Family {
+    parents: HashMap<PersonId, Vec<PersonId>>,
+    children: HashMap<PersonId, Vec<PersonId>>,
+}
+
+impl Family {
+    fn of(doc: &TreeDocument) -> Family {
+        let mut f = Family {
+            parents: HashMap::new(),
+            children: HashMap::new(),
+        };
+        for (parent, child) in doc.parent_child_links() {
+            f.parents.entry(child).or_default().push(parent);
+            f.children.entry(parent).or_default().push(child);
+        }
+        f
+    }
+
+    /// Everyone reachable from `id` (excluding `id`) through `links`.
+    fn reachable(
+        &self,
+        id: PersonId,
+        links: &HashMap<PersonId, Vec<PersonId>>,
+    ) -> BTreeSet<PersonId> {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            for &next in links.get(&cur).into_iter().flatten() {
+                if next != id && seen.insert(next) {
+                    stack.push(next);
+                }
+            }
+        }
+        seen
     }
 }
 

@@ -19,7 +19,7 @@ pub const DATE_SIZE: f32 = 11.0;
 /// Horizontal space kept free on each side of the card's text.
 pub const TEXT_PADDING: f32 = 12.0;
 /// Vertical distance between the centres of two stacked date lines.
-const DATE_LINE_STEP: f32 = 15.0;
+const DATE_LINE_STEP: f32 = 16.5;
 /// Appended to text shortened to fit.
 const ELLIPSIS: char = '…';
 

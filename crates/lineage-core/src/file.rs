@@ -775,4 +775,47 @@ mod tests {
         assert_eq!(p.data.birth, "");
         assert_eq!(p.data.notes, "");
     }
+
+    #[test]
+    fn dynasty_fields_are_saved_only_when_set_and_round_trip() {
+        let mut d = sample();
+        let plain = to_json(&d);
+        for key in ["\"house\"", "\"title\"", "\"is_ruler\""] {
+            assert!(!plain.contains(key), "no {key} key when unused");
+        }
+        {
+            let p = d.person_data_mut(PersonId(1)).unwrap();
+            p.house = "House of Byron".into();
+            p.title = "Countess of Lovelace".into();
+            p.is_ruler = true;
+        }
+        let json = to_json(&d);
+        assert!(json.contains("\"house\": \"House of Byron\""), "{json}");
+        assert!(json.contains("\"title\": \"Countess of Lovelace\""));
+        assert!(json.contains("\"is_ruler\": true"));
+        let back = from_json(&json).unwrap();
+        assert_eq!(back, d);
+        assert_eq!(to_json(&back), json);
+
+        // Clearing the fields restores the byte-identical legacy output.
+        {
+            let p = d.person_data_mut(PersonId(1)).unwrap();
+            p.house.clear();
+            p.title.clear();
+            p.is_ruler = false;
+        }
+        assert_eq!(to_json(&d), plain);
+    }
+
+    #[test]
+    fn explicit_false_ruler_and_empty_house_load_and_normalise() {
+        let d = from_json(
+            r#"{"format":"lineage","version":1,"people":[{"id":1,"name":"A","house":"","is_ruler":false}]}"#,
+        )
+        .unwrap();
+        let p = d.person(PersonId(1)).unwrap();
+        assert!(!p.data.is_ruler);
+        assert_eq!(p.house(), None);
+        assert!(!to_json(&d).contains("is_ruler"));
+    }
 }

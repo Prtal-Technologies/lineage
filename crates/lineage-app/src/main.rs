@@ -8,6 +8,7 @@ mod app;
 mod camera;
 mod icon;
 mod menu;
+mod ribbon_icons;
 mod theme;
 
 use std::path::PathBuf;
@@ -41,6 +42,13 @@ fn main() -> eframe::Result {
                 .and_then(|s| s.parse::<bool>().ok())
             {
                 app.set_auto_format_places(on);
+            }
+            if let Some(on) = cc
+                .storage
+                .and_then(|s| s.get_string(app::MINIMAP_KEY))
+                .and_then(|s| s.parse::<bool>().ok())
+            {
+                app.set_show_minimap(on);
             }
             #[cfg(target_os = "macos")]
             app.install_native_menu(&cc.egui_ctx);

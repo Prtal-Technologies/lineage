@@ -1,4 +1,4 @@
-//! The Lineage desktop UI: toolbar, tree canvas and inspector.
+//! The Lineage desktop UI: ribbon, tree canvas and inspector.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -11,15 +11,17 @@ use eframe::egui::{
     Pos2, Rect, Sense, Stroke, StrokeKind,
 };
 use lineage_core::{
-    card, normalize_date, normalize_place, scan_duplicates_with, suggest_dates, suggest_places,
-    CardText, Confidence, DuplicateCandidate, DuplicateScan, ExportFormat, GedcomImportResult,
-    History, MarriageData, NamePart, PersonData, PersonId, PlaceSource, Restored, ScanOptions,
-    TreeDocument, TreeLayout, TreeLayoutEngine, DEFAULT_CANDIDATE_LIMIT, FILE_EXTENSION,
-    GEDCOM_EXTENSION, MAX_PARENTS,
+    card, find_relationships, normalize_date, normalize_place, prune_collapsed,
+    scan_duplicates_with, suggest_dates, suggest_places, BranchFocus, CardText, Confidence,
+    DuplicateCandidate, DuplicateScan, ExportFormat, GedcomImportResult, History, MarriageData,
+    NamePart, PersonData, PersonId, PlaceSource, RelationshipPath, RelationshipSummary, Restored,
+    ScanOptions, TreeDocument, TreeError, TreeLayout, TreeLayoutEngine, TreeView,
+    DEFAULT_CANDIDATE_LIMIT, FILE_EXTENSION, GEDCOM_EXTENSION, MAX_PARENTS, MAX_RELATIONSHIP_PATHS,
 };
 
 use crate::camera::Camera;
 use crate::menu::MenuAction;
+use crate::ribbon_icons::{self, IconColors, RibbonIcon};
 use crate::theme::{Palette, Theme};
 
 const FIT_MARGIN: f32 = 40.0;
@@ -104,6 +106,10 @@ enum TextField {
     Death,
     DeathPlace,
     Notes,
+    /// House / dynasty (with autocomplete from the tree's houses).
+    House,
+    /// Title or epithet.
+    Title,
     /// One structured part of the name (an override of the parsed parts).
     NamePart(NamePart),
     MarriageDate(PersonId),
@@ -112,13 +118,15 @@ enum TextField {
 
 impl TextField {
     /// Fields of the person themself (not of a partnership).
-    const PERSON: [TextField; 11] = [
+    const PERSON: [TextField; 13] = [
         TextField::Name,
         TextField::Birth,
         TextField::BirthPlace,
         TextField::Death,
         TextField::DeathPlace,
         TextField::Notes,
+        TextField::House,
+        TextField::Title,
         TextField::NamePart(NamePart::Prefix),
         TextField::NamePart(NamePart::Given),
         TextField::NamePart(NamePart::SurnamePrefix),
@@ -170,6 +178,8 @@ impl TextField {
 /// Storage key of the "Auto-format places and dates" setting (the key
 /// predates date formatting and is kept so the saved choice carries over).
 pub const AUTO_FORMAT_PLACES_KEY: &str = "lineage.auto_format_places";
+/// Storage key of the "show minimap" setting.
+pub const MINIMAP_KEY: &str = "lineage.show_minimap";
 
 /// Most suggestions shown below a place field.
 const PLACE_SUGGESTION_LIMIT: usize = 8;
@@ -180,10 +190,281 @@ const DATE_SUGGESTION_LIMIT: usize = 6;
 /// Distinct places of the tree with counts, shared with the popup closure.
 type TreePlaces = Arc<Vec<(String, usize)>>;
 
-/// Widget id of the toolbar search field.
+/// Widget id of the ribbon search field.
 fn search_id() -> egui::Id {
-    egui::Id::unique("toolbar_search")
+    egui::Id::unique("ribbon_search")
 }
+
+/// A tab of the ribbon at the top of the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum RibbonTab {
+    #[default]
+    Home,
+    Explore,
+    Data,
+    View,
+}
+
+/// One control in a ribbon group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RibbonItem {
+    /// A plain button running a menu-bar command.
+    Action(MenuAction),
+    AddPerson,
+    /// The current zoom; clicking resets it to 100%.
+    ZoomLevel,
+    /// Menu of PNG / SVG / PDF exports.
+    ExportImage,
+    /// Menu of app preferences.
+    Settings,
+    /// Show a branch of the tree around the selected person.
+    Focus(FocusMode),
+    /// Expand every collapsed branch.
+    ExpandAll,
+    /// Toggle the Succession highlight of rulers and their links.
+    Succession,
+    /// Menu of the tree's houses, to show only one of them.
+    HouseFilter,
+}
+
+/// A branch focus offered in the ribbon. All but `All` are built around
+/// the selected person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusMode {
+    All,
+    Ancestors,
+    Descendants,
+    Lineage,
+}
+
+impl FocusMode {
+    fn of(focus: BranchFocus) -> FocusMode {
+        match focus {
+            BranchFocus::All => FocusMode::All,
+            BranchFocus::Ancestors(_) => FocusMode::Ancestors,
+            BranchFocus::Descendants(_) => FocusMode::Descendants,
+            BranchFocus::Lineage(_) => FocusMode::Lineage,
+        }
+    }
+
+    /// The focus of this mode around `anchor`.
+    fn around(self, anchor: PersonId) -> BranchFocus {
+        match self {
+            FocusMode::All => BranchFocus::All,
+            FocusMode::Ancestors => BranchFocus::Ancestors(anchor),
+            FocusMode::Descendants => BranchFocus::Descendants(anchor),
+            FocusMode::Lineage => BranchFocus::Lineage(anchor),
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            FocusMode::All => "Show the whole tree",
+            FocusMode::Ancestors => "Show only the selected person and their ancestors",
+            FocusMode::Descendants => {
+                "Show only the selected person, their descendants and their partners"
+            }
+            FocusMode::Lineage => "Show the selected person's ancestors and descendants",
+        }
+    }
+}
+
+/// A labelled group of ribbon controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RibbonGroup {
+    label: &'static str,
+    items: &'static [RibbonItem],
+}
+
+const fn group(label: &'static str, items: &'static [RibbonItem]) -> RibbonGroup {
+    RibbonGroup { label, items }
+}
+
+const HOME_GROUPS: &[RibbonGroup] = &[
+    group(
+        "File",
+        &[
+            RibbonItem::Action(MenuAction::New),
+            RibbonItem::Action(MenuAction::Open),
+            RibbonItem::Action(MenuAction::Save),
+            RibbonItem::Action(MenuAction::SaveAs),
+        ],
+    ),
+    group(
+        "Edit",
+        &[
+            RibbonItem::Action(MenuAction::Undo),
+            RibbonItem::Action(MenuAction::Redo),
+            RibbonItem::AddPerson,
+        ],
+    ),
+    group(
+        "Navigate",
+        &[
+            RibbonItem::Action(MenuAction::FitAll),
+            RibbonItem::Action(MenuAction::ZoomOut),
+            RibbonItem::ZoomLevel,
+            RibbonItem::Action(MenuAction::ZoomIn),
+        ],
+    ),
+];
+
+const EXPLORE_GROUPS: &[RibbonGroup] = &[
+    group(
+        "Analyze",
+        &[
+            RibbonItem::Action(MenuAction::FindRelationship),
+            RibbonItem::Action(MenuAction::FindDuplicates),
+        ],
+    ),
+    group(
+        "Focus",
+        &[
+            RibbonItem::Focus(FocusMode::All),
+            RibbonItem::Focus(FocusMode::Ancestors),
+            RibbonItem::Focus(FocusMode::Descendants),
+            RibbonItem::Focus(FocusMode::Lineage),
+            RibbonItem::ExpandAll,
+        ],
+    ),
+    group(
+        "Dynasty",
+        &[RibbonItem::Succession, RibbonItem::HouseFilter],
+    ),
+    group("Overview", &[RibbonItem::Action(MenuAction::ToggleMinimap)]),
+];
+
+const DATA_GROUPS: &[RibbonGroup] = &[
+    group(
+        "GEDCOM",
+        &[
+            RibbonItem::Action(MenuAction::ImportGedcom),
+            RibbonItem::Action(MenuAction::ExportGedcom),
+        ],
+    ),
+    group("Export", &[RibbonItem::ExportImage]),
+];
+
+const VIEW_GROUPS: &[RibbonGroup] = &[
+    group("Appearance", &[RibbonItem::Action(MenuAction::ToggleTheme)]),
+    group("Preferences", &[RibbonItem::Settings]),
+];
+
+impl RibbonTab {
+    const ALL: [RibbonTab; 4] = [
+        RibbonTab::Home,
+        RibbonTab::Explore,
+        RibbonTab::Data,
+        RibbonTab::View,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            RibbonTab::Home => "Home",
+            RibbonTab::Explore => "Explore",
+            RibbonTab::Data => "Data",
+            RibbonTab::View => "View",
+        }
+    }
+
+    fn groups(self) -> &'static [RibbonGroup] {
+        match self {
+            RibbonTab::Home => HOME_GROUPS,
+            RibbonTab::Explore => EXPLORE_GROUPS,
+            RibbonTab::Data => DATA_GROUPS,
+            RibbonTab::View => VIEW_GROUPS,
+        }
+    }
+}
+
+/// Which ribbon tab is shown and whether its body is collapsed. The tab bar
+/// (with search) stays visible either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Ribbon {
+    tab: RibbonTab,
+    collapsed: bool,
+}
+
+impl Ribbon {
+    /// Clicking the active tab toggles the body; another tab switches to
+    /// it and expands the body.
+    fn click_tab(&mut self, tab: RibbonTab) {
+        if tab == self.tab {
+            self.collapsed = !self.collapsed;
+        } else {
+            self.tab = tab;
+            self.collapsed = false;
+        }
+    }
+
+    fn toggle_collapsed(&mut self) {
+        self.collapsed = !self.collapsed;
+    }
+
+    fn body_visible(&self) -> bool {
+        !self.collapsed
+    }
+}
+
+/// Where the ribbon drew its parts in the last frame, for tests.
+#[cfg(test)]
+#[derive(Debug, Default, Clone)]
+struct RibbonLayout {
+    tabs: Vec<(RibbonTab, Rect)>,
+    collapse: Option<Rect>,
+    search: Option<Rect>,
+    body: Option<Rect>,
+    groups: Vec<(&'static str, Rect)>,
+    /// The caption under each group.
+    group_labels: Vec<(&'static str, Rect)>,
+    /// The slots of the vertical lines between groups.
+    dividers: Vec<Rect>,
+    /// The ribbon button with keyboard focus, if any.
+    focused: Option<(String, Rect)>,
+    items: Vec<(String, Rect)>,
+    body_scroll: Option<RibbonScroll>,
+    /// Search match navigation: next, then previous.
+    search_nav: Vec<Rect>,
+    /// Entries of the open House Filter menu.
+    house_menu: Vec<(String, Rect)>,
+}
+
+/// The ribbon body's horizontal scroll area in the last frame, for tests.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct RibbonScroll {
+    viewport: Rect,
+    content_width: f32,
+    offset: f32,
+}
+
+/// Where the canvas drew its overlays in the last frame, for tests.
+#[cfg(test)]
+#[derive(Debug, Default, Clone)]
+struct CanvasLayout {
+    canvas: Option<Rect>,
+    minimap: Option<Rect>,
+    /// The part of the tree the canvas shows, drawn in the minimap.
+    minimap_view: Option<Rect>,
+    badges: Vec<(PersonId, Rect)>,
+    show_all: Option<Rect>,
+    /// House accent bars drawn: person, screen rect, colour.
+    house_bars: Vec<(PersonId, Rect, Color32)>,
+    /// Ruler crowns drawn: person and the crown's screen bounds.
+    crowns: Vec<(PersonId, Rect)>,
+    /// Cards outlined by the Succession highlight.
+    succession_cards: Vec<PersonId>,
+    /// Connector segments of the Succession highlight.
+    succession_segments: usize,
+    /// Subtitle ("title · house") lines drawn: person, text, screen rect.
+    subtitles: Vec<(PersonId, String, Rect)>,
+}
+
+/// Width of the ribbon search field: wide enough for its hint text.
+const SEARCH_WIDTH: f32 = 240.0;
+/// Narrowest the search field gets when the tab bar runs out of room.
+const SEARCH_MIN_WIDTH: f32 = 96.0;
+const SEARCH_HINT: &str = "Search people… (Ctrl/Cmd+F)";
 
 /// Cache key for link candidates: (revision, selected, kind, query).
 type LinkCacheKey = (u64, PersonId, LinkKind, String);
@@ -283,6 +564,43 @@ pub struct LineageApp {
     /// document is replaced (New, Open, Import) and on undo / redo, which
     /// may hand a person's id to someone else.
     dismissed_duplicates: BTreeSet<(PersonId, PersonId)>,
+    /// The open "Find Relationship" window, if any. Its active path is
+    /// highlighted on the canvas while it is open.
+    relationship: Option<RelationshipPanel>,
+    /// Frame the highlighted relationship path on the next canvas frame.
+    fit_path_requested: bool,
+    /// Active ribbon tab and whether its body is collapsed.
+    ribbon: Ribbon,
+    #[cfg(test)]
+    ribbon_layout: RibbonLayout,
+    /// Branch of the tree the canvas shows. A view setting: never part of
+    /// the document or its undo history.
+    focus: BranchFocus,
+    /// People whose descendants are folded away on the canvas.
+    collapsed: BTreeSet<PersonId>,
+    /// Who the canvas shows for `focus` and `collapsed`; recomputed with
+    /// the layout.
+    view: TreeView,
+    /// Show only one house (and the partners of its members). A view
+    /// setting like `focus`: never part of the document or its history.
+    house_filter: Option<String>,
+    /// Highlight rulers and the succession links between them.
+    succession: bool,
+    /// Distinct houses of the tree for the House field and filter,
+    /// recomputed only after a change.
+    houses_cache: Option<(u64, Arc<Vec<String>>)>,
+    /// Succession people and parent → child links, recomputed only after
+    /// a change.
+    succession_cache: Option<(u64, Arc<SuccessionHighlight>)>,
+    /// Whether the overview map sits in the canvas corner.
+    show_minimap: bool,
+    /// World point the camera glides to (a minimap click).
+    pan_target: Option<Pos2>,
+    #[cfg(test)]
+    canvas_layout: CanvasLayout,
+    /// Where the inspector drew the "Ruler / Succession" box, for tests.
+    #[cfg(test)]
+    ruler_checkbox: Option<Rect>,
     #[cfg(target_os = "macos")]
     native_menu: Option<crate::menu::NativeMenu>,
 }
@@ -340,6 +658,24 @@ impl LineageApp {
             #[cfg(test)]
             fail_duplicate_spawn: false,
             dismissed_duplicates: BTreeSet::new(),
+            relationship: None,
+            fit_path_requested: false,
+            ribbon: Ribbon::default(),
+            #[cfg(test)]
+            ribbon_layout: RibbonLayout::default(),
+            focus: BranchFocus::All,
+            collapsed: BTreeSet::new(),
+            view: TreeView::default(),
+            house_filter: None,
+            succession: false,
+            houses_cache: None,
+            succession_cache: None,
+            show_minimap: true,
+            pan_target: None,
+            #[cfg(test)]
+            canvas_layout: CanvasLayout::default(),
+            #[cfg(test)]
+            ruler_checkbox: None,
             #[cfg(target_os = "macos")]
             native_menu: None,
         };
@@ -379,7 +715,12 @@ impl LineageApp {
         self.show_warnings = false;
         self.import_source = None;
         self.text_undo_epoch += 1;
+        self.focus = BranchFocus::All;
+        self.collapsed.clear();
+        self.house_filter = None;
+        self.pan_target = None;
         self.reset_duplicates();
+        self.reset_relationship();
         self.refresh_search();
     }
 
@@ -730,6 +1071,19 @@ impl LineageApp {
         self.auto_format_places = on;
     }
 
+    pub fn set_show_minimap(&mut self, on: bool) {
+        self.show_minimap = on;
+    }
+
+    fn toggle_minimap(&mut self) {
+        self.show_minimap = !self.show_minimap;
+        self.status = if self.show_minimap {
+            "Minimap shown".into()
+        } else {
+            "Minimap hidden".into()
+        };
+    }
+
     fn toggle_auto_format_places(&mut self) {
         self.auto_format_places = !self.auto_format_places;
         self.status = format!(
@@ -743,7 +1097,7 @@ impl LineageApp {
     }
 
     /// Installs the native macOS menu bar; call once from eframe's app
-    /// creator. On failure the in-window toolbar still offers every command.
+    /// creator. On failure the in-window ribbon still offers every command.
     #[cfg(target_os = "macos")]
     pub fn install_native_menu(&mut self, ctx: &egui::Context) {
         match crate::menu::NativeMenu::install(ctx) {
@@ -774,6 +1128,7 @@ impl LineageApp {
             if let Some(menu) = &mut self.native_menu {
                 menu.set_undo_redo(undo, redo);
                 menu.set_auto_format_places(self.auto_format_places);
+                menu.set_minimap(self.show_minimap);
             }
         }
     }
@@ -826,11 +1181,220 @@ impl LineageApp {
             MenuAction::Undo => self.undo(),
             MenuAction::Redo => self.redo(),
             MenuAction::FindDuplicates => self.request_duplicate_scan(),
+            MenuAction::FindRelationship => self.open_relationship_finder(),
             MenuAction::FitAll => self.fit_requested = true,
             MenuAction::ZoomIn => self.request_zoom(KEY_ZOOM_STEP),
             MenuAction::ZoomOut => self.request_zoom(1.0 / KEY_ZOOM_STEP),
+            MenuAction::ToggleMinimap => self.toggle_minimap(),
             MenuAction::ToggleTheme => self.toggle_theme(),
             MenuAction::ToggleAutoFormatPlaces => self.toggle_auto_format_places(),
+        }
+    }
+
+    // ----- branch focus and collapse ------------------------------------
+
+    /// Recomputes the view and its layout after a document, focus or
+    /// collapse change. Only reads the document.
+    fn refresh_view(&mut self) {
+        if !self.layout_dirty {
+            return;
+        }
+        prune_collapsed(&self.doc, &mut self.collapsed);
+        let mut view = TreeView::compute_with_house(
+            &self.doc,
+            self.focus,
+            &self.collapsed,
+            self.house_filter.as_deref(),
+        );
+        if view.anchor_missing {
+            self.focus = BranchFocus::All;
+            self.status = "The focused person is gone; showing the whole tree".into();
+        }
+        if view.house_missing {
+            if let Some(h) = self.house_filter.take() {
+                self.status = format!("No one belongs to {h} any more; showing every house");
+            }
+            view.house = None;
+            view.house_missing = false;
+        }
+        self.layout = view.layout(&self.doc, &self.engine);
+        self.view = view;
+        self.layout_dirty = false;
+    }
+
+    /// Focuses the canvas on a branch around the selected person.
+    fn set_focus_mode(&mut self, mode: FocusMode) {
+        let anchor = self.selected.filter(|id| self.doc.contains(*id));
+        match (mode, anchor) {
+            (FocusMode::All, _) => self.set_focus(BranchFocus::All),
+            (mode, Some(a)) => self.set_focus(mode.around(a)),
+            (_, None) => self.status = "Select a person to focus on first".into(),
+        }
+    }
+
+    fn set_focus(&mut self, focus: BranchFocus) {
+        let focus = focus.resolve(&self.doc);
+        self.focus = focus;
+        self.layout_dirty = true;
+        self.fit_requested = true;
+        self.pan_target = None;
+        self.status = match focus.anchor() {
+            None => "Showing the whole tree".into(),
+            Some(a) => format!(
+                "Showing {} of {}",
+                focus.label().to_lowercase(),
+                self.name_of(a)
+            ),
+        };
+    }
+
+    /// Folds `id`'s descendants away on the canvas, or shows them again.
+    fn toggle_collapsed(&mut self, id: PersonId) {
+        if !self.doc.contains(id) {
+            return;
+        }
+        self.refresh_view();
+        if self.collapsed.remove(&id) {
+            self.status = format!("Expanded {}", self.name_of(id));
+        } else if self.view.collapsible.contains(&id) {
+            self.collapsed.insert(id);
+        } else {
+            return;
+        }
+        self.layout_dirty = true;
+        self.refresh_view();
+        if self.view.is_collapsed(id) {
+            let n = self.view.hidden_descendants_of(id);
+            let what = if n == 1 { "descendant" } else { "descendants" };
+            self.status = format!("Collapsed {} ({n} {what} hidden)", self.name_of(id));
+            // Keep a selection the canvas can show.
+            if self.selected.is_some_and(|s| !self.view.is_visible(s)) {
+                self.selected = Some(id);
+            }
+        }
+    }
+
+    fn expand_all(&mut self) {
+        if self.collapsed.is_empty() {
+            return;
+        }
+        self.collapsed.clear();
+        self.layout_dirty = true;
+        self.status = "Expanded every branch".into();
+    }
+
+    /// Focus on the whole tree with every branch expanded.
+    fn show_all(&mut self) {
+        self.collapsed.clear();
+        self.house_filter = None;
+        self.set_focus(BranchFocus::All);
+    }
+
+    /// Distinct houses of the tree, recomputed only after a change.
+    fn tree_houses(&mut self) -> Arc<Vec<String>> {
+        match &self.houses_cache {
+            Some((rev, houses)) if *rev == self.revision => houses.clone(),
+            _ => {
+                let houses = Arc::new(self.doc.houses());
+                self.houses_cache = Some((self.revision, houses.clone()));
+                houses
+            }
+        }
+    }
+
+    /// What the Succession highlight marks, recomputed only after a change.
+    fn succession_highlight(&mut self) -> Arc<SuccessionHighlight> {
+        match &self.succession_cache {
+            Some((rev, h)) if *rev == self.revision => h.clone(),
+            _ => {
+                let h = Arc::new(SuccessionHighlight {
+                    rulers: self.doc.rulers(),
+                    people: self.doc.succession_people(),
+                    parent_child: self.doc.succession_parent_child(),
+                });
+                self.succession_cache = Some((self.revision, h.clone()));
+                h
+            }
+        }
+    }
+
+    /// Shows only `house` (and its members' partners), or every house for
+    /// `None`. A view setting: the document and its history are untouched.
+    fn set_house_filter(&mut self, house: Option<String>) {
+        let house = house.filter(|h| !h.trim().is_empty());
+        if house == self.house_filter {
+            return;
+        }
+        self.status = match &house {
+            Some(h) => format!("Showing {h} and partners"),
+            None => "Showing every house".into(),
+        };
+        self.house_filter = house;
+        self.layout_dirty = true;
+        self.fit_requested = true;
+        self.pan_target = None;
+    }
+
+    /// Turns the Succession highlight on or off.
+    fn toggle_succession(&mut self) {
+        self.succession = !self.succession;
+        self.status = if !self.succession {
+            "Succession highlight off".into()
+        } else {
+            match self.doc.rulers().len() {
+                0 => "Succession highlight on: no rulers yet (tick “Ruler / Succession” in the \
+                      Inspector)"
+                    .into(),
+                1 => "Highlighting 1 ruler".into(),
+                n => format!("Highlighting {n} rulers and their succession"),
+            }
+        };
+    }
+
+    /// Sets whether `id` is a ruler, as its own undo step.
+    fn set_ruler(&mut self, id: PersonId, ruler: bool) {
+        let r = self.mutate(|d| {
+            let data = d
+                .person_data_mut(id)
+                .ok_or(lineage_core::TreeError::UnknownPerson(id))?;
+            data.is_ruler = ruler;
+            Ok::<_, lineage_core::TreeError>(())
+        });
+        if r.is_ok() {
+            self.history.drop_last_if_unchanged(&self.doc);
+            self.revision += 1;
+            self.status = if ruler {
+                format!("Marked {} as a ruler", self.name_of(id))
+            } else {
+                format!("{} is no longer marked as a ruler", self.name_of(id))
+            };
+        }
+    }
+
+    /// Widens the view so `id` is on the canvas: first expands the
+    /// collapsed people above them, then everything, then drops the focus.
+    fn ensure_visible(&mut self, id: PersonId) {
+        if !self.doc.contains(id) {
+            return;
+        }
+        self.refresh_view();
+        if self.view.is_visible(id) {
+            return;
+        }
+        let ancestors = self.doc.ancestors(id);
+        let steps: [fn(&mut Self, &BTreeSet<PersonId>); 4] = [
+            |app, anc| app.collapsed.retain(|c| !anc.contains(c)),
+            |app, _| app.collapsed.clear(),
+            |app, _| app.house_filter = None,
+            |app, _| app.focus = BranchFocus::All,
+        ];
+        for step in steps {
+            step(self, &ancestors);
+            self.layout_dirty = true;
+            self.refresh_view();
+            if self.view.is_visible(id) {
+                break;
+            }
         }
     }
 
@@ -893,9 +1457,18 @@ impl LineageApp {
                 }
             }
         }
+        let house_changed = self
+            .doc
+            .person(id)
+            .is_some_and(|p| p.data.house != data.house);
         if self.doc.update_person(id, data).is_ok() {
             self.revision += 1;
             self.refresh_search();
+            // An active house filter decides who is shown, so a house edit
+            // must recompute the view (and drop a filter left empty).
+            if house_changed && self.house_filter.is_some() {
+                self.layout_dirty = true;
+            }
         }
     }
 
@@ -1036,6 +1609,7 @@ impl LineageApp {
         self.center_requested = Some(id);
         self.focus_name = true;
         self.mark_structure_changed();
+        self.ensure_visible(id);
     }
 
     fn add_unconnected(&mut self) {
@@ -1417,6 +1991,7 @@ impl LineageApp {
     /// Selects `id` and centres the canvas on it.
     fn jump_to(&mut self, id: PersonId) {
         if self.doc.contains(id) {
+            self.ensure_visible(id);
             self.selected = Some(id);
             self.center_requested = Some(id);
         }
@@ -1444,6 +2019,150 @@ impl LineageApp {
         }
     }
 
+    // ----- relationship finder --------------------------------------------
+
+    /// Opens the "Find Relationship" window. A new window starts with the
+    /// selected person (if any) as person A.
+    fn open_relationship_finder(&mut self) {
+        if self.relationship.is_none() {
+            self.relationship = Some(RelationshipPanel {
+                a: self.selected,
+                ..RelationshipPanel::default()
+            });
+        }
+        self.refresh_relationship();
+    }
+
+    /// Closes the window, which also removes the canvas highlight.
+    fn close_relationship_finder(&mut self) {
+        self.relationship = None;
+        self.fit_path_requested = false;
+    }
+
+    /// Forgets the chosen people when the tree is replaced: the new tree's
+    /// ids name other people.
+    fn reset_relationship(&mut self) {
+        if let Some(panel) = &mut self.relationship {
+            *panel = RelationshipPanel::default();
+        }
+        self.fit_path_requested = false;
+    }
+
+    /// Drops chosen people who no longer exist and recomputes the result
+    /// whenever the people or the document revision changed, so the
+    /// window and the highlight never show a stale path.
+    fn refresh_relationship(&mut self) {
+        let Some(panel) = &mut self.relationship else {
+            return;
+        };
+        for slot in [&mut panel.a, &mut panel.b] {
+            if slot.is_some_and(|id| !self.doc.contains(id)) {
+                *slot = None;
+            }
+        }
+        let (Some(a), Some(b)) = (panel.a, panel.b) else {
+            panel.result = None;
+            panel.active = 0;
+            return;
+        };
+        let key = (self.revision, a, b);
+        let previous = panel.result.as_ref().map(|(k, _)| *k);
+        if previous == Some(key) {
+            return;
+        }
+        if previous.is_none_or(|(_, pa, pb)| (pa, pb) != (a, b)) {
+            panel.active = 0;
+        }
+        let result = find_relationships(&self.doc, a, b);
+        let paths = result.as_ref().map_or(0, |s| s.paths.len());
+        if panel.active >= paths {
+            panel.active = 0;
+        }
+        panel.result = Some((key, result));
+    }
+
+    /// The path shown in the open window, if its result is current.
+    fn active_relationship_path(&self) -> Option<&RelationshipPath> {
+        let panel = self.relationship.as_ref()?;
+        let ((rev, _, _), Ok(summary)) = panel.result.as_ref()? else {
+            return None;
+        };
+        if *rev != self.revision {
+            return None;
+        }
+        summary.paths.get(panel.active)
+    }
+
+    /// People and connectors of the active path, for the canvas.
+    fn relationship_highlight(&mut self) -> Option<PathHighlight> {
+        self.refresh_relationship();
+        let path = self.active_relationship_path()?;
+        Some(PathHighlight {
+            people: path
+                .people()
+                .into_iter()
+                .filter(|id| self.doc.contains(*id))
+                .collect(),
+            parent_child: path.parent_child_edges().into_iter().collect(),
+            partners: path.partner_edges().into_iter().collect(),
+        })
+    }
+
+    /// People matching a picker filter (best first, at most
+    /// [`PICKER_LIMIT`]) and how many matched in all.
+    fn relationship_matches(&self, query: &str) -> (Vec<PersonId>, usize) {
+        let hits = self.doc.search_people(query);
+        let total = hits.len();
+        (hits.into_iter().take(PICKER_LIMIT).collect(), total)
+    }
+
+    fn apply_relationship_action(&mut self, action: RelationshipAction) {
+        match action {
+            RelationshipAction::Set(slot, id) => {
+                if let Some(panel) = &mut self.relationship {
+                    if self.doc.contains(id) {
+                        match slot {
+                            RelationshipSlot::A => {
+                                panel.a = Some(id);
+                                panel.query_a.clear();
+                            }
+                            RelationshipSlot::B => {
+                                panel.b = Some(id);
+                                panel.query_b.clear();
+                            }
+                        }
+                    }
+                }
+            }
+            RelationshipAction::Swap => {
+                if let Some(panel) = &mut self.relationship {
+                    std::mem::swap(&mut panel.a, &mut panel.b);
+                    std::mem::swap(&mut panel.query_a, &mut panel.query_b);
+                }
+            }
+            RelationshipAction::Choose(i) => {
+                if let Some(panel) = &mut self.relationship {
+                    let paths = match &panel.result {
+                        Some((_, Ok(s))) => s.paths.len(),
+                        _ => 0,
+                    };
+                    if i < paths {
+                        panel.active = i;
+                    }
+                }
+            }
+            RelationshipAction::Jump(id) => self.jump_to(id),
+            RelationshipAction::FitPath => self.fit_path_requested = true,
+            RelationshipAction::Clear => {
+                if let Some(panel) = &mut self.relationship {
+                    *panel = RelationshipPanel::default();
+                }
+                self.fit_path_requested = false;
+            }
+        }
+        self.refresh_relationship();
+    }
+
     fn refresh_search(&mut self) {
         self.search_results = self.doc.search_people(&self.search);
         if self.search_index >= self.search_results.len() {
@@ -1458,6 +2177,7 @@ impl LineageApp {
         }
         self.search_index = (self.search_index as isize + step).rem_euclid(n as isize) as usize;
         let id = self.search_results[self.search_index];
+        self.ensure_visible(id);
         self.selected = Some(id);
         self.center_requested = Some(id);
     }
@@ -1553,170 +2273,476 @@ impl LineageApp {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("New")
-                .on_hover_text("New tree (Ctrl/Cmd+N)")
-                .clicked()
-            {
-                self.request(PendingAction::New);
-            }
-            if ui
-                .button("Open…")
-                .on_hover_text("Open a .lineage file (Ctrl/Cmd+O)")
-                .clicked()
-            {
-                self.request(PendingAction::Open);
-            }
-            if ui
-                .button("Save")
-                .on_hover_text("Save (Ctrl/Cmd+S)")
-                .clicked()
-            {
-                self.save();
-            }
-            if ui
-                .button("Save As…")
-                .on_hover_text("Save as (Shift+Ctrl/Cmd+S)")
-                .clicked()
-            {
-                self.save_as();
-            }
-            if ui
-                .button("Import GEDCOM…")
-                .on_hover_text("Replace this tree with a GEDCOM 5.5.1 / 7.0 file")
-                .clicked()
-            {
-                self.request(PendingAction::ImportGedcom);
-            }
-            if ui
-                .button("Export GEDCOM…")
-                .on_hover_text("Save a copy as GEDCOM 5.5.1 (.ged)")
-                .clicked()
-            {
-                self.export_dialog();
-            }
-            ui.menu_button("Export Image / PDF", |ui| {
-                for (format, hint) in [
-                    (ExportFormat::Png, "Raster image of the whole tree"),
-                    (ExportFormat::Svg, "Scalable vector image of the whole tree"),
-                    (
-                        ExportFormat::Pdf,
-                        "Single-page vector PDF of the whole tree",
-                    ),
-                ] {
-                    let label = format!("Export {}…", format.extension().to_ascii_uppercase());
-                    if ui.button(label).on_hover_text(hint).clicked() {
-                        ui.close();
-                        self.image_export_dialog(format);
+    /// The ribbon: an always-visible tab bar (tabs, search, collapse
+    /// button) above the active tab's groups of commands.
+    fn ribbon(&mut self, ui: &mut egui::Ui) {
+        #[cfg(test)]
+        {
+            self.ribbon_layout = RibbonLayout::default();
+        }
+        let pal = self.palette();
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(8, 3))
+            .show(ui, |ui| self.ribbon_tab_bar(ui, pal));
+        if self.ribbon.body_visible() {
+            let body = egui::Frame::new()
+                .fill(pal.ribbon_body)
+                .inner_margin(egui::Margin {
+                    left: 8,
+                    right: 8,
+                    top: 5,
+                    bottom: 3,
+                })
+                .show(ui, |ui| {
+                    // Groups fill the bar at normal widths; the body
+                    // scrolls sideways when the window is too narrow.
+                    let avail = ui.available_width();
+                    let _scroll = egui::ScrollArea::horizontal()
+                        .id_salt("ribbon_body_scroll")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| self.ribbon_body(ui, pal, avail));
+                    #[cfg(test)]
+                    {
+                        self.ribbon_layout.body_scroll = Some(RibbonScroll {
+                            viewport: _scroll.inner_rect,
+                            content_width: _scroll.content_size.x,
+                            offset: _scroll.state.clamped_offset().x,
+                        });
                     }
+                })
+                .response
+                .rect;
+            ui.painter().hline(
+                body.x_range(),
+                body.bottom(),
+                Stroke::new(1.0, pal.ribbon_divider),
+            );
+            #[cfg(test)]
+            {
+                self.ribbon_layout.body = Some(body);
+            }
+        }
+    }
+
+    fn ribbon_tab_bar(&mut self, ui: &mut egui::Ui, pal: &'static Palette) {
+        ui.horizontal(|ui| {
+            for tab in RibbonTab::ALL {
+                let active = tab == self.ribbon.tab;
+                let text = egui::RichText::new(tab.label());
+                let text = if active {
+                    text.strong().color(pal.text)
+                } else {
+                    text.color(pal.ribbon_label)
+                };
+                let hover = if active && self.ribbon.body_visible() {
+                    "Click again to collapse the ribbon"
+                } else if active {
+                    "Click again to expand the ribbon"
+                } else {
+                    "Show this ribbon tab"
+                };
+                let resp = ui
+                    .add(
+                        egui::Button::new(text)
+                            .frame(false)
+                            .min_size(vec2(56.0, 22.0)),
+                    )
+                    .on_hover_text(hover);
+                if active {
+                    let r = resp.rect;
+                    if self.ribbon.body_visible() {
+                        ui.painter().rect_filled(
+                            Rect::from_min_max(r.left_top(), pos2(r.right(), r.bottom() + 3.0)),
+                            CornerRadius {
+                                nw: 4,
+                                ne: 4,
+                                sw: 0,
+                                se: 0,
+                            },
+                            pal.ribbon_body,
+                        );
+                        // Repaint the label on top of the tab fill.
+                        ui.painter().text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            tab.label(),
+                            egui::TextStyle::Button.resolve(ui.style()),
+                            pal.text,
+                        );
+                    }
+                    ui.painter().hline(
+                        (r.left() + 10.0)..=(r.right() - 10.0),
+                        r.bottom() - 1.0,
+                        Stroke::new(2.0, pal.ribbon_accent),
+                    );
+                }
+                if resp.clicked() {
+                    self.ribbon.click_tab(tab);
+                }
+                #[cfg(test)]
+                self.ribbon_layout.tabs.push((tab, resp.rect));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let resp = ribbon_chevron(ui, pal, self.ribbon.body_visible());
+                if resp.clicked() {
+                    self.ribbon.toggle_collapsed();
+                }
+                #[cfg(test)]
+                {
+                    self.ribbon_layout.collapse = Some(resp.rect);
+                }
+                ui.add_space(4.0);
+                self.search_controls(ui);
+            });
+        });
+    }
+
+    /// The search field and its result navigation, laid out right to left.
+    fn search_controls(&mut self, ui: &mut egui::Ui) {
+        if !self.search.trim().is_empty() {
+            let n = self.search_results.len();
+            if n == 0 {
+                ui.label("No matches");
+            } else {
+                let next = ui.small_button("▶").on_hover_text("Next match");
+                let prev = ui.small_button("◀").on_hover_text("Previous match");
+                if next.clicked() {
+                    self.goto_result(1);
+                }
+                if prev.clicked() {
+                    self.goto_result(-1);
+                }
+                #[cfg(test)]
+                {
+                    self.ribbon_layout.search_nav = vec![next.rect, prev.rect];
+                }
+                ui.label(format!("{} of {n}", self.search_index + 1));
+            }
+        }
+        // Full width normally; at narrow windows it gives way so the tabs,
+        // match navigation and collapse button all stay on screen.
+        let frame_pad = 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
+        let width = (ui.available_width() - frame_pad).clamp(SEARCH_MIN_WIDTH, SEARCH_WIDTH);
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut self.search)
+                .id(search_id())
+                .hint_text(SEARCH_HINT)
+                .desired_width(width),
+        );
+        #[cfg(test)]
+        {
+            self.ribbon_layout.search = Some(resp.rect);
+        }
+        if std::mem::take(&mut self.focus_search) {
+            resp.request_focus();
+        }
+        if resp.changed() {
+            self.search_index = 0;
+            self.refresh_search();
+            if !self.search_results.is_empty() {
+                self.goto_result(0);
+            }
+            // The match count left of the field was drawn before the edit.
+            ui.ctx().request_repaint();
+        }
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            let shift = ui.input(|i| i.modifiers.shift);
+            self.goto_result(if shift { -1 } else { 1 });
+            resp.request_focus();
+        }
+    }
+
+    /// The active tab's groups, side by side. `avail` is the visible
+    /// width: when the groups' natural width is smaller they grow to fill
+    /// it (each keeps its controls centred), otherwise they keep their
+    /// natural size and the surrounding scroll area scrolls.
+    fn ribbon_body(&mut self, ui: &mut egui::Ui, pal: &'static Palette, avail: f32) {
+        let groups = self.ribbon.tab.groups();
+        let button_font = egui::TextStyle::Button.resolve(ui.style());
+        let label_font = egui::TextStyle::Small.resolve(ui.style());
+        let measure = |text: &str, font: &FontId| {
+            ui.painter()
+                .layout_no_wrap(text.into(), font.clone(), pal.text)
+                .size()
+        };
+        let (theme, zoom) = (self.theme, self.camera.zoom);
+        let plans: Vec<GroupPlan> = groups
+            .iter()
+            .map(|g| {
+                let (content, items) = layout_group(g.items, |item, size| {
+                    let label = ribbon_item_label(item, theme, zoom);
+                    ribbon_item_width(item, size, measure(&label, &button_font).x)
+                });
+                let label = measure(g.label, &label_font);
+                GroupPlan {
+                    content,
+                    natural: content.max(label.x) + 2.0 * RIBBON_GROUP_PAD,
+                    items,
+                    label_height: label.y,
                 }
             })
-            .response
-            .on_hover_text("Save the whole tree as a PNG, SVG or PDF image");
-            ui.separator();
-            if ui
-                .add_enabled(self.history.can_undo(), egui::Button::new("Undo"))
-                .on_hover_text("Undo (Ctrl/Cmd+Z)")
-                .clicked()
-            {
-                self.undo();
-            }
-            if ui
-                .add_enabled(self.history.can_redo(), egui::Button::new("Redo"))
-                .on_hover_text("Redo (Shift+Ctrl/Cmd+Z or Ctrl/Cmd+Y)")
-                .clicked()
-            {
-                self.redo();
-            }
-            ui.separator();
-            if ui
-                .button("+ Person")
-                .on_hover_text("Add an unconnected person")
-                .clicked()
-            {
-                self.add_unconnected();
-            }
-            if ui
-                .button("Find Duplicates…")
-                .on_hover_text("List people who may have been entered twice")
-                .clicked()
-            {
-                self.request_duplicate_scan();
-            }
-            ui.separator();
-            if ui
-                .button("Fit All")
-                .on_hover_text("Show the whole tree (Ctrl/Cmd+0)")
-                .clicked()
-            {
-                self.fit_requested = true;
-            }
-            ui.label(format!("{:.0}%", self.camera.zoom * 100.0));
-            let other = self.theme.toggled();
-            if ui
-                .button(format!("{} Theme", other.label()))
-                .on_hover_text(format!(
-                    "Switch to the {} theme (Shift+Ctrl/Cmd+L)",
-                    other.label().to_lowercase()
-                ))
-                .clicked()
-            {
-                self.toggle_theme();
-            }
-            ui.menu_button("Settings", |ui| {
-                let mut on = self.auto_format_places;
-                if ui
-                    .checkbox(&mut on, "Auto-format places and dates")
-                    .on_hover_text(
-                        "When you leave a field, tidy a place's spacing and capitalisation \
-                         and write an unambiguous date in standard form (15 Feb 1944, \
-                         Abt 1920)",
-                    )
-                    .changed()
-                {
-                    self.toggle_auto_format_places();
-                }
-            });
-            ui.separator();
+            .collect();
+        let label_height = plans.iter().map(|p| p.label_height).fold(0.0, f32::max);
+        let natural_sum: f32 = plans.iter().map(|p| p.natural).sum();
+        let dividers = RIBBON_DIVIDER_WIDTH * plans.len().saturating_sub(1) as f32;
+        // Whole points, so a filled body never overflows into a scroll.
+        let extra = (avail.floor() - natural_sum - dividers).max(0.0);
+        let height = RIBBON_TOOL_HEIGHT + RIBBON_LABEL_GAP + label_height + 1.0;
+        let (body, _) =
+            ui.allocate_exact_size(vec2(natural_sum + dividers + extra, height), Sense::hover());
 
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .id(search_id())
-                    .hint_text("Search people… (Ctrl/Cmd+F)")
-                    .desired_width(180.0),
+        let mut chosen = None;
+        let mut x = body.left();
+        for (gi, (group, plan)) in groups.iter().zip(&plans).enumerate() {
+            if gi > 0 {
+                let slot =
+                    Rect::from_min_size(pos2(x, body.top()), vec2(RIBBON_DIVIDER_WIDTH, height));
+                ui.painter().vline(
+                    slot.center().x,
+                    (slot.top() + 2.0)..=(slot.bottom() - 1.0),
+                    Stroke::new(1.0, pal.ribbon_divider),
+                );
+                #[cfg(test)]
+                self.ribbon_layout.dividers.push(slot);
+                x += RIBBON_DIVIDER_WIDTH;
+            }
+            // Spare width is shared out in proportion to each group's size.
+            let width = plan.natural + extra * plan.natural / natural_sum.max(1.0);
+            let rect = Rect::from_min_size(pos2(x, body.top()), vec2(width, height));
+            x += width;
+            let origin = pos2(rect.center().x - plan.content / 2.0, rect.top());
+            let mut segments: Vec<Rect> = Vec::new();
+            for (ii, &(item, size, at)) in plan.items.iter().enumerate() {
+                let at = at.translate(origin.to_vec2());
+                let id = ui.scope_id().with(("ribbon_item", group.label, ii));
+                if let Some(action) = self.ribbon_item(ui, item, size, at, id, pal) {
+                    chosen = Some(action);
+                }
+                if size == ItemSize::Compact {
+                    match segments.last_mut() {
+                        Some(last) if (last.right() - at.left()).abs() < 0.5 => {
+                            *last = last.union(at)
+                        }
+                        _ => segments.push(at),
+                    }
+                }
+            }
+            // A segmented control's outline, over the hover fills.
+            for seg in segments {
+                ui.painter().rect_stroke(
+                    seg,
+                    CornerRadius::same(4),
+                    Stroke::new(1.0, pal.ribbon_divider),
+                    StrokeKind::Inside,
+                );
+            }
+            let label_top = rect.top() + RIBBON_TOOL_HEIGHT + RIBBON_LABEL_GAP;
+            let _label = ui.painter().text(
+                pos2(rect.center().x, label_top),
+                Align2::CENTER_TOP,
+                group.label,
+                label_font.clone(),
+                pal.ribbon_label,
             );
-            if std::mem::take(&mut self.focus_search) {
-                resp.request_focus();
+            #[cfg(test)]
+            {
+                self.ribbon_layout.groups.push((group.label, rect));
+                self.ribbon_layout.group_labels.push((group.label, _label));
             }
-            if resp.changed() {
-                self.search_index = 0;
-                self.refresh_search();
-                if !self.search_results.is_empty() {
-                    self.goto_result(0);
+        }
+        if let Some(action) = chosen {
+            self.ribbon_action(ui.ctx(), action);
+        }
+    }
+
+    /// Draws one ribbon control at `rect`. Plain buttons return their menu
+    /// command, run after the body is drawn; the rest act directly.
+    fn ribbon_item(
+        &mut self,
+        ui: &mut egui::Ui,
+        item: RibbonItem,
+        size: ItemSize,
+        rect: Rect,
+        id: egui::Id,
+        pal: &'static Palette,
+    ) -> Option<MenuAction> {
+        let label = ribbon_item_label(item, self.theme, self.camera.zoom);
+        let icon = ribbon_item_icon(item, self.theme);
+        let enabled = match item {
+            RibbonItem::Action(MenuAction::Undo) => self.history.can_undo(),
+            RibbonItem::Action(MenuAction::Redo) => self.history.can_redo(),
+            RibbonItem::Focus(FocusMode::All) => true,
+            RibbonItem::Focus(_) => self.selected.is_some_and(|id| self.doc.contains(id)),
+            RibbonItem::ExpandAll => !self.collapsed.is_empty(),
+            RibbonItem::HouseFilter => {
+                self.house_filter.is_some() || !self.tree_houses().is_empty()
+            }
+            _ => true,
+        };
+        let active = match item {
+            RibbonItem::Action(MenuAction::ToggleMinimap) => self.show_minimap,
+            RibbonItem::Succession => self.succession,
+            RibbonItem::HouseFilter => self.house_filter.is_some(),
+            RibbonItem::Focus(mode) => FocusMode::of(self.focus.resolve(&self.doc)) == mode,
+            _ => false,
+        };
+        // Zoom in / out are icon-only in their segmented control.
+        let text = match item {
+            RibbonItem::Action(MenuAction::ZoomIn | MenuAction::ZoomOut) => None,
+            _ => Some(label.as_str()),
+        };
+        let resp = ribbon_button(ui, id, rect, size, icon, text, &label, enabled, active, pal);
+        #[cfg(test)]
+        {
+            self.ribbon_layout.items.push((label.clone(), resp.rect));
+            if resp.has_focus() {
+                self.ribbon_layout.focused = Some((label.clone(), resp.rect));
+            }
+        }
+        match item {
+            RibbonItem::Action(action) => {
+                let resp = resp.on_hover_text(ribbon_action_hint(action, self.theme));
+                return resp.clicked().then_some(action);
+            }
+            RibbonItem::AddPerson => {
+                if resp.on_hover_text("Add an unconnected person").clicked() {
+                    self.add_unconnected();
                 }
             }
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                let shift = ui.input(|i| i.modifiers.shift);
-                self.goto_result(if shift { -1 } else { 1 });
-                resp.request_focus();
+            RibbonItem::Focus(mode) => {
+                if resp.on_hover_text(mode.hint()).clicked() && !self.modal_open() {
+                    self.set_focus_mode(mode);
+                }
             }
-            if !self.search.trim().is_empty() {
-                let n = self.search_results.len();
-                if n == 0 {
-                    ui.label("No matches");
-                } else {
-                    ui.label(format!("{} of {n}", self.search_index + 1));
-                    if ui.small_button("◀").clicked() {
-                        self.goto_result(-1);
+            RibbonItem::ExpandAll => {
+                if resp
+                    .on_hover_text("Show every collapsed branch again")
+                    .clicked()
+                    && !self.modal_open()
+                {
+                    self.expand_all();
+                }
+            }
+            RibbonItem::Succession => {
+                if resp
+                    .on_hover_text(
+                        "Highlight rulers and the succession line between them; \
+                         mark rulers in the Inspector",
+                    )
+                    .clicked()
+                    && !self.modal_open()
+                {
+                    self.toggle_succession();
+                }
+            }
+            RibbonItem::HouseFilter => {
+                let hint = match &self.house_filter {
+                    Some(h) => format!("Showing only {h} (and partners); click to change"),
+                    None => "Show only one house and the partners of its members".into(),
+                };
+                let resp = resp
+                    .on_hover_text(hint)
+                    .on_disabled_hover_text("No one in this tree has a house yet");
+                if !self.modal_open() {
+                    let houses = self.tree_houses();
+                    let current = self.house_filter.clone();
+                    let mut chosen = None;
+                    #[cfg(test)]
+                    let mut menu_rects: Vec<(String, Rect)> = Vec::new();
+                    egui::Popup::menu(&resp).show(|ui| {
+                        if ui
+                            .selectable_label(current.is_none(), "All Houses")
+                            .clicked()
+                        {
+                            chosen = Some(None);
+                            ui.close();
+                        }
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .max_height(320.0)
+                            .show(ui, |ui| {
+                                for h in houses.iter() {
+                                    let on = current.as_deref().is_some_and(|c| {
+                                        lineage_core::normalize_house(c)
+                                            == lineage_core::normalize_house(h)
+                                    });
+                                    let r = ui.selectable_label(on, h);
+                                    #[cfg(test)]
+                                    menu_rects.push((h.clone(), r.rect));
+                                    if r.clicked() {
+                                        chosen = Some(Some(h.clone()));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                    });
+                    #[cfg(test)]
+                    {
+                        self.ribbon_layout.house_menu = menu_rects;
                     }
-                    if ui.small_button("▶").clicked() {
-                        self.goto_result(1);
+                    if let Some(choice) = chosen {
+                        self.set_house_filter(choice);
                     }
                 }
             }
-        });
+            RibbonItem::ZoomLevel => {
+                if resp.on_hover_text("Current zoom; click for 100%").clicked() {
+                    self.request_zoom(1.0 / self.camera.zoom.max(f32::EPSILON));
+                }
+            }
+            RibbonItem::ExportImage => {
+                let resp = resp.on_hover_text("Save the whole tree as a PNG, SVG or PDF image");
+                egui::Popup::menu(&resp).show(|ui| {
+                    for (format, hint) in [
+                        (ExportFormat::Png, "Raster image of the whole tree"),
+                        (ExportFormat::Svg, "Scalable vector image of the whole tree"),
+                        (
+                            ExportFormat::Pdf,
+                            "Single-page vector PDF of the whole tree",
+                        ),
+                    ] {
+                        let label = format!("Export {}…", format.extension().to_ascii_uppercase());
+                        if ui.button(label).on_hover_text(hint).clicked() {
+                            ui.close();
+                            self.image_export_dialog(format);
+                        }
+                    }
+                });
+            }
+            RibbonItem::Settings => {
+                let resp = resp.on_hover_text("App preferences");
+                egui::Popup::menu(&resp).show(|ui| {
+                    let mut on = self.auto_format_places;
+                    if ui
+                        .checkbox(&mut on, "Auto-format places and dates")
+                        .on_hover_text(
+                            "When you leave a field, tidy a place's spacing and \
+                             capitalisation and write an unambiguous date in standard \
+                             form (15 Feb 1944, Abt 1920)",
+                        )
+                        .changed()
+                    {
+                        self.toggle_auto_format_places();
+                    }
+                });
+            }
+        }
+        None
+    }
+
+    /// Runs a ribbon button's command like the old toolbar did: Undo/Redo
+    /// act on the tree's history directly (a click takes focus from any
+    /// text field), everything else goes through the menu dispatcher.
+    /// Ignored while a modal dialog is open, like the menu and shortcuts.
+    fn ribbon_action(&mut self, ctx: &egui::Context, action: MenuAction) {
+        if self.modal_open() {
+            return;
+        }
+        match action {
+            MenuAction::Undo => self.undo(),
+            MenuAction::Redo => self.redo(),
+            other => self.dispatch(ctx, other),
+        }
     }
 
     /// Applies a "Name parts" button as its own undo step.
@@ -1755,6 +2781,7 @@ impl LineageApp {
         }
 
         let places = self.tree_places();
+        let houses = self.tree_houses();
         // Edit a copy so the pre-edit document is still intact when the
         // first keystroke of a session records its undo step.
         if let Some(mut data) = self.doc.person(id).map(|p| p.data.clone()) {
@@ -1800,6 +2827,11 @@ impl LineageApp {
                     track(&r, TextField::DeathPlace);
                     ui.end_row();
                 });
+            let (ruler_toggle, _ruler_box) = dynasty_fields(ui, &mut data, &houses, &mut track);
+            #[cfg(test)]
+            {
+                self.ruler_checkbox = Some(_ruler_box);
+            }
             let mut name_action = None;
             let header = egui::CollapsingHeader::new("Name parts")
                 .id_salt("name_parts")
@@ -1822,6 +2854,8 @@ impl LineageApp {
                 self.edit_text(id, field, data);
             } else if let Some(action) = name_action {
                 self.apply_name_action(id, action);
+            } else if let Some(ruler) = ruler_toggle {
+                self.set_ruler(id, ruler);
             }
         }
 
@@ -1856,6 +2890,27 @@ impl LineageApp {
             .clicked()
         {
             self.confirm_delete = Some(id);
+        }
+        self.refresh_view();
+        if self.view.collapsible.contains(&id) {
+            let label = if self.view.is_collapsed(id) {
+                format!(
+                    "Expand descendants (+{})",
+                    self.view.hidden_descendants_of(id)
+                )
+            } else {
+                "Collapse descendants".into()
+            };
+            if ui
+                .button(label)
+                .on_hover_text(
+                    "Hide or show this person's descendants on the canvas; the tree \
+                     itself is not changed",
+                )
+                .clicked()
+            {
+                self.toggle_collapsed(id);
+            }
         }
 
         ui.add_space(12.0);
@@ -1991,15 +3046,21 @@ impl LineageApp {
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui) {
-        if self.layout_dirty {
-            self.layout = self.engine.layout(&self.doc);
-            self.layout_dirty = false;
-        }
+        self.refresh_view();
         let canvas = ui.available_rect_before_wrap();
+        #[cfg(test)]
+        {
+            self.canvas_layout = CanvasLayout {
+                canvas: Some(canvas),
+                ..Default::default()
+            };
+        }
         let resp = ui.allocate_rect(canvas, Sense::click_and_drag());
         let painter = ui.painter_at(canvas);
         let pal = self.palette();
         painter.rect_filled(canvas, 0.0, pal.canvas_bg);
+        let highlight = self.relationship_highlight();
+        let succession = self.succession.then(|| self.succession_highlight());
 
         // --- camera requests
         if self.fit_requested && canvas.width() > 1.0 {
@@ -2010,6 +3071,17 @@ impl LineageApp {
             }
             self.fit_requested = false;
         }
+        if self.fit_path_requested && canvas.width() > 1.0 {
+            self.fit_path_requested = false;
+            if let Some(bounds) = highlight.as_ref().and_then(|h| {
+                h.people
+                    .iter()
+                    .filter_map(|id| self.layout.rect(*id))
+                    .reduce(|a, b| a.union(&b))
+            }) {
+                self.camera.fit(canvas, bounds, FIT_MARGIN);
+            }
+        }
         if let Some(id) = self.center_requested.take() {
             if let Some(r) = self.layout.rect(id) {
                 self.camera.center_on(r);
@@ -2018,9 +3090,11 @@ impl LineageApp {
         if let Some(factor) = self.zoom_requested.take() {
             self.camera.zoom_at(canvas, canvas.center(), factor);
         }
+        self.glide_camera(ui.ctx());
 
         // --- input: pan / zoom / select
         if resp.dragged() {
+            self.pan_target = None;
             self.camera.pan_screen(resp.drag_delta());
         }
         if resp.hovered() {
@@ -2044,8 +3118,12 @@ impl LineageApp {
         }
         if resp.clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
-                let w = self.camera.to_world(canvas, pos);
-                self.selected = self.layout.hit_test(w.x, w.y);
+                if let Some(id) = self.badge_at(canvas, pos) {
+                    self.toggle_collapsed(id);
+                } else {
+                    let w = self.camera.to_world(canvas, pos);
+                    self.selected = self.layout.hit_test(w.x, w.y);
+                }
             }
         }
         if resp.has_focus() && !self.modal_open() {
@@ -2090,7 +3168,12 @@ impl LineageApp {
         let cam = self.camera;
         let z = cam.zoom;
         let line = Stroke::new((1.5 * z).clamp(1.0, 3.0), pal.connector);
+        let path_line = Stroke::new((3.0 * z).clamp(2.0, 5.0), pal.path_highlight);
+        let succession_line = Stroke::new((3.0 * z).clamp(2.0, 5.0), pal.succession);
+        let mut succession_segments: Vec<[Pos2; 2]> = Vec::new();
         let to_s = |r: lineage_core::Rect| cam.rect_to_screen(canvas, r);
+        // Connectors of the relationship path, drawn over the others.
+        let mut path_segments: Vec<[Pos2; 2]> = Vec::new();
 
         // --- edges: partners
         for (a, b) in self.doc.partner_links() {
@@ -2103,11 +3186,18 @@ impl LineageApp {
             } else {
                 (sb, sa)
             };
-            if (sa.center().y - sb.center().y).abs() < 0.5 {
+            let segment = if (sa.center().y - sb.center().y).abs() < 0.5 {
                 let y = l.center().y;
-                painter.line_segment([pos2(l.right(), y), pos2(r.left(), y)], line);
+                [pos2(l.right(), y), pos2(r.left(), y)]
             } else {
-                painter.line_segment([l.center(), r.center()], line);
+                [l.center(), r.center()]
+            };
+            painter.line_segment(segment, line);
+            if highlight
+                .as_ref()
+                .is_some_and(|h| h.partners.contains(&(a, b)))
+            {
+                path_segments.push(segment);
             }
         }
 
@@ -2140,6 +3230,30 @@ impl LineageApp {
             for t in &tops {
                 painter.line_segment([pos2(t.x, bus_y), *t], line);
             }
+            if let Some(h) = &highlight {
+                path_segments.extend(
+                    path_junction_segments(&self.layout, j, &h.parent_child)
+                        .into_iter()
+                        .map(|[p, q]| [to_p(p), to_p(q)]),
+                );
+            }
+            if let Some(sh) = &succession {
+                succession_segments.extend(
+                    path_junction_segments(&self.layout, j, &sh.parent_child)
+                        .into_iter()
+                        .map(|[p, q]| [to_p(p), to_p(q)]),
+                );
+            }
+        }
+        #[cfg(test)]
+        {
+            self.canvas_layout.succession_segments = succession_segments.len();
+        }
+        for segment in succession_segments {
+            painter.line_segment(segment, succession_line);
+        }
+        for segment in path_segments {
+            painter.line_segment(segment, path_line);
         }
 
         // --- nodes
@@ -2147,6 +3261,7 @@ impl LineageApp {
             self.search_results.iter().copied().collect();
         let name_font = FontId::proportional((card::NAME_SIZE * z).max(1.0));
         let date_font = FontId::proportional((card::DATE_SIZE * z).max(1.0));
+        let subtitle_font = FontId::proportional((card::SUBTITLE_SIZE * z).max(1.0));
         let radius = CornerRadius::same((8.0 * z).clamp(0.0, 255.0) as u8);
         let hover_world = resp.hover_pos().map(|p| cam.to_world(canvas, p));
         let hovered = hover_world.and_then(|w| self.layout.hit_test(w.x, w.y));
@@ -2159,6 +3274,9 @@ impl LineageApp {
             }
             let selected = self.selected == Some(person.id);
             let is_hit = hits.contains(&person.id);
+            let on_path = highlight
+                .as_ref()
+                .is_some_and(|h| h.people.contains(&person.id));
             let fill = if selected {
                 pal.card_selected
             } else if hovered == Some(person.id) {
@@ -2166,15 +3284,69 @@ impl LineageApp {
             } else {
                 pal.card_fill
             };
+            let in_succession = succession.as_ref().and_then(|sh| {
+                if sh.rulers.contains(&person.id) {
+                    Some(3.0)
+                } else if sh.people.contains(&person.id) {
+                    Some(2.0)
+                } else {
+                    None
+                }
+            });
             let stroke = if selected {
                 Stroke::new(2.5, pal.selection_stroke)
+            } else if on_path {
+                Stroke::new(3.0, pal.path_highlight)
             } else if is_hit {
                 Stroke::new(2.0, pal.search_hit)
+            } else if let Some(w) = in_succession {
+                Stroke::new(w, pal.succession)
             } else {
                 Stroke::new(1.0, pal.card_border)
             };
             painter.rect(r, radius, fill, stroke, StrokeKind::Inside);
-            if z >= 0.25 {
+            #[cfg(test)]
+            if in_succession.is_some() {
+                self.canvas_layout.succession_cards.push(person.id);
+            }
+            if let Some(i) = lineage_core::house_color_index(&person.data.house) {
+                let color = pal.house_accents[i];
+                let bar = Rect::from_min_max(
+                    r.min,
+                    pos2(
+                        (r.left() + card::HOUSE_BAR_WIDTH * z).min(r.right()),
+                        r.bottom(),
+                    ),
+                );
+                let left_radius = CornerRadius {
+                    nw: radius.nw,
+                    sw: radius.sw,
+                    ne: 0,
+                    se: 0,
+                };
+                painter.rect_filled(bar, left_radius, color);
+                #[cfg(test)]
+                self.canvas_layout.house_bars.push((person.id, bar, color));
+            }
+            if person.data.is_ruler {
+                let world = self.layout.rect(person.id).expect("laid out above");
+                let parts = card::crown_parts(world.right(), world.y);
+                let mut bounds = Rect::NOTHING;
+                for part in parts {
+                    let pts: Vec<Pos2> = part
+                        .into_iter()
+                        .map(|(x, y)| cam.to_screen(canvas, pos2(x, y)))
+                        .collect();
+                    for p in &pts {
+                        bounds.extend_with(*p);
+                    }
+                    painter.add(egui::Shape::convex_polygon(pts, pal.crown, Stroke::NONE));
+                }
+                #[cfg(test)]
+                self.canvas_layout.crowns.push((person.id, bounds));
+                let _ = bounds;
+            }
+            if z >= CARD_TEXT_MIN_ZOOM {
                 let text_color = if selected {
                     pal.selected_text
                 } else {
@@ -2190,6 +3362,19 @@ impl LineageApp {
                     name_font.clone(),
                     text_color,
                 );
+                if let Some(sub) = &text.subtitle {
+                    let _sub_rect = painter.text(
+                        r.center() + vec2(0.0, text.subtitle_offset() * z),
+                        Align2::CENTER_CENTER,
+                        sub,
+                        subtitle_font.clone(),
+                        subtitle_color(pal, selected),
+                    );
+                    #[cfg(test)]
+                    self.canvas_layout
+                        .subtitles
+                        .push((person.id, sub.clone(), _sub_rect));
+                }
                 for (line, dy) in text.dates.iter().zip(text.date_offsets()) {
                     painter.text(
                         r.center() + vec2(0.0, dy * z),
@@ -2202,10 +3387,226 @@ impl LineageApp {
             }
         }
 
-        if hovered.is_some() {
+        // --- collapse badges: "−" on hover / selection, "+N" while collapsed
+        let hover_badge = resp.hover_pos().and_then(|p| self.badge_at(canvas, p));
+        if z >= CARD_TEXT_MIN_ZOOM {
+            for &id in &self.view.collapsible {
+                let collapsed = self.view.is_collapsed(id);
+                let shown = collapsed
+                    || self.selected == Some(id)
+                    || hovered == Some(id)
+                    || hover_badge == Some(id);
+                let Some(b) = self.badge_rect(canvas, id).filter(|_| shown) else {
+                    continue;
+                };
+                if !b.intersects(canvas) {
+                    continue;
+                }
+                let (fill, text, stroke) = badge_colors(pal, collapsed, hover_badge == Some(id));
+                painter.rect(
+                    b,
+                    CornerRadius::same((b.height() / 2.0) as u8),
+                    fill,
+                    stroke,
+                    StrokeKind::Inside,
+                );
+                painter.text(
+                    b.center(),
+                    Align2::CENTER_CENTER,
+                    self.badge_label(id),
+                    FontId::proportional(b.height() * 0.62),
+                    text,
+                );
+                #[cfg(test)]
+                self.canvas_layout.badges.push((id, b));
+            }
+        }
+
+        self.focus_banner(ui, canvas);
+        self.minimap(ui, canvas, highlight.as_ref());
+
+        if hovered.is_some() || hover_badge.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         } else if resp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+    }
+
+    /// Moves the camera part of the way to [`Self::pan_target`].
+    fn glide_camera(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.pan_target else {
+            return;
+        };
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
+        let step = target - self.camera.center;
+        if step.length() * self.camera.zoom < 0.5 {
+            self.camera.center = target;
+            self.pan_target = None;
+        } else {
+            self.camera.center += step * (1.0 - (-dt * MINIMAP_GLIDE_RATE).exp());
+            ctx.request_repaint();
+        }
+    }
+
+    /// Label of a collapse badge: how many people it hides, or "−".
+    fn badge_label(&self, id: PersonId) -> String {
+        if self.view.is_collapsed(id) {
+            format!("+{}", self.view.hidden_descendants_of(id))
+        } else {
+            "−".into()
+        }
+    }
+
+    /// Screen rect of `id`'s collapse badge, on the bottom edge of its card.
+    fn badge_rect(&self, canvas: Rect, id: PersonId) -> Option<Rect> {
+        let card = self.camera.rect_to_screen(canvas, self.layout.rect(id)?);
+        let chars = self.badge_label(id).chars().count();
+        Some(collapse_badge_rect(card, self.camera.zoom, chars))
+    }
+
+    /// The collapsible person whose badge is under `pos`, if badges show.
+    fn badge_at(&self, canvas: Rect, pos: Pos2) -> Option<PersonId> {
+        if self.camera.zoom < CARD_TEXT_MIN_ZOOM || !canvas.contains(pos) {
+            return None;
+        }
+        self.view
+            .collapsible
+            .iter()
+            .copied()
+            .find(|&id| self.badge_rect(canvas, id).is_some_and(|b| b.contains(pos)))
+    }
+
+    /// A strip in the canvas corner naming the focus, with "Show All".
+    fn focus_banner(&mut self, ui: &mut egui::Ui, canvas: Rect) {
+        if !self.view.is_filtered() {
+            return;
+        }
+        let pal = self.palette();
+        let shown = format!("{} of {} shown", self.view.visible.len(), self.view.total);
+        let mut text = match self.view.focus.anchor() {
+            Some(a) => format!(
+                "{} of {} · {shown}",
+                self.view.focus.label(),
+                self.name_of(a)
+            ),
+            None if self.view.house.is_some() => shown,
+            None => format!("Branches collapsed · {shown}"),
+        };
+        if let Some(h) = &self.view.house {
+            text = format!("House: {h} · {text}");
+        }
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text, FontId::proportional(13.0), pal.text);
+        let (pad, button_w, h) = (8.0, 72.0, 28.0);
+        let width = (galley.size().x + 3.0 * pad + button_w).min(canvas.width() - 24.0);
+        let rect = Rect::from_min_size(canvas.min + vec2(12.0, 12.0), vec2(width, h));
+        let painter = ui.painter_at(canvas);
+        painter.rect(
+            rect,
+            CornerRadius::same(6),
+            pal.ribbon_body,
+            Stroke::new(1.0, pal.card_border),
+            StrokeKind::Inside,
+        );
+        let text_clip = Rect::from_min_max(
+            rect.min,
+            pos2(rect.right() - 2.0 * pad - button_w, rect.bottom()),
+        );
+        painter.with_clip_rect(text_clip.intersect(canvas)).galley(
+            pos2(rect.left() + pad, rect.center().y - galley.size().y / 2.0),
+            galley,
+            pal.text,
+        );
+        let button = Rect::from_min_size(
+            pos2(rect.right() - pad - button_w, rect.top() + 3.0),
+            vec2(button_w, h - 6.0),
+        );
+        if ui
+            .put(button, egui::Button::new("Show All"))
+            .on_hover_text("Show the whole tree with every branch expanded")
+            .clicked()
+        {
+            self.show_all();
+        }
+        #[cfg(test)]
+        {
+            self.canvas_layout.show_all = Some(button);
+        }
+    }
+
+    /// The overview map in the canvas corner: every visible card, the
+    /// relationship path and selection, and the part the canvas shows.
+    /// Clicking glides the view there; dragging moves it along.
+    fn minimap(&mut self, ui: &mut egui::Ui, canvas: Rect, highlight: Option<&PathHighlight>) {
+        if !self.show_minimap || self.layout.nodes.is_empty() {
+            return;
+        }
+        let Some(map) = minimap_rect(canvas) else {
+            return;
+        };
+        let xf = MinimapTransform::new(map, self.layout.bounds);
+        let resp = ui
+            .interact(
+                map,
+                egui::Id::unique("canvas_minimap"),
+                Sense::click_and_drag(),
+            )
+            .on_hover_text("Click or drag to move the view");
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "Tree minimap"));
+        if let Some(p) = resp.interact_pointer_pos() {
+            let world = xf.to_world(p);
+            if resp.dragged() || resp.drag_started() {
+                self.camera.center = world;
+                self.pan_target = None;
+            } else if resp.clicked() {
+                self.pan_target = Some(world);
+            }
+        }
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+
+        let pal = self.palette();
+        let painter = ui.painter_at(map);
+        painter.rect(
+            map,
+            CornerRadius::same(6),
+            pal.ribbon_body,
+            Stroke::new(1.0, pal.card_border),
+            StrokeKind::Inside,
+        );
+        for (&id, node) in &self.layout.nodes {
+            let mut r = xf.rect_to_map(node.rect);
+            r = Rect::from_center_size(r.center(), r.size().max(vec2(2.0, 1.5)));
+            let color = if self.selected == Some(id) {
+                pal.selection_stroke
+            } else if highlight.is_some_and(|h| h.people.contains(&id)) {
+                pal.path_highlight
+            } else {
+                pal.connector
+            };
+            painter.rect_filled(r, CornerRadius::ZERO, color);
+        }
+        let cam = self.camera;
+        let seen = Rect::from_min_max(
+            xf.to_map(cam.to_world(canvas, canvas.min)),
+            xf.to_map(cam.to_world(canvas, canvas.max)),
+        );
+        let seen = seen.intersect(map.shrink(1.0));
+        if seen.is_positive() {
+            painter.rect(
+                seen,
+                CornerRadius::same(2),
+                pal.ribbon_accent.gamma_multiply(0.12),
+                Stroke::new(1.5, pal.ribbon_accent),
+                StrokeKind::Inside,
+            );
+        }
+        #[cfg(test)]
+        {
+            self.canvas_layout.minimap = Some(map);
+            self.canvas_layout.minimap_view = Some(seen);
         }
     }
 
@@ -2478,6 +3879,268 @@ impl LineageApp {
         action
     }
 
+    /// The non-modal "Find Relationship" window: two person pickers, the
+    /// relationship label(s), and the active path's common ancestors and
+    /// steps. The active path is highlighted on the canvas.
+    fn relationship_panel(&mut self, ctx: &egui::Context) {
+        self.refresh_relationship();
+        let Some(mut panel) = self.relationship.take() else {
+            return;
+        };
+        let pal = self.palette();
+        let mut open = true;
+        let mut action = None;
+        egui::Window::new("Find Relationship")
+            .id(egui::Id::unique("find_relationship"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(420.0)
+            .default_height(480.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    "Choose two people to see how they are related. The path is \
+                     highlighted on the tree.",
+                );
+                ui.add_space(4.0);
+                self.relationship_picker(
+                    ui,
+                    RelationshipSlot::A,
+                    panel.a,
+                    &mut panel.query_a,
+                    &mut action,
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            panel.a.is_some() || panel.b.is_some(),
+                            egui::Button::new("Swap"),
+                        )
+                        .on_hover_text("Swap person A and person B")
+                        .clicked()
+                    {
+                        action = Some(RelationshipAction::Swap);
+                    }
+                    if ui
+                        .add_enabled(
+                            panel.a.is_some() || panel.b.is_some(),
+                            egui::Button::new("Clear"),
+                        )
+                        .on_hover_text("Forget both people")
+                        .clicked()
+                    {
+                        action = Some(RelationshipAction::Clear);
+                    }
+                });
+                self.relationship_picker(
+                    ui,
+                    RelationshipSlot::B,
+                    panel.b,
+                    &mut panel.query_b,
+                    &mut action,
+                );
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, true])
+                    .max_height((ctx.content_rect().height() - 320.0).max(120.0))
+                    .show(ui, |ui| {
+                        if let Some(a) = self.relationship_result(ui, pal, &panel) {
+                            action = Some(a);
+                        }
+                    });
+            });
+        self.relationship = Some(panel);
+        if !open {
+            self.close_relationship_finder();
+            return;
+        }
+        if let Some(action) = action {
+            self.apply_relationship_action(action);
+        }
+    }
+
+    /// One person picker: the chosen person, "Use Selected", and a filter
+    /// listing matching people to choose from.
+    fn relationship_picker(
+        &self,
+        ui: &mut egui::Ui,
+        slot: RelationshipSlot,
+        current: Option<PersonId>,
+        query: &mut String,
+        action: &mut Option<RelationshipAction>,
+    ) {
+        ui.horizontal(|ui| {
+            ui.strong(slot.title());
+            match current.and_then(|id| self.doc.person(id)) {
+                Some(p) => {
+                    ui.label(duplicate_person_label(p));
+                }
+                None => {
+                    ui.weak("(not chosen)");
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            let selected = self.selected.filter(|id| self.doc.contains(*id));
+            if ui
+                .add_enabled(selected.is_some(), egui::Button::new("Use Selected"))
+                .on_hover_text("Use the person selected on the tree")
+                .clicked()
+            {
+                if let Some(id) = selected {
+                    *action = Some(RelationshipAction::Set(slot, id));
+                }
+            }
+            ui.add(
+                egui::TextEdit::singleline(query)
+                    .id(egui::Id::unique(("relationship_filter", slot)))
+                    .hint_text("Filter people…")
+                    .desired_width(ui.available_width()),
+            );
+        });
+        if query.trim().is_empty() {
+            return;
+        }
+        let (hits, total) = self.relationship_matches(query);
+        if hits.is_empty() {
+            ui.weak("No matches");
+            return;
+        }
+        ui.indent(("relationship_hits", slot), |ui| {
+            for id in hits {
+                let Some(p) = self.doc.person(id) else {
+                    continue;
+                };
+                if ui
+                    .selectable_label(current == Some(id), duplicate_person_label(p))
+                    .clicked()
+                {
+                    *action = Some(RelationshipAction::Set(slot, id));
+                }
+            }
+            if total > PICKER_LIMIT {
+                ui.weak(format!(
+                    "{} more match(es): refine the filter",
+                    total - PICKER_LIMIT
+                ));
+            }
+        });
+    }
+
+    /// The relationship label(s) and the active path's details.
+    fn relationship_result(
+        &self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        panel: &RelationshipPanel,
+    ) -> Option<RelationshipAction> {
+        let mut action = None;
+        let Some((_, result)) = &panel.result else {
+            ui.weak("Choose person A and person B.");
+            return None;
+        };
+        let summary = match result {
+            Ok(s) => s,
+            Err(TreeError::SelfLink) => {
+                ui.colored_label(pal.warning, "Person A and person B are the same person.");
+                return None;
+            }
+            Err(e) => {
+                ui.colored_label(pal.danger, e.to_string());
+                return None;
+            }
+        };
+        let name = |id: PersonId| {
+            self.doc
+                .person(id)
+                .map_or_else(|| id.to_string(), |p| p.display_name().to_owned())
+        };
+        if !summary.is_related() {
+            ui.heading(summary.headline());
+            ui.label("No parent, child or partner links connect these two people.");
+            return None;
+        }
+        ui.label(format!("{} is {}'s", name(summary.b), name(summary.a)));
+        ui.heading(summary.headline());
+        if summary.paths.len() > 1 {
+            ui.add_space(4.0);
+            ui.strong(format!("{} paths, shortest first", summary.paths.len()));
+            for (i, path) in summary.paths.iter().enumerate() {
+                let text = format!(
+                    "{}. {} ({} link{})",
+                    i + 1,
+                    path.label,
+                    path.steps.len(),
+                    if path.steps.len() == 1 { "" } else { "s" }
+                );
+                if ui.selectable_label(panel.active == i, text).clicked() {
+                    action = Some(RelationshipAction::Choose(i));
+                }
+            }
+        }
+        if summary.truncated {
+            ui.weak(format!(
+                "More paths exist; only the shortest {MAX_RELATIONSHIP_PATHS} are listed."
+            ));
+        }
+        let Some(path) = summary.paths.get(panel.active) else {
+            return action;
+        };
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.strong(&path.label);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button("Fit Path")
+                    .on_hover_text("Frame the highlighted people on the tree")
+                    .clicked()
+                {
+                    action = Some(RelationshipAction::FitPath);
+                }
+            });
+        });
+        if !path.common_ancestors.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(if path.common_ancestors.len() == 1 {
+                    "Common ancestor:"
+                } else {
+                    "Common ancestors:"
+                });
+                for &id in &path.common_ancestors {
+                    if ui.link(name(id)).on_hover_text("Select and show").clicked() {
+                        action = Some(RelationshipAction::Jump(id));
+                    }
+                }
+            });
+        }
+        ui.label("Path:");
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Start at");
+            if ui.link(name(summary.a)).clicked() {
+                action = Some(RelationshipAction::Jump(summary.a));
+            }
+            ui.weak("(A)");
+        });
+        for (i, step) in path.steps.iter().enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(format!("{}.", i + 1));
+                if ui
+                    .link(name(step.to))
+                    .on_hover_text("Select and show")
+                    .clicked()
+                {
+                    action = Some(RelationshipAction::Jump(step.to));
+                }
+                ui.label(format!(
+                    "is the {} of {}",
+                    step.kind.noun(),
+                    name(step.from)
+                ));
+            });
+        }
+        action
+    }
+
     /// Whether a modal dialog is showing (global and canvas keys pause).
     fn modal_open(&self) -> bool {
         self.confirm_delete.is_some()
@@ -2611,6 +4274,7 @@ impl LineageApp {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.duplicates_panel(ctx);
+        self.relationship_panel(ctx);
         self.warnings_panel(ctx);
         self.about_dialog(ctx);
         self.add_choice_dialog(ctx);
@@ -2736,6 +4400,7 @@ impl eframe::App for LineageApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(crate::theme::STORAGE_KEY, self.theme.key().to_owned());
         storage.set_string(AUTO_FORMAT_PLACES_KEY, self.auto_format_places.to_string());
+        storage.set_string(MINIMAP_KEY, self.show_minimap.to_string());
     }
 
     /// Only settings (and window geometry) persist, not egui widget state.
@@ -2761,11 +4426,14 @@ impl LineageApp {
         self.handle_close(&ctx);
         self.text_focus = None;
 
-        egui::Panel::top("toolbar").show(ui, |ui| {
-            ui.add_space(4.0);
-            self.toolbar(ui);
-            ui.add_space(2.0);
-        });
+        let pal = self.palette();
+        egui::Panel::top("ribbon")
+            .frame(egui::Frame::new().fill(pal.ribbon_bar))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                self.ribbon(ui);
+            });
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(&self.status);
@@ -2809,6 +4477,547 @@ impl LineageApp {
         self.update_title(&ctx);
         self.sync_menu(&ctx);
     }
+}
+
+/// Height of the ribbon's tool area: one tall button, or two stacked
+/// small ones.
+const RIBBON_TOOL_HEIGHT: f32 = 48.0;
+/// Clear space between the tool buttons and the group captions below.
+const RIBBON_LABEL_GAP: f32 = 7.0;
+/// Space left and right of a group's controls, inside its dividers.
+const RIBBON_GROUP_PAD: f32 = 10.0;
+/// Width of the slot holding the line between two groups.
+const RIBBON_DIVIDER_WIDTH: f32 = 9.0;
+/// Space between neighbouring columns of controls in a group.
+const RIBBON_COLUMN_GAP: f32 = 6.0;
+/// Height of a small (stacked or compact) button.
+const RIBBON_SMALL_HEIGHT: f32 = 22.0;
+/// Vertical space between stacked small buttons.
+const RIBBON_STACK_GAP: f32 = 4.0;
+/// Most small buttons stacked in one column.
+const RIBBON_STACK_ROWS: usize = 2;
+const RIBBON_LARGE_ICON: f32 = 24.0;
+const RIBBON_SMALL_ICON: f32 = 16.0;
+
+/// How a ribbon control is drawn, Office style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemSize {
+    /// Tall: icon above its label. Primary commands.
+    Large,
+    /// Icon left of its label, stacked two to a column. Secondary pairs.
+    Small,
+    /// Butted together into one segmented control (the zoom row).
+    Compact,
+}
+
+fn item_size(item: RibbonItem) -> ItemSize {
+    match item {
+        RibbonItem::Action(
+            MenuAction::Save | MenuAction::SaveAs | MenuAction::Undo | MenuAction::Redo,
+        ) => ItemSize::Small,
+        RibbonItem::Action(MenuAction::ZoomOut | MenuAction::ZoomIn) | RibbonItem::ZoomLevel => {
+            ItemSize::Compact
+        }
+        RibbonItem::Focus(FocusMode::Ancestors | FocusMode::Descendants | FocusMode::Lineage)
+        | RibbonItem::ExpandAll => ItemSize::Small,
+        _ => ItemSize::Large,
+    }
+}
+
+/// Icon of a ribbon control; the theme toggle shows the theme it switches to.
+fn ribbon_item_icon(item: RibbonItem, theme: Theme) -> RibbonIcon {
+    match item {
+        RibbonItem::Action(action) => match action {
+            MenuAction::New => RibbonIcon::New,
+            MenuAction::Open => RibbonIcon::Open,
+            MenuAction::Save => RibbonIcon::Save,
+            MenuAction::SaveAs => RibbonIcon::SaveAs,
+            MenuAction::Undo => RibbonIcon::Undo,
+            MenuAction::Redo => RibbonIcon::Redo,
+            MenuAction::FitAll => RibbonIcon::FitAll,
+            MenuAction::ZoomOut => RibbonIcon::ZoomOut,
+            MenuAction::ZoomIn => RibbonIcon::ZoomIn,
+            MenuAction::FindRelationship => RibbonIcon::FindRelationship,
+            MenuAction::FindDuplicates => RibbonIcon::FindDuplicates,
+            MenuAction::ImportGedcom => RibbonIcon::ImportGedcom,
+            MenuAction::ExportGedcom => RibbonIcon::ExportGedcom,
+            MenuAction::ToggleMinimap => RibbonIcon::Minimap,
+            MenuAction::ToggleTheme => match theme.toggled() {
+                Theme::Light => RibbonIcon::LightTheme,
+                Theme::Dark => RibbonIcon::DarkTheme,
+            },
+            _ => RibbonIcon::Settings,
+        },
+        RibbonItem::AddPerson => RibbonIcon::AddPerson,
+        RibbonItem::ZoomLevel => RibbonIcon::ZoomReset,
+        RibbonItem::ExportImage => RibbonIcon::ExportImage,
+        RibbonItem::Settings => RibbonIcon::Settings,
+        RibbonItem::Focus(mode) => match mode {
+            FocusMode::All => RibbonIcon::FocusAll,
+            FocusMode::Ancestors => RibbonIcon::FocusAncestors,
+            FocusMode::Descendants => RibbonIcon::FocusDescendants,
+            FocusMode::Lineage => RibbonIcon::FocusLineage,
+        },
+        RibbonItem::ExpandAll => RibbonIcon::ExpandAll,
+        RibbonItem::Succession => RibbonIcon::Succession,
+        RibbonItem::HouseFilter => RibbonIcon::HouseFilter,
+    }
+}
+
+/// Width of a ribbon control whose label is `text_width` wide.
+fn ribbon_item_width(item: RibbonItem, size: ItemSize, text_width: f32) -> f32 {
+    match (size, item) {
+        (ItemSize::Large, _) => (text_width + 16.0).max(60.0),
+        (ItemSize::Small, _) => 5.0 + RIBBON_SMALL_ICON + 6.0 + text_width + 8.0,
+        (ItemSize::Compact, RibbonItem::ZoomLevel) => {
+            5.0 + RIBBON_SMALL_ICON + 4.0 + text_width + 7.0
+        }
+        (ItemSize::Compact, _) => 26.0,
+    }
+}
+
+/// One group's controls laid out, before it is placed in the body.
+struct GroupPlan {
+    /// Width of the controls.
+    content: f32,
+    /// Smallest width of the whole group, padding and caption included.
+    natural: f32,
+    /// Controls and their rects, relative to the controls' top left.
+    items: Vec<(RibbonItem, ItemSize, Rect)>,
+    label_height: f32,
+}
+
+/// Lays a group's controls out in columns: each tall button is a column,
+/// runs of small buttons stack two to a column, and runs of compact
+/// buttons share one centred row. Returns the controls' width and rects
+/// relative to their top left; `width_of` measures one control.
+fn layout_group(
+    items: &[RibbonItem],
+    width_of: impl Fn(RibbonItem, ItemSize) -> f32,
+) -> (f32, Vec<(RibbonItem, ItemSize, Rect)>) {
+    let mut out = Vec::with_capacity(items.len());
+    let mut x = 0.0;
+    let mut i = 0;
+    while i < items.len() {
+        let size = item_size(items[i]);
+        let mut j = i + 1;
+        let max_run = match size {
+            ItemSize::Large => 1,
+            ItemSize::Small => RIBBON_STACK_ROWS,
+            ItemSize::Compact => usize::MAX,
+        };
+        while j < items.len() && item_size(items[j]) == size && j - i < max_run {
+            j += 1;
+        }
+        let run = &items[i..j];
+        if i > 0 {
+            x += RIBBON_COLUMN_GAP;
+        }
+        match size {
+            ItemSize::Large => {
+                let w = width_of(run[0], size);
+                let r = Rect::from_min_size(pos2(x, 0.0), vec2(w, RIBBON_TOOL_HEIGHT));
+                out.push((run[0], size, r));
+                x += w;
+            }
+            ItemSize::Small => {
+                let w = run.iter().map(|&it| width_of(it, size)).fold(0.0, f32::max);
+                let rows = run.len() as f32;
+                let h = rows * RIBBON_SMALL_HEIGHT + (rows - 1.0) * RIBBON_STACK_GAP;
+                let mut y = (RIBBON_TOOL_HEIGHT - h) / 2.0;
+                for &it in run {
+                    let r = Rect::from_min_size(pos2(x, y), vec2(w, RIBBON_SMALL_HEIGHT));
+                    out.push((it, size, r));
+                    y += RIBBON_SMALL_HEIGHT + RIBBON_STACK_GAP;
+                }
+                x += w;
+            }
+            ItemSize::Compact => {
+                let y = (RIBBON_TOOL_HEIGHT - RIBBON_SMALL_HEIGHT) / 2.0;
+                for &it in run {
+                    let w = width_of(it, size);
+                    let r = Rect::from_min_size(pos2(x, y), vec2(w, RIBBON_SMALL_HEIGHT));
+                    out.push((it, size, r));
+                    x += w;
+                }
+            }
+        }
+        i = j;
+    }
+    (x, out)
+}
+
+/// Icon colours of the ribbon in a palette.
+fn ribbon_icon_colors(pal: &Palette) -> IconColors {
+    IconColors {
+        ink: pal.text,
+        accent: pal.ribbon_accent,
+        accent2: pal.path_highlight,
+    }
+}
+
+/// Outline of the keyboard-focused ribbon button.
+fn ribbon_focus_stroke(pal: &Palette) -> Stroke {
+    Stroke::new(2.0, pal.ribbon_accent)
+}
+
+/// A flat Office-style ribbon button with a painted icon: frameless until
+/// hovered. `text` is the visible label (none for icon-only buttons);
+/// `name` is what screen readers announce.
+#[allow(clippy::too_many_arguments)]
+fn ribbon_button(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    rect: Rect,
+    size: ItemSize,
+    icon: RibbonIcon,
+    text: Option<&str>,
+    name: &str,
+    enabled: bool,
+    active: bool,
+    pal: &Palette,
+) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let resp = ui.interact(rect, id, sense);
+    resp.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Button, enabled, name);
+        info.selected = active.then_some(true);
+        info
+    });
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let painter = ui.painter();
+    let widgets = &ui.visuals().widgets;
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+    if enabled && (resp.is_pointer_button_down_on() || open) {
+        // The hover fill keeps icons readable; the outline marks the press.
+        painter.rect(
+            rect,
+            CornerRadius::same(4),
+            widgets.hovered.weak_bg_fill,
+            widgets.active.bg_stroke,
+            StrokeKind::Inside,
+        );
+    } else if enabled && resp.hovered() {
+        painter.rect(
+            rect,
+            CornerRadius::same(4),
+            widgets.hovered.weak_bg_fill,
+            widgets.hovered.bg_stroke,
+            StrokeKind::Inside,
+        );
+    } else if active {
+        // A toggle that is on (minimap shown, the current focus).
+        painter.rect(
+            rect,
+            CornerRadius::same(4),
+            pal.card_selected,
+            Stroke::new(1.0, pal.selection_stroke),
+            StrokeKind::Inside,
+        );
+    }
+    // Keyboard focus gets its own accent ring, hovered or not.
+    if enabled && resp.has_focus() {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            ribbon_focus_stroke(pal),
+            StrokeKind::Inside,
+        );
+    }
+    let mut colors = ribbon_icon_colors(pal);
+    let mut text_color = pal.text;
+    if !enabled {
+        colors = colors.disabled();
+        text_color = pal.ribbon_label.gamma_multiply(0.6);
+    }
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let galley = text.map(|t| painter.layout_no_wrap(t.into(), font, text_color));
+    match size {
+        ItemSize::Large => {
+            let icon_rect = Rect::from_center_size(
+                pos2(rect.center().x, rect.top() + 3.0 + RIBBON_LARGE_ICON / 2.0),
+                vec2(RIBBON_LARGE_ICON, RIBBON_LARGE_ICON),
+            );
+            ribbon_icons::paint(painter, icon_rect, icon, colors);
+            if let Some(g) = galley {
+                let top = icon_rect.bottom() + 3.0;
+                painter.galley(pos2(rect.center().x - g.size().x / 2.0, top), g, text_color);
+            }
+        }
+        ItemSize::Small | ItemSize::Compact => {
+            let icon_rect = match galley {
+                Some(_) => Rect::from_center_size(
+                    pos2(rect.left() + 5.0 + RIBBON_SMALL_ICON / 2.0, rect.center().y),
+                    vec2(RIBBON_SMALL_ICON, RIBBON_SMALL_ICON),
+                ),
+                None => Rect::from_center_size(
+                    rect.center(),
+                    vec2(RIBBON_SMALL_ICON, RIBBON_SMALL_ICON),
+                ),
+            };
+            ribbon_icons::paint(painter, icon_rect, icon, colors);
+            if let Some(g) = galley {
+                let gap = if size == ItemSize::Small { 6.0 } else { 4.0 };
+                let at = pos2(icon_rect.right() + gap, rect.center().y - g.size().y / 2.0);
+                painter.galley(at, g, text_color);
+            }
+        }
+    }
+    resp
+}
+
+/// The collapse / expand button: a painted chevron pointing up while the
+/// body is shown and down while it is collapsed.
+fn ribbon_chevron(ui: &mut egui::Ui, pal: &Palette, expanded: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
+    let hint = if expanded {
+        "Collapse the ribbon"
+    } else {
+        "Expand the ribbon"
+    };
+    let resp = resp.on_hover_text(hint);
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&resp);
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(4), visuals.weak_bg_fill);
+        }
+        let c = rect.center();
+        let (dx, dy) = (4.5, if expanded { -2.25 } else { 2.25 });
+        let points = vec![
+            pos2(c.x - dx, c.y - dy),
+            pos2(c.x, c.y + dy),
+            pos2(c.x + dx, c.y - dy),
+        ];
+        ui.painter().add(egui::Shape::line(
+            points,
+            Stroke::new(
+                1.5,
+                if resp.hovered() {
+                    pal.text
+                } else {
+                    pal.ribbon_label
+                },
+            ),
+        ));
+    }
+    resp
+}
+
+/// Text of a ribbon control.
+fn ribbon_item_label(item: RibbonItem, theme: Theme, zoom: f32) -> String {
+    match item {
+        RibbonItem::Action(action) => match action {
+            MenuAction::New => "New".into(),
+            MenuAction::Open => "Open…".into(),
+            MenuAction::Save => "Save".into(),
+            MenuAction::SaveAs => "Save As…".into(),
+            MenuAction::Undo => "Undo".into(),
+            MenuAction::Redo => "Redo".into(),
+            MenuAction::FitAll => "Fit All".into(),
+            MenuAction::ZoomOut => "−".into(),
+            MenuAction::ZoomIn => "+".into(),
+            MenuAction::FindRelationship => "Find Relationship…".into(),
+            MenuAction::FindDuplicates => "Find Duplicates…".into(),
+            MenuAction::ImportGedcom => "Import GEDCOM…".into(),
+            MenuAction::ExportGedcom => "Export GEDCOM…".into(),
+            MenuAction::ToggleMinimap => "Minimap".into(),
+            MenuAction::ToggleTheme => format!("{} Theme", theme.toggled().label()),
+            other => format!("{other:?}"),
+        },
+        RibbonItem::AddPerson => "+ Person".into(),
+        RibbonItem::ZoomLevel => format!("{:.0}%", zoom * 100.0),
+        RibbonItem::ExportImage => "Export Image / PDF…".into(),
+        RibbonItem::Settings => "Settings…".into(),
+        RibbonItem::Focus(mode) => match mode {
+            FocusMode::All => "Whole Tree",
+            FocusMode::Ancestors => "Ancestors",
+            FocusMode::Descendants => "Descendants",
+            FocusMode::Lineage => "Lineage",
+        }
+        .into(),
+        RibbonItem::ExpandAll => "Expand All".into(),
+        RibbonItem::Succession => "Succession".into(),
+        RibbonItem::HouseFilter => "House Filter".into(),
+    }
+}
+
+/// Tooltip of a ribbon button, naming its shortcut.
+fn ribbon_action_hint(action: MenuAction, theme: Theme) -> String {
+    match action {
+        MenuAction::New => "New tree (Ctrl/Cmd+N)".into(),
+        MenuAction::Open => "Open a .lineage file (Ctrl/Cmd+O)".into(),
+        MenuAction::Save => "Save (Ctrl/Cmd+S)".into(),
+        MenuAction::SaveAs => "Save as (Shift+Ctrl/Cmd+S)".into(),
+        MenuAction::Undo => "Undo (Ctrl/Cmd+Z)".into(),
+        MenuAction::Redo => "Redo (Shift+Ctrl/Cmd+Z or Ctrl/Cmd+Y)".into(),
+        MenuAction::FitAll => "Show the whole tree (Ctrl/Cmd+0)".into(),
+        MenuAction::ZoomOut => "Zoom out".into(),
+        MenuAction::ZoomIn => "Zoom in".into(),
+        MenuAction::FindRelationship => {
+            "Show how two people are related and highlight the path".into()
+        }
+        MenuAction::FindDuplicates => "List people who may have been entered twice".into(),
+        MenuAction::ImportGedcom => "Replace this tree with a GEDCOM 5.5.1 / 7.0 file".into(),
+        MenuAction::ExportGedcom => "Save a copy as GEDCOM 5.5.1 (.ged)".into(),
+        MenuAction::ToggleMinimap => {
+            "Show or hide the overview map in the canvas corner; click or drag it to move \
+             the view"
+                .into()
+        }
+        MenuAction::ToggleTheme => format!(
+            "Switch to the {} theme (Shift+Ctrl/Cmd+L)",
+            theme.toggled().label().to_lowercase()
+        ),
+        _ => String::new(),
+    }
+}
+
+/// Cards show their text (and collapse badges) from this zoom up.
+const CARD_TEXT_MIN_ZOOM: f32 = 0.25;
+/// How fast a minimap click glides the camera (per second, exponential).
+const MINIMAP_GLIDE_RATE: f32 = 14.0;
+/// Largest size of the minimap.
+const MINIMAP_SIZE: egui::Vec2 = vec2(200.0, 130.0);
+/// Space between the minimap and the canvas edges.
+const MINIMAP_MARGIN: f32 = 12.0;
+/// Space between the minimap frame and the tree drawn in it.
+const MINIMAP_PAD: f32 = 6.0;
+
+/// Where the minimap goes: the canvas's bottom-right corner, or nowhere
+/// when the canvas is too small to share.
+fn minimap_rect(canvas: Rect) -> Option<Rect> {
+    let room = MINIMAP_SIZE + vec2(2.0 * MINIMAP_MARGIN, 2.0 * MINIMAP_MARGIN);
+    if canvas.width() < 1.6 * room.x || canvas.height() < 1.6 * room.y {
+        return None;
+    }
+    let max = canvas.max - vec2(MINIMAP_MARGIN, MINIMAP_MARGIN);
+    Some(Rect::from_min_max(max - MINIMAP_SIZE, max))
+}
+
+/// Maps layout (world) coordinates into the minimap and back, fitting the
+/// tree's bounds centred in the map.
+#[derive(Debug, Clone, Copy)]
+struct MinimapTransform {
+    origin: Pos2,
+    world_min: Pos2,
+    scale: f32,
+}
+
+impl MinimapTransform {
+    fn new(map: Rect, bounds: lineage_core::Rect) -> Self {
+        let inner = map.shrink(MINIMAP_PAD);
+        let (bw, bh) = (bounds.w.max(1.0), bounds.h.max(1.0));
+        let scale = (inner.width() / bw).min(inner.height() / bh);
+        Self {
+            origin: inner.center() - vec2(bw, bh) * scale / 2.0,
+            world_min: pos2(bounds.x, bounds.y),
+            scale,
+        }
+    }
+
+    fn to_map(self, world: Pos2) -> Pos2 {
+        self.origin + (world - self.world_min) * self.scale
+    }
+
+    fn to_world(self, map: Pos2) -> Pos2 {
+        self.world_min + (map - self.origin) / self.scale
+    }
+
+    fn rect_to_map(self, r: lineage_core::Rect) -> Rect {
+        Rect::from_min_size(self.to_map(pos2(r.x, r.y)), vec2(r.w, r.h) * self.scale)
+    }
+}
+
+/// A collapse badge on the bottom edge of `card` (screen space), wide
+/// enough for a label of `chars` characters.
+fn collapse_badge_rect(card: Rect, zoom: f32, chars: usize) -> Rect {
+    let h = (18.0 * zoom).clamp(14.0, 22.0);
+    let w = h.max(h * 0.5 + chars as f32 * h * 0.42);
+    Rect::from_center_size(card.center_bottom(), vec2(w, h))
+}
+
+/// Colour of a card's small "title · house" line: muted, except on a
+/// selected card, whose tinted fill needs the stronger selected text
+/// colour to keep WCAG AA (4.5:1) contrast at that size.
+fn subtitle_color(pal: &Palette, selected: bool) -> Color32 {
+    if selected {
+        pal.selected_text
+    } else {
+        pal.weak_text
+    }
+}
+
+/// Fill, text and outline of a collapse badge.
+fn badge_colors(pal: &Palette, collapsed: bool, hovered: bool) -> (Color32, Color32, Stroke) {
+    if collapsed {
+        let stroke = if hovered {
+            Stroke::new(1.5, pal.text)
+        } else {
+            Stroke::NONE
+        };
+        (pal.selection_stroke, pal.card_fill, stroke)
+    } else {
+        let fill = if hovered {
+            pal.card_selected
+        } else {
+            pal.card_fill
+        };
+        (fill, pal.text, Stroke::new(1.0, pal.selection_stroke))
+    }
+}
+
+/// The inspector's "Dynasty & Title" section: House (completing the
+/// tree's houses), Title / Epithet, and the "Ruler / Succession" box.
+/// Text edits go through `track` like the other person fields (and so
+/// join their typing sessions); a toggled box is returned, to be applied
+/// as its own undo step.
+fn dynasty_fields(
+    ui: &mut egui::Ui,
+    data: &mut PersonData,
+    houses: &[String],
+    track: &mut impl FnMut(&egui::Response, TextField),
+) -> (Option<bool>, Rect) {
+    let mut checkbox = Rect::NOTHING;
+    ui.add_space(6.0);
+    ui.strong("Dynasty & Title");
+    let mut toggled = None;
+    egui::Grid::new("dynasty_fields")
+        .num_columns(2)
+        .spacing([8.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("House");
+            let r = house_field(ui, &mut data.house, houses);
+            track(&r, TextField::House);
+            ui.end_row();
+            ui.label("Title / Epithet");
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut data.title)
+                    .id(TextField::Title.widget_id())
+                    .hint_text("e.g. King of Wessex, the Great")
+                    .desired_width(f32::INFINITY),
+            );
+            track(&r, TextField::Title);
+            ui.end_row();
+            ui.label("");
+            let mut ruler = data.is_ruler;
+            let r = ui.checkbox(&mut ruler, "Ruler / Succession").on_hover_text(
+                "Marks a ruler: a crown on the card, and part of the succession \
+                     line when Explore → Succession is on",
+            );
+            checkbox = r.rect;
+            if r.changed() {
+                toggled = Some(ruler);
+            }
+            ui.end_row();
+        });
+    (toggled, checkbox)
 }
 
 /// Whether `path` names a GEDCOM file, by its extension (any case).
@@ -2897,6 +5106,8 @@ fn person_field(data: &PersonData, field: TextField) -> Option<&String> {
         TextField::Death => &data.death,
         TextField::DeathPlace => &data.death_place,
         TextField::Notes => &data.notes,
+        TextField::House => &data.house,
+        TextField::Title => &data.title,
         // Name parts also rewrite the name, so they are never copied alone.
         TextField::NamePart(_) | TextField::MarriageDate(_) | TextField::MarriagePlace(_) => {
             return None
@@ -2912,6 +5123,8 @@ fn person_field_mut(data: &mut PersonData, field: TextField) -> Option<&mut Stri
         TextField::Death => &mut data.death,
         TextField::DeathPlace => &mut data.death_place,
         TextField::Notes => &mut data.notes,
+        TextField::House => &mut data.house,
+        TextField::Title => &mut data.title,
         TextField::NamePart(_) | TextField::MarriageDate(_) | TextField::MarriagePlace(_) => {
             return None
         }
@@ -2953,6 +5166,60 @@ fn place_field(
                             PlaceSource::Gazetteer => suggestion,
                         }
                     })
+                    .collect()
+            },
+        );
+    let mut response = output.text_edit.response.response;
+    if output.accepted.is_some() {
+        response.mark_changed();
+    }
+    response
+}
+
+/// Most suggestions shown below the House field.
+const HOUSE_SUGGESTION_LIMIT: usize = 8;
+
+/// Houses of the tree matching `query` for the House field's popup:
+/// prefix matches first, then other substring matches, each in the
+/// tree's (sorted) order; the exact text typed is not suggested. A blank
+/// query lists every house.
+fn suggest_houses(query: &str, houses: &[String], limit: usize) -> Vec<String> {
+    let q = lineage_core::normalize_house(query);
+    let (mut prefix, mut inner) = (Vec::new(), Vec::new());
+    for h in houses {
+        let key = lineage_core::normalize_house(h);
+        if key == q {
+            continue;
+        }
+        if key.starts_with(&q) {
+            prefix.push(h.clone());
+        } else if key.contains(&q) {
+            inner.push(h.clone());
+        }
+    }
+    prefix.extend(inner);
+    prefix.truncate(limit);
+    prefix
+}
+
+/// The House field: a single-line field completing the houses already
+/// used in the tree. Keys and acceptance work as in [`place_field`].
+fn house_field(ui: &mut egui::Ui, text: &mut String, houses: &[String]) -> egui::Response {
+    let output = egui::CompletionPopup::new(TextField::House.widget_id())
+        .word_boundary(|_| false)
+        .align(egui::RectAlign::BOTTOM_START)
+        .show(
+            ui,
+            egui::TextEdit::singleline(text)
+                .hint_text("e.g. House of Wessex")
+                .desired_width(f32::INFINITY),
+            |query| {
+                if query.word_range.end.0 != query.text.chars().count() {
+                    return Vec::new();
+                }
+                suggest_houses(query.text, houses, HOUSE_SUGGESTION_LIMIT)
+                    .into_iter()
+                    .map(egui::Suggestion::new)
                     .collect()
             },
         );
@@ -3058,6 +5325,121 @@ enum DuplicateAction {
     Dismiss((PersonId, PersonId)),
     Refresh,
     Restore,
+}
+
+/// People listed under a relationship picker's filter.
+const PICKER_LIMIT: usize = 8;
+
+/// (document revision, person A, person B) a relationship result describes.
+type RelationshipKey = (u64, PersonId, PersonId);
+
+/// State of the open "Find Relationship" window.
+#[derive(Debug, Default)]
+struct RelationshipPanel {
+    a: Option<PersonId>,
+    b: Option<PersonId>,
+    query_a: String,
+    query_b: String,
+    /// Index of the path shown and highlighted.
+    active: usize,
+    /// The result for the current people and revision; recomputed by
+    /// [`LineageApp::refresh_relationship`] whenever either changes.
+    result: Option<(RelationshipKey, Result<RelationshipSummary, TreeError>)>,
+}
+
+/// Which of the two people a picker chooses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RelationshipSlot {
+    A,
+    B,
+}
+
+impl RelationshipSlot {
+    fn title(self) -> &'static str {
+        match self {
+            RelationshipSlot::A => "Person A:",
+            RelationshipSlot::B => "Person B:",
+        }
+    }
+}
+
+/// A button pressed in the "Find Relationship" window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelationshipAction {
+    Set(RelationshipSlot, PersonId),
+    Swap,
+    Choose(usize),
+    Jump(PersonId),
+    FitPath,
+    Clear,
+}
+
+/// Rulers, everyone on a succession path, and its parent → child links.
+#[derive(Debug, Default)]
+struct SuccessionHighlight {
+    rulers: BTreeSet<PersonId>,
+    people: BTreeSet<PersonId>,
+    parent_child: BTreeSet<(PersonId, PersonId)>,
+}
+
+/// What the canvas highlights for the active relationship path.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PathHighlight {
+    people: BTreeSet<PersonId>,
+    /// (parent, child)
+    parent_child: BTreeSet<(PersonId, PersonId)>,
+    /// Lower id first.
+    partners: BTreeSet<(PersonId, PersonId)>,
+}
+
+/// World-space segments highlighting the parent → child links of `edges`
+/// that run through junction `j`: from each such parent to its drop (for a
+/// partnered couple on one row, along the partner connector from the
+/// parent's card to the shared midpoint drop), down to the bus, along it,
+/// and down into the child.
+fn path_junction_segments(
+    layout: &TreeLayout,
+    j: &lineage_core::Junction,
+    edges: &BTreeSet<(PersonId, PersonId)>,
+) -> Vec<[(f32, f32); 2]> {
+    let mut out = Vec::new();
+    let shared_drop = j.drops.len() != j.parents.len();
+    for (pi, parent) in j.parents.iter().enumerate() {
+        let children: Vec<lineage_core::Rect> = j
+            .children
+            .iter()
+            .filter(|c| edges.contains(&(*parent, **c)))
+            .filter_map(|c| layout.rect(*c))
+            .collect();
+        if children.is_empty() {
+            continue;
+        }
+        let drop = if shared_drop {
+            j.drops.first()
+        } else {
+            j.drops.get(pi)
+        };
+        let Some(&drop) = drop else {
+            continue;
+        };
+        if shared_drop {
+            if let Some(r) = layout.rect(*parent) {
+                let edge = if r.center().0 <= drop.0 {
+                    r.right()
+                } else {
+                    r.x
+                };
+                out.push([(edge, drop.1), drop]);
+            }
+        }
+        for child in children {
+            let cx = child.center().0;
+            out.push([drop, (drop.0, j.bus_y)]);
+            out.push([(drop.0, j.bus_y), (cx, j.bus_y)]);
+            out.push([(cx, j.bus_y), (cx, child.y)]);
+        }
+    }
+    out
 }
 
 /// "#3 John Smith (1900 – 1970) · Leeds" for a duplicate candidate.
@@ -3305,6 +5687,7 @@ mod tests {
                     let room = card::text_room(r.w) * z;
                     let lines = [(&text.name, card::NAME_SIZE)]
                         .into_iter()
+                        .chain(text.subtitle.iter().map(|l| (l, card::SUBTITLE_SIZE)))
                         .chain(text.dates.iter().map(|l| (l, card::DATE_SIZE)));
                     for (line, size) in lines {
                         let w = drawn_width(&ctx, line, size, z);
@@ -3346,6 +5729,8 @@ mod tests {
                 TextField::Death => data.death.push(ch),
                 TextField::DeathPlace => data.death_place.push(ch),
                 TextField::Notes => data.notes.push(ch),
+                TextField::House => data.house.push(ch),
+                TextField::Title => data.title.push(ch),
                 TextField::NamePart(part) => {
                     let mut text = data.structured_name().get(part).to_owned();
                     text.push(ch);
@@ -4744,6 +7129,7 @@ mod tests {
             MenuAction::New,
             MenuAction::About,
             MenuAction::FindDuplicates,
+            MenuAction::FindRelationship,
         ] {
             app.dispatch(&ctx, action);
         }
@@ -4752,6 +7138,7 @@ mod tests {
         assert_eq!(app.confirm_discard, None);
         assert!(!app.show_about);
         assert!(app.duplicates.is_none());
+        assert!(app.relationship.is_none());
     }
 
     #[test]
@@ -5822,6 +8209,389 @@ mod tests {
         assert!(msg.starts_with("Could not open"), "{msg}");
     }
 
+    // ----- relationship finder ------------------------------------------
+
+    /// Grandma + Grandpa → Mom, Aunt; Mom + Dad → Kid; Aunt → Cousin;
+    /// and Lone, who is linked to nobody.
+    struct RelTree {
+        doc: TreeDocument,
+        grandma: PersonId,
+        grandpa: PersonId,
+        mom: PersonId,
+        aunt: PersonId,
+        kid: PersonId,
+        cousin: PersonId,
+        lone: PersonId,
+    }
+
+    fn relationship_tree() -> RelTree {
+        let mut d = TreeDocument::new();
+        let grandma = d.add_person(PersonData::named("Grandma")).unwrap();
+        let grandpa = d
+            .add_partner(grandma, PersonData::named("Grandpa"))
+            .unwrap();
+        let mom = d
+            .add_child_with(grandma, Some(grandpa), PersonData::named("Mom"))
+            .unwrap();
+        let aunt = d
+            .add_child_with(grandma, Some(grandpa), PersonData::named("Aunt"))
+            .unwrap();
+        let dad = d.add_partner(mom, PersonData::named("Dad")).unwrap();
+        let kid = d
+            .add_child_with(mom, Some(dad), PersonData::named("Kid"))
+            .unwrap();
+        let cousin = d
+            .add_child_with(aunt, None, PersonData::named("Cousin"))
+            .unwrap();
+        let lone = d.add_person(PersonData::named("Lone")).unwrap();
+        RelTree {
+            doc: d,
+            grandma,
+            grandpa,
+            mom,
+            aunt,
+            kid,
+            cousin,
+            lone,
+        }
+    }
+
+    fn relationship_app() -> (LineageApp, RelTree, egui::Context) {
+        let t = relationship_tree();
+        let mut app = LineageApp::new(None);
+        app.replace_document(t.doc.clone(), None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        (app, t, ctx)
+    }
+
+    fn relationship_headline(app: &LineageApp) -> Option<String> {
+        match &app.relationship.as_ref()?.result.as_ref()?.1 {
+            Ok(s) => Some(s.headline()),
+            Err(_) => None,
+        }
+    }
+
+    fn choose(app: &mut LineageApp, a: PersonId, b: PersonId) {
+        app.apply_relationship_action(RelationshipAction::Set(RelationshipSlot::A, a));
+        app.apply_relationship_action(RelationshipAction::Set(RelationshipSlot::B, b));
+    }
+
+    #[test]
+    fn menu_find_relationship_opens_with_the_selection_as_person_a() {
+        let (mut app, t, ctx) = relationship_app();
+        app.selected = Some(t.kid);
+        dispatch_frame(&mut app, &ctx, MenuAction::FindRelationship);
+        let panel = app.relationship.as_ref().expect("window opens");
+        assert_eq!((panel.a, panel.b), (Some(t.kid), None));
+        assert!(panel.result.is_none());
+        assert!(
+            app.relationship_highlight().is_none(),
+            "nothing to highlight yet"
+        );
+
+        // Re-opening keeps the window's choices.
+        app.selected = Some(t.lone);
+        dispatch_frame(&mut app, &ctx, MenuAction::FindRelationship);
+        assert_eq!(app.relationship.as_ref().unwrap().a, Some(t.kid));
+
+        app.apply_relationship_action(RelationshipAction::Set(RelationshipSlot::B, t.cousin));
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(relationship_headline(&app).as_deref(), Some("First cousin"));
+        assert_eq!(app.doc, t.doc, "finding a relationship changes nothing");
+        assert!(!app.is_modified());
+
+        let h = app.relationship_highlight().expect("path highlighted");
+        assert_eq!(
+            h.people,
+            BTreeSet::from([t.kid, t.mom, t.grandma, t.grandpa, t.aunt, t.cousin])
+        );
+        assert_eq!(
+            h.parent_child,
+            BTreeSet::from([
+                (t.mom, t.kid),
+                (t.grandma, t.mom),
+                (t.grandma, t.aunt),
+                (t.grandpa, t.mom),
+                (t.grandpa, t.aunt),
+                (t.aunt, t.cousin),
+            ])
+        );
+        assert!(h.partners.is_empty());
+    }
+
+    #[test]
+    fn use_selected_swap_and_clear() {
+        let (mut app, t, ctx) = relationship_app();
+        app.selected = None;
+        dispatch_frame(&mut app, &ctx, MenuAction::FindRelationship);
+        assert_eq!(app.relationship.as_ref().unwrap().a, None);
+        choose(&mut app, t.grandma, t.kid);
+        assert_eq!(relationship_headline(&app).as_deref(), Some("Grandchild"));
+
+        app.apply_relationship_action(RelationshipAction::Swap);
+        let panel = app.relationship.as_ref().unwrap();
+        assert_eq!((panel.a, panel.b), (Some(t.kid), Some(t.grandma)));
+        assert_eq!(relationship_headline(&app).as_deref(), Some("Grandparent"));
+
+        // Choosing a person who no longer exists is ignored.
+        app.apply_relationship_action(RelationshipAction::Set(RelationshipSlot::A, PersonId(9999)));
+        assert_eq!(app.relationship.as_ref().unwrap().a, Some(t.kid));
+
+        app.apply_relationship_action(RelationshipAction::Clear);
+        let panel = app.relationship.as_ref().unwrap();
+        assert_eq!((panel.a, panel.b), (None, None));
+        assert!(app.relationship_highlight().is_none());
+    }
+
+    #[test]
+    fn same_person_and_unrelated_people_are_reported() {
+        let (mut app, t, ctx) = relationship_app();
+        dispatch_frame(&mut app, &ctx, MenuAction::FindRelationship);
+        choose(&mut app, t.kid, t.kid);
+        let result = &app
+            .relationship
+            .as_ref()
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+            .1;
+        assert_eq!(result, &Err(TreeError::SelfLink));
+        assert!(app.relationship_highlight().is_none());
+        run_frame(&mut app, &ctx, vec![]);
+
+        choose(&mut app, t.kid, t.lone);
+        assert_eq!(
+            relationship_headline(&app).as_deref(),
+            Some("No recorded relationship")
+        );
+        assert!(app.relationship_highlight().is_none());
+        run_frame(&mut app, &ctx, vec![]);
+    }
+
+    #[test]
+    fn choosing_another_path_moves_the_highlight() {
+        let (mut app, t, ctx) = relationship_app();
+        // The first cousins become partners: two relationships.
+        app.link_existing(t.kid, t.cousin, LinkKind::Partner);
+        dispatch_frame(&mut app, &ctx, MenuAction::FindRelationship);
+        choose(&mut app, t.kid, t.cousin);
+        assert_eq!(
+            relationship_headline(&app).as_deref(),
+            Some("Partner; First cousin")
+        );
+        let h = app.relationship_highlight().unwrap();
+        assert_eq!(h.people, BTreeSet::from([t.kid, t.cousin]));
+        assert_eq!(
+            h.partners,
+            BTreeSet::from([(t.kid.min(t.cousin), t.kid.max(t.cousin))])
+        );
+
+        app.apply_relationship_action(RelationshipAction::Choose(1));
+        let h = app.relationship_highlight().unwrap();
+        assert!(h.people.contains(&t.grandma));
+        assert!(h.partners.is_empty());
+        app.apply_relationship_action(RelationshipAction::Choose(7));
+        assert_eq!(
+            app.relationship.as_ref().unwrap().active,
+            1,
+            "out of range ignored"
+        );
+        run_frame(&mut app, &ctx, vec![]);
+
+        // Undoing the partnership recomputes; the active index is clamped.
+        app.undo();
+        assert!(
+            app.active_relationship_path().is_none(),
+            "a stale result is never highlighted"
+        );
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(relationship_headline(&app).as_deref(), Some("First cousin"));
+        assert_eq!(app.relationship.as_ref().unwrap().active, 0);
+        assert!(app.relationship_highlight().is_some());
+    }
+
+    #[test]
+    fn tree_changes_update_or_clear_the_highlight() {
+        let (mut app, t, ctx) = relationship_app();
+        dispatch_frame(&mut app, &ctx, MenuAction::FindRelationship);
+        choose(&mut app, t.kid, t.cousin);
+        assert!(app.relationship_highlight().is_some());
+
+        // Unlinking the cousin from the aunt leaves no relationship.
+        app.unlink(t.aunt, t.cousin, LinkKind::Child);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            relationship_headline(&app).as_deref(),
+            Some("No recorded relationship")
+        );
+        assert!(app.relationship_highlight().is_none());
+        app.undo();
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(relationship_headline(&app).as_deref(), Some("First cousin"));
+
+        // Deleting a chosen person forgets them.
+        app.delete(t.cousin);
+        run_frame(&mut app, &ctx, vec![]);
+        let panel = app.relationship.as_ref().unwrap();
+        assert_eq!((panel.a, panel.b), (Some(t.kid), None));
+        assert!(panel.result.is_none());
+        assert!(app.relationship_highlight().is_none());
+
+        // Replacing the tree forgets both: its ids name other people.
+        app.apply_relationship_action(RelationshipAction::Set(RelationshipSlot::B, t.aunt));
+        assert!(app.relationship_highlight().is_some());
+        app.replace_document(relationship_tree().doc, None);
+        let panel = app.relationship.as_ref().expect("window stays open");
+        assert_eq!((panel.a, panel.b), (None, None));
+        assert!(app.relationship_highlight().is_none());
+
+        // Closing the window removes the highlight.
+        choose(&mut app, t.kid, t.aunt);
+        app.apply_relationship_action(RelationshipAction::FitPath);
+        assert!(app.relationship_highlight().is_some());
+        app.close_relationship_finder();
+        assert!(app.relationship.is_none());
+        assert!(!app.fit_path_requested);
+        assert!(app.relationship_highlight().is_none());
+        run_frame(&mut app, &ctx, vec![]);
+    }
+
+    #[test]
+    fn path_connectors_run_from_partnered_parents_to_the_child() {
+        let (mut app, t, ctx) = relationship_app();
+        run_frame(&mut app, &ctx, vec![]);
+        let layout = &app.layout;
+        // Mom and Dad are partners on one row: Kid's junction has one
+        // midpoint drop on their partner connector.
+        let j = layout
+            .junctions
+            .iter()
+            .find(|j| j.children.contains(&t.kid))
+            .unwrap();
+        assert_eq!(j.parents.len(), 2);
+        assert_eq!(j.drops.len(), 1, "shared couple drop");
+        let drop = j.drops[0];
+        let mom = layout.rect(t.mom).unwrap();
+        let kid = layout.rect(t.kid).unwrap();
+        let segs = path_junction_segments(layout, j, &BTreeSet::from([(t.mom, t.kid)]));
+        let edge = if mom.center().0 <= drop.0 {
+            mom.right()
+        } else {
+            mom.x
+        };
+        let (kx, by) = (kid.center().0, j.bus_y);
+        assert_eq!(
+            segs,
+            vec![
+                [(edge, drop.1), drop],
+                [drop, (drop.0, by)],
+                [(drop.0, by), (kx, by)],
+                [(kx, by), (kx, kid.y)],
+            ]
+        );
+        // The card-to-midpoint piece lies on the partner connector.
+        assert_eq!(drop.1, mom.center().1);
+        assert!(
+            (edge == mom.right() && drop.0 >= mom.right()) || (edge == mom.x && drop.0 <= mom.x),
+            "starts at the card edge facing the midpoint"
+        );
+
+        // Links not on the path draw nothing.
+        let none = path_junction_segments(layout, j, &BTreeSet::from([(t.grandma, t.kid)]));
+        assert!(none.is_empty());
+
+        // A single parent drops from its own card bottom.
+        let j = layout
+            .junctions
+            .iter()
+            .find(|j| j.children.contains(&t.cousin))
+            .unwrap();
+        let aunt = layout.rect(t.aunt).unwrap();
+        let segs = path_junction_segments(layout, j, &BTreeSet::from([(t.aunt, t.cousin)]));
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[0][0], (aunt.center().0, aunt.bottom()));
+    }
+
+    #[test]
+    fn fit_path_frames_the_highlighted_people() {
+        let (mut app, t, ctx) = relationship_app();
+        dispatch_frame(&mut app, &ctx, MenuAction::FindRelationship);
+        choose(&mut app, t.kid, t.cousin);
+        app.camera.zoom = 0.02;
+        app.camera.center = pos2(50_000.0, -50_000.0);
+        app.apply_relationship_action(RelationshipAction::FitPath);
+        assert!(app.fit_path_requested);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(!app.fit_path_requested, "handled once");
+        assert!(app.camera.zoom > 0.1, "zoomed in to the path");
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let canvas = Rect::from_min_max(pos2(0.0, 0.0), pos2(1200.0, 800.0));
+        for id in app.relationship_highlight().unwrap().people {
+            let r = app.layout.rect(id).unwrap();
+            let on_screen = app.camera.rect_to_screen(canvas, r);
+            assert!(
+                screen.expand(1.0).intersects(on_screen),
+                "{id} is in view after Fit Path"
+            );
+        }
+        // Without a path, Fit Path does nothing.
+        let camera = app.camera;
+        app.apply_relationship_action(RelationshipAction::Clear);
+        app.fit_path_requested = true;
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.camera, camera);
+        assert!(!app.fit_path_requested);
+    }
+
+    #[test]
+    fn relationship_filter_lists_matches() {
+        let (app, t, _) = relationship_app();
+        let (hits, total) = app.relationship_matches("cous");
+        assert_eq!(hits, vec![t.cousin]);
+        assert_eq!(total, 1);
+        let (hits, total) = app.relationship_matches("  ");
+        assert!(hits.is_empty());
+        assert_eq!(total, 0);
+
+        let mut d = TreeDocument::new();
+        for i in 0..(PICKER_LIMIT + 3) {
+            d.add_person(PersonData::named(format!("Smith {i}")))
+                .unwrap();
+        }
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        let (hits, total) = app.relationship_matches("smith");
+        assert_eq!(hits.len(), PICKER_LIMIT);
+        assert_eq!(total, PICKER_LIMIT + 3);
+    }
+
+    #[test]
+    fn relationship_window_renders_with_filters_and_toolbar_button() {
+        let (mut app, t, ctx) = relationship_app();
+        app.open_relationship_finder();
+        if let Some(panel) = &mut app.relationship {
+            panel.query_a = "a".into();
+            panel.query_b = "nobody-matches".into();
+        }
+        for _ in 0..2 {
+            run_frame(&mut app, &ctx, vec![]);
+        }
+        choose(&mut app, t.cousin, t.grandpa);
+        for _ in 0..2 {
+            run_frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(relationship_headline(&app).as_deref(), Some("Grandparent"));
+        let panel = app.relationship.as_ref().unwrap();
+        assert!(panel.query_a.is_empty(), "choosing clears the filter");
+        assert!(panel.query_b.is_empty());
+        // Dark theme draws the highlight too.
+        app.set_theme(Theme::Dark);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.relationship.is_some());
+    }
+
     #[test]
     fn about_dialog_shows_the_release_version() {
         // The About dialog and GEDCOM HEAD.SOUR.VERS show APP_VERSION: the
@@ -5830,7 +8600,7 @@ mod tests {
             Some(release) => assert_eq!(lineage_core::APP_VERSION, release),
             None => {
                 assert_eq!(lineage_core::APP_VERSION, env!("CARGO_PKG_VERSION"));
-                assert_eq!(lineage_core::APP_VERSION, "0.3.5-alpha");
+                assert_eq!(lineage_core::APP_VERSION, "0.4.0-alpha");
             }
         }
         let mut app = LineageApp::new(None);
@@ -5845,5 +8615,2033 @@ mod tests {
             display_file(Path::new("/a/b/family.lineage")),
             "family.lineage"
         );
+    }
+
+    // ----- ribbon ----------------------------------------------------------
+
+    /// Presses and releases the primary button at `at`, one frame each.
+    fn click_at(app: &mut LineageApp, ctx: &egui::Context, at: Pos2) {
+        run_frame(app, ctx, vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            run_frame(
+                app,
+                ctx,
+                vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        run_frame(app, ctx, vec![egui::Event::PointerGone]);
+    }
+
+    fn tab_rect(app: &LineageApp, tab: RibbonTab) -> Rect {
+        app.ribbon_layout
+            .tabs
+            .iter()
+            .find(|(t, _)| *t == tab)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("{tab:?} tab drawn"))
+    }
+
+    fn click_tab(app: &mut LineageApp, ctx: &egui::Context, tab: RibbonTab) {
+        let at = tab_rect(app, tab).center();
+        click_at(app, ctx, at);
+    }
+
+    fn click_collapse(app: &mut LineageApp, ctx: &egui::Context) {
+        let at = app
+            .ribbon_layout
+            .collapse
+            .expect("collapse button")
+            .center();
+        click_at(app, ctx, at);
+    }
+
+    fn item_rect(app: &LineageApp, label: &str) -> Option<Rect> {
+        app.ribbon_layout
+            .items
+            .iter()
+            .find(|(l, _)| l == label)
+            .map(|(_, r)| *r)
+    }
+
+    fn group_labels(app: &LineageApp) -> Vec<&'static str> {
+        app.ribbon_layout.groups.iter().map(|(l, _)| *l).collect()
+    }
+
+    fn item_labels(app: &LineageApp) -> Vec<String> {
+        app.ribbon_layout
+            .items
+            .iter()
+            .map(|(l, _)| l.clone())
+            .collect()
+    }
+
+    #[test]
+    fn ribbon_state_switches_tabs_and_toggles_collapse() {
+        let mut r = Ribbon::default();
+        assert_eq!(r.tab, RibbonTab::Home, "Home is the default tab");
+        assert!(r.body_visible(), "starts expanded");
+        r.click_tab(RibbonTab::Data);
+        assert_eq!((r.tab, r.body_visible()), (RibbonTab::Data, true));
+        r.click_tab(RibbonTab::Data);
+        assert_eq!((r.tab, r.body_visible()), (RibbonTab::Data, false));
+        r.click_tab(RibbonTab::Data);
+        assert!(r.body_visible(), "active tab again expands");
+        r.toggle_collapsed();
+        assert!(!r.body_visible());
+        r.click_tab(RibbonTab::View);
+        assert_eq!(
+            (r.tab, r.body_visible()),
+            (RibbonTab::View, true),
+            "another tab expands a collapsed ribbon"
+        );
+        r.toggle_collapsed();
+        r.toggle_collapsed();
+        assert!(r.body_visible());
+    }
+
+    /// Expected ribbon groups of one tab: (group label, button labels).
+    type TabSpec = (
+        RibbonTab,
+        &'static [(&'static str, &'static [&'static str])],
+    );
+
+    #[test]
+    fn ribbon_tabs_hold_the_specified_groups() {
+        let spec: [TabSpec; 4] = [
+            (
+                RibbonTab::Home,
+                &[
+                    ("File", &["New", "Open…", "Save", "Save As…"]),
+                    ("Edit", &["Undo", "Redo", "+ Person"]),
+                    ("Navigate", &["Fit All", "−", "100%", "+"]),
+                ],
+            ),
+            (
+                RibbonTab::Explore,
+                &[
+                    ("Analyze", &["Find Relationship…", "Find Duplicates…"]),
+                    (
+                        "Focus",
+                        &[
+                            "Whole Tree",
+                            "Ancestors",
+                            "Descendants",
+                            "Lineage",
+                            "Expand All",
+                        ],
+                    ),
+                    ("Dynasty", &["Succession", "House Filter"]),
+                    ("Overview", &["Minimap"]),
+                ],
+            ),
+            (
+                RibbonTab::Data,
+                &[
+                    ("GEDCOM", &["Import GEDCOM…", "Export GEDCOM…"]),
+                    ("Export", &["Export Image / PDF…"]),
+                ],
+            ),
+            (
+                RibbonTab::View,
+                &[
+                    ("Appearance", &["Dark Theme"]),
+                    ("Preferences", &["Settings…"]),
+                ],
+            ),
+        ];
+        assert_eq!(
+            RibbonTab::ALL.map(RibbonTab::label),
+            ["Home", "Explore", "Data", "View"]
+        );
+        for (tab, groups) in spec {
+            let got: Vec<(&str, Vec<String>)> = tab
+                .groups()
+                .iter()
+                .map(|g| {
+                    let items = g
+                        .items
+                        .iter()
+                        .map(|&i| ribbon_item_label(i, Theme::Light, 1.0))
+                        .collect();
+                    (g.label, items)
+                })
+                .collect();
+            let want: Vec<(&str, Vec<String>)> = groups
+                .iter()
+                .map(|(l, items)| (*l, items.iter().map(|s| s.to_string()).collect()))
+                .collect();
+            assert_eq!(got, want, "{tab:?}");
+        }
+        // Every plain button names a tooltip.
+        for tab in RibbonTab::ALL {
+            for g in tab.groups() {
+                for &item in g.items {
+                    if let RibbonItem::Action(a) = item {
+                        assert!(!ribbon_action_hint(a, Theme::Light).is_empty(), "{a:?}");
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            ribbon_item_label(
+                RibbonItem::Action(MenuAction::ToggleTheme),
+                Theme::Dark,
+                1.0
+            ),
+            "Light Theme"
+        );
+        assert_eq!(
+            ribbon_item_label(RibbonItem::ZoomLevel, Theme::Light, 1.5),
+            "150%"
+        );
+    }
+
+    #[test]
+    fn clicking_tabs_switches_the_ribbon_body() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(group_labels(&app), ["File", "Edit", "Navigate"]);
+        assert!(app.ribbon_layout.body.is_some());
+
+        click_tab(&mut app, &ctx, RibbonTab::Explore);
+        assert_eq!(app.ribbon.tab, RibbonTab::Explore);
+        assert_eq!(
+            group_labels(&app),
+            ["Analyze", "Focus", "Dynasty", "Overview"]
+        );
+        assert_eq!(
+            item_labels(&app),
+            [
+                "Find Relationship…",
+                "Find Duplicates…",
+                "Whole Tree",
+                "Ancestors",
+                "Descendants",
+                "Lineage",
+                "Expand All",
+                "Succession",
+                "House Filter",
+                "Minimap"
+            ]
+        );
+
+        click_tab(&mut app, &ctx, RibbonTab::Data);
+        assert_eq!(group_labels(&app), ["GEDCOM", "Export"]);
+
+        click_tab(&mut app, &ctx, RibbonTab::View);
+        assert_eq!(group_labels(&app), ["Appearance", "Preferences"]);
+        assert_eq!(item_labels(&app), ["Dark Theme", "Settings…"]);
+
+        click_tab(&mut app, &ctx, RibbonTab::Home);
+        assert_eq!(group_labels(&app), ["File", "Edit", "Navigate"]);
+        assert!(app.ribbon.body_visible());
+    }
+
+    #[test]
+    fn ribbon_groups_sit_side_by_side_with_labels_below_buttons() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        let groups = app.ribbon_layout.groups.clone();
+        for pair in groups.windows(2) {
+            assert!(
+                pair[0].1.right() < pair[1].1.left(),
+                "{} left of {}",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+        let body = app.ribbon_layout.body.unwrap();
+        let bar = tab_rect(&app, RibbonTab::Home);
+        assert!(bar.bottom() <= body.top() + 4.0, "tab bar above the body");
+        for (_, r) in &app.ribbon_layout.items {
+            assert!(body.contains_rect(*r), "buttons inside the body");
+        }
+        // The ribbon is one row of groups, far shorter than the old
+        // wrapping toolbar could grow.
+        assert!(body.height() < 80.0, "body is compact: {}", body.height());
+    }
+
+    #[test]
+    fn active_tab_and_collapse_button_toggle_the_body() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        let expanded_canvas_top = app.ribbon_layout.body.unwrap().bottom();
+
+        click_tab(&mut app, &ctx, RibbonTab::Home);
+        assert!(!app.ribbon.body_visible(), "active tab collapses");
+        assert!(app.ribbon_layout.body.is_none());
+        assert!(app.ribbon_layout.groups.is_empty());
+        assert_eq!(app.ribbon.tab, RibbonTab::Home, "tab kept");
+
+        click_tab(&mut app, &ctx, RibbonTab::Home);
+        assert!(app.ribbon.body_visible(), "active tab expands");
+
+        click_collapse(&mut app, &ctx);
+        assert!(!app.ribbon.body_visible(), "collapse button collapses");
+        assert!(app.ribbon_layout.body.is_none());
+        let bar_bottom = tab_rect(&app, RibbonTab::Home).bottom();
+        assert!(
+            bar_bottom < expanded_canvas_top,
+            "collapsed ribbon is shorter"
+        );
+
+        click_collapse(&mut app, &ctx);
+        assert!(app.ribbon.body_visible(), "expand button expands");
+        assert_eq!(group_labels(&app), ["File", "Edit", "Navigate"]);
+
+        click_collapse(&mut app, &ctx);
+        click_tab(&mut app, &ctx, RibbonTab::Explore);
+        assert!(app.ribbon.body_visible(), "another tab expands");
+        assert_eq!(
+            group_labels(&app),
+            ["Analyze", "Focus", "Dynasty", "Overview"]
+        );
+    }
+
+    #[test]
+    fn search_stays_visible_and_usable_while_collapsed() {
+        let mut d = TreeDocument::new();
+        d.add_person(PersonData::named("Ada Lovelace")).unwrap();
+        d.add_person(PersonData::named("Charles Babbage")).unwrap();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        let expanded = app.ribbon_layout.search.expect("search drawn");
+
+        app.ribbon.collapsed = true;
+        run_frame(&mut app, &ctx, vec![]);
+        let collapsed = app.ribbon_layout.search.expect("search drawn collapsed");
+        assert!(app.ribbon_layout.collapse.is_some(), "expand button drawn");
+        assert_eq!(collapsed, expanded, "search keeps its place in the tab bar");
+        let screen = ctx.content_rect();
+        assert!(screen.contains_rect(collapsed), "search on screen");
+        let last_tab = tab_rect(&app, RibbonTab::View);
+        assert!(collapsed.left() > last_tab.right(), "right of the tabs");
+
+        press(&mut app, &ctx, Key::F, Modifiers::COMMAND);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(
+            ctx.memory(|m| m.has_focus(search_id())),
+            "Cmd+F focuses search"
+        );
+        run_frame(&mut app, &ctx, vec![egui::Event::Text("babb".into())]);
+        assert_eq!(app.search, "babb");
+        assert_eq!(app.search_results.len(), 1);
+        assert_eq!(app.selected, Some(app.search_results[0]));
+        assert!(!app.ribbon.body_visible(), "searching leaves it collapsed");
+    }
+
+    #[test]
+    fn search_field_is_wide_enough_for_its_hint() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        let field = app.ribbon_layout.search.unwrap();
+        let style = ctx.global_style();
+        let font = egui::TextStyle::Body.resolve(&style);
+        let hint = ctx.fonts_mut(|f| {
+            f.layout_no_wrap(SEARCH_HINT.into(), font, Color32::GRAY)
+                .size()
+                .x
+        });
+        let margins = style.spacing.button_padding.x * 2.0 + 8.0;
+        assert!(
+            field.width() >= hint + margins,
+            "field {} fits hint {hint}",
+            field.width()
+        );
+    }
+
+    #[test]
+    fn ribbon_text_renders_with_the_bundled_fonts() {
+        // Tab, group and button labels must not depend on platform font
+        // fallback (the collapse chevron is painted, not a glyph).
+        let ctx = egui::Context::default();
+        run_frame(&mut LineageApp::new(None), &ctx, vec![]);
+        let font = FontId::proportional(14.0);
+        let mut texts: Vec<String> = vec![SEARCH_HINT.into()];
+        for tab in RibbonTab::ALL {
+            texts.push(tab.label().into());
+            for g in tab.groups() {
+                texts.push(g.label.into());
+                for &item in g.items {
+                    for theme in [Theme::Light, Theme::Dark] {
+                        texts.push(ribbon_item_label(item, theme, 1.0));
+                    }
+                }
+            }
+        }
+        for text in texts {
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, &text)), "{text}");
+        }
+    }
+
+    #[test]
+    fn ribbon_buttons_run_their_commands() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(item_rect(&app, "Undo").is_some());
+
+        let add = item_rect(&app, "+ Person").unwrap().center();
+        click_at(&mut app, &ctx, add);
+        assert_eq!(app.doc.len(), 1, "+ Person adds someone");
+        let undo = item_rect(&app, "Undo").unwrap().center();
+        click_at(&mut app, &ctx, undo);
+        assert_eq!(app.doc.len(), 0, "Undo undoes it");
+        let redo = item_rect(&app, "Redo").unwrap().center();
+        click_at(&mut app, &ctx, redo);
+        assert_eq!(app.doc.len(), 1, "Redo redoes it");
+
+        app.camera.zoom = 2.0;
+        run_frame(&mut app, &ctx, vec![]);
+        let reset = item_rect(&app, "200%").expect("zoom shown").center();
+        click_at(&mut app, &ctx, reset);
+        assert!((app.camera.zoom - 1.0).abs() < 1e-3, "100% resets zoom");
+        let zoom_in = item_rect(&app, "+").unwrap().center();
+        click_at(&mut app, &ctx, zoom_in);
+        assert!((app.camera.zoom - KEY_ZOOM_STEP).abs() < 1e-3, "+ zooms in");
+
+        click_tab(&mut app, &ctx, RibbonTab::Explore);
+        let find = item_rect(&app, "Find Relationship…").unwrap().center();
+        click_at(&mut app, &ctx, find);
+        assert!(app.relationship.is_some(), "opens the relationship finder");
+        app.close_relationship_finder();
+
+        click_tab(&mut app, &ctx, RibbonTab::View);
+        let theme = item_rect(&app, "Dark Theme").unwrap().center();
+        click_at(&mut app, &ctx, theme);
+        assert_eq!(app.theme, Theme::Dark);
+        assert!(item_rect(&app, "Light Theme").is_some(), "label follows");
+    }
+
+    #[test]
+    fn ribbon_commands_pause_while_a_modal_is_open() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        app.add_unconnected();
+        run_frame(&mut app, &ctx, vec![]);
+        app.show_about = true;
+        assert!(app.modal_open());
+        for action in [
+            MenuAction::Undo,
+            MenuAction::ToggleTheme,
+            MenuAction::FindDuplicates,
+        ] {
+            app.ribbon_action(&ctx, action);
+        }
+        assert_eq!(app.doc.len(), 1, "undo paused");
+        assert_eq!(app.theme, Theme::Light, "theme paused");
+        assert!(app.duplicates.is_none(), "scan paused");
+        app.show_about = false;
+        app.ribbon_action(&ctx, MenuAction::Undo);
+        assert_eq!(app.doc.len(), 0);
+    }
+
+    #[test]
+    fn ribbon_is_readable_in_light_and_dark_themes() {
+        use crate::theme::contrast;
+        for theme in [Theme::Light, Theme::Dark] {
+            let p = theme.palette();
+            let name = theme.label();
+            for (bg, where_) in [(p.ribbon_body, "body"), (p.ribbon_bar, "tab bar")] {
+                assert!(
+                    contrast(p.text, bg) >= 7.0,
+                    "{name}: active tab on {where_}"
+                );
+                assert!(
+                    contrast(p.ribbon_label, bg) >= 4.5,
+                    "{name}: group labels / inactive tabs on {where_}"
+                );
+                assert!(
+                    contrast(p.ribbon_accent, bg) >= 3.0,
+                    "{name}: accent on {where_}"
+                );
+                assert!(
+                    contrast(p.ribbon_divider, bg) >= 1.2,
+                    "{name}: dividers visible on {where_}"
+                );
+                assert!(
+                    contrast(p.ribbon_divider, bg) < 3.0,
+                    "{name}: dividers stay subtle on {where_}"
+                );
+            }
+            assert_ne!(p.ribbon_bar, p.ribbon_body, "{name}: body stands out");
+
+            // egui's own button text, in this theme, on the ribbon body.
+            let mut app = LineageApp::new(None);
+            app.set_theme(theme);
+            let ctx = egui::Context::default();
+            run_frame(&mut app, &ctx, vec![]);
+            run_frame(&mut app, &ctx, vec![]);
+            let visuals = ctx.global_style().visuals.clone();
+            assert_eq!(
+                visuals.dark_mode,
+                theme == Theme::Dark,
+                "{name}: egui theme"
+            );
+            let w = &visuals.widgets;
+            for (fill, what) in [
+                (w.inactive.weak_bg_fill, "button"),
+                (w.hovered.weak_bg_fill, "hovered button"),
+            ] {
+                let text = if what == "button" {
+                    w.inactive.text_color()
+                } else {
+                    w.hovered.text_color()
+                };
+                assert!(contrast(text, fill) >= 4.5, "{name}: {what} text");
+            }
+            assert!(
+                contrast(w.inactive.text_color(), p.ribbon_body) >= 4.5,
+                "{name}: button text on ribbon body"
+            );
+            assert!(
+                contrast(w.noninteractive.text_color(), p.ribbon_bar) >= 4.5,
+                "{name}: search match count on tab bar"
+            );
+            assert!(app.ribbon_layout.body.is_some(), "{name}: ribbon drawn");
+        }
+    }
+
+    // ----- ribbon at the minimum window width -------------------------------
+
+    /// The window's minimum inner size (see `main.rs`).
+    const NARROW: egui::Vec2 = vec2(640.0, 400.0);
+
+    /// One frame at [`NARROW`], with time moving on so that smoothed
+    /// wheel scrolling settles.
+    fn narrow_frame(app: &mut LineageApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, NARROW)),
+            time: Some(ctx.input(|i| i.time) + 0.05),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame_ui(ui));
+        out.textures_delta.clear();
+    }
+
+    fn narrow_click(app: &mut LineageApp, ctx: &egui::Context, at: Pos2) {
+        narrow_frame(app, ctx, vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            narrow_frame(
+                app,
+                ctx,
+                vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        narrow_frame(app, ctx, vec![egui::Event::PointerGone]);
+    }
+
+    /// Scrolls the ribbon body sideways with the mouse wheel / trackpad
+    /// until `label` is fully inside its visible part; returns its rect.
+    fn scroll_ribbon_to(app: &mut LineageApp, ctx: &egui::Context, label: &str) -> Rect {
+        for _ in 0..200 {
+            let view = app
+                .ribbon_layout
+                .body_scroll
+                .expect("body scrolls")
+                .viewport;
+            let r = item_rect(app, label).unwrap_or_else(|| panic!("{label} drawn"));
+            // Half a point of slack for egui's pixel rounding of widget rects.
+            if view.expand(0.5).contains_rect(r) {
+                return r;
+            }
+            let dx = if r.right() > view.right() {
+                -20.0
+            } else {
+                20.0
+            };
+            let at = view.center();
+            narrow_frame(
+                app,
+                ctx,
+                vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(dx, 0.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        panic!("could not scroll {label} into view");
+    }
+
+    #[test]
+    fn ribbon_body_does_not_scroll_at_normal_width() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        let scroll = app.ribbon_layout.body_scroll.unwrap();
+        assert!(
+            scroll.content_width <= scroll.viewport.width(),
+            "Home fits in one clean row at 1200px"
+        );
+        assert_eq!(scroll.offset, 0.0);
+        for (label, r) in &app.ribbon_layout.items {
+            assert!(scroll.viewport.contains_rect(*r), "{label} visible");
+        }
+        let field = app.ribbon_layout.search.unwrap();
+        assert!(field.width() >= SEARCH_WIDTH, "full-width search normally");
+    }
+
+    #[test]
+    fn every_home_command_is_reachable_at_the_minimum_width() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        narrow_frame(&mut app, &ctx, vec![]);
+        narrow_frame(&mut app, &ctx, vec![]);
+        let scroll = app.ribbon_layout.body_scroll.unwrap();
+        let window = Rect::from_min_size(Pos2::ZERO, NARROW);
+        assert!(window.contains_rect(scroll.viewport), "body inside window");
+        assert!(
+            scroll.content_width > scroll.viewport.width(),
+            "Home overflows 640px, so the body scrolls"
+        );
+        let labels: Vec<String> = HOME_GROUPS
+            .iter()
+            .flat_map(|g| g.items.iter())
+            .map(|&i| ribbon_item_label(i, app.theme, app.camera.zoom))
+            .collect();
+        for label in labels.iter().rev().chain(labels.iter()) {
+            let r = scroll_ribbon_to(&mut app, &ctx, label);
+            assert!(
+                window.contains_rect(r),
+                "{label} reachable in the 640px window"
+            );
+        }
+        // The last command really works once scrolled to.
+        let zoom = app.camera.zoom;
+        let plus = scroll_ribbon_to(&mut app, &ctx, "+");
+        narrow_click(&mut app, &ctx, plus.center());
+        assert!(
+            (app.camera.zoom - zoom * KEY_ZOOM_STEP).abs() < 1e-3,
+            "+ clicked after scrolling"
+        );
+        // Group labels scroll with their groups and stay in order.
+        assert_eq!(group_labels(&app), ["File", "Edit", "Navigate"]);
+    }
+
+    #[test]
+    fn tab_bar_fits_the_minimum_width_with_search_results() {
+        let mut d = TreeDocument::new();
+        for i in 0..120 {
+            d.add_person(PersonData::named(format!("Smith {i}")))
+                .unwrap();
+        }
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        let ctx = egui::Context::default();
+        let window = Rect::from_min_size(Pos2::ZERO, NARROW);
+        for collapsed in [false, true] {
+            app.ribbon.collapsed = collapsed;
+            app.search = "smith".into();
+            app.refresh_search();
+            app.search_index = 98; // "99 of 120": the widest count label
+            for _ in 0..2 {
+                narrow_frame(&mut app, &ctx, vec![]);
+            }
+            let field = app.ribbon_layout.search.unwrap();
+            let collapse = app.ribbon_layout.collapse.unwrap();
+            let last_tab = tab_rect(&app, RibbonTab::View);
+            assert!(window.contains_rect(field), "search inside 640px");
+            assert!(window.contains_rect(collapse), "chevron inside 640px");
+            assert!(field.width() >= SEARCH_MIN_WIDTH, "search stays usable");
+            assert!(field.left() > last_tab.right(), "search clears the tabs");
+            assert!(field.right() < collapse.left(), "search left of chevron");
+            assert_eq!(app.search_results.len(), 120);
+
+            // Match navigation buttons are on screen and work.
+            let before = app.search_index;
+            let nav = ribbon_nav_rects(&app);
+            assert_eq!(nav.len(), 2, "prev / next drawn");
+            for r in &nav {
+                assert!(window.contains_rect(*r), "nav inside 640px");
+                assert!(r.left() >= field.right(), "nav right of search");
+                assert!(r.right() <= collapse.left(), "nav left of chevron");
+            }
+            let next = nav[0];
+            narrow_click(&mut app, &ctx, next.center());
+            assert_eq!(app.search_index, before + 1, "next match");
+            let collapse = app.ribbon_layout.collapse.unwrap();
+            narrow_click(&mut app, &ctx, collapse.center());
+            assert_eq!(app.ribbon.collapsed, !collapsed, "chevron still clicks");
+        }
+        // With no query the hint shows and the field is back to full size.
+        app.search.clear();
+        app.refresh_search();
+        for _ in 0..2 {
+            narrow_frame(&mut app, &ctx, vec![]);
+        }
+        let field = app.ribbon_layout.search.unwrap();
+        assert!(field.width() >= SEARCH_WIDTH, "hint fits at 640px");
+        assert!(window.contains_rect(field));
+    }
+
+    fn ribbon_nav_rects(app: &LineageApp) -> Vec<Rect> {
+        app.ribbon_layout.search_nav.clone()
+    }
+
+    // ----- ribbon polish: spacing, full width, icons -------------------------
+
+    /// One frame at `width` × 800, time moving on.
+    fn sized_frame(app: &mut LineageApp, ctx: &egui::Context, width: f32) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.0))),
+            time: Some(ctx.input(|i| i.time) + 0.05),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame_ui(ui));
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn group_labels_sit_clear_below_the_buttons() {
+        for width in [1200.0, NARROW.x] {
+            for tab in RibbonTab::ALL {
+                let mut app = LineageApp::new(None);
+                app.ribbon.tab = tab;
+                let ctx = egui::Context::default();
+                for _ in 0..2 {
+                    sized_frame(&mut app, &ctx, width);
+                }
+                let l = &app.ribbon_layout;
+                let body = l.body.expect("body drawn");
+                assert_eq!(l.group_labels.len(), tab.groups().len(), "{tab:?}");
+                for ((name, group), (label_name, label)) in l.groups.iter().zip(&l.group_labels) {
+                    assert_eq!(name, label_name);
+                    let buttons: Vec<Rect> = l
+                        .items
+                        .iter()
+                        .map(|(_, r)| *r)
+                        .filter(|r| group.x_range().contains(r.center().x))
+                        .collect();
+                    assert!(!buttons.is_empty(), "{tab:?}/{name} has buttons");
+                    let lowest = buttons.iter().map(|r| r.bottom()).fold(f32::MIN, f32::max);
+                    assert!(
+                        label.top() - lowest >= 6.0,
+                        "{tab:?}/{name} at {width}: gap {} under the buttons",
+                        label.top() - lowest
+                    );
+                    assert!(
+                        (label.center().x - group.center().x).abs() <= 1.0,
+                        "{tab:?}/{name}: caption centred under its group"
+                    );
+                    assert!(label.bottom() <= body.bottom(), "{name}: caption in body");
+                    for b in &buttons {
+                        assert!(b.top() >= body.top(), "{name}: buttons in body");
+                    }
+                }
+                // Clean vertical dividers between neighbouring groups,
+                // running the height of buttons and captions.
+                assert_eq!(l.dividers.len(), l.groups.len().saturating_sub(1));
+                for (d, pair) in l.dividers.iter().zip(l.groups.windows(2)) {
+                    assert!(pair[0].1.right() <= d.left() + 0.5, "divider after group");
+                    assert!(d.right() <= pair[1].1.left() + 0.5, "divider before group");
+                    let label_bottom = l
+                        .group_labels
+                        .iter()
+                        .map(|(_, r)| r.bottom())
+                        .fold(f32::MIN, f32::max);
+                    assert!(d.bottom() >= label_bottom, "divider spans the captions");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ribbon_groups_fill_the_top_bar_at_normal_width() {
+        for theme in [Theme::Light, Theme::Dark] {
+            for tab in RibbonTab::ALL {
+                let mut app = LineageApp::new(None);
+                app.set_theme(theme);
+                app.ribbon.tab = tab;
+                let ctx = egui::Context::default();
+                for _ in 0..2 {
+                    sized_frame(&mut app, &ctx, 1200.0);
+                }
+                let l = &app.ribbon_layout;
+                let view = l.body_scroll.expect("body drawn").viewport;
+                assert!(view.width() > 1150.0, "viewport spans the window");
+                let first = l.groups.first().unwrap().1;
+                let last = l.groups.last().unwrap().1;
+                assert!(
+                    (first.left() - view.left()).abs() <= 1.0,
+                    "{tab:?}: groups start at the left edge"
+                );
+                assert!(
+                    (view.right() - last.right()).abs() <= 1.5,
+                    "{tab:?}: groups reach the right edge ({} vs {})",
+                    last.right(),
+                    view.right()
+                );
+                // Groups are butted against their dividers: no empty bar.
+                let covered: f32 = l.groups.iter().map(|(_, r)| r.width()).sum::<f32>()
+                    + l.dividers.iter().map(|r| r.width()).sum::<f32>();
+                assert!(
+                    covered >= view.width() - 1.5,
+                    "{tab:?}: groups cover {covered} of {}",
+                    view.width()
+                );
+                let scroll = l.body_scroll.unwrap();
+                assert!(
+                    scroll.content_width <= view.width(),
+                    "{tab:?}: no scrolling"
+                );
+                for (label, r) in &l.items {
+                    assert!(view.contains_rect(*r), "{tab:?}: {label} visible");
+                }
+                // Each group's controls sit centred in their wider group.
+                for (name, g) in &l.groups {
+                    let items: Vec<Rect> = l
+                        .items
+                        .iter()
+                        .map(|(_, r)| *r)
+                        .filter(|r| g.x_range().contains(r.center().x))
+                        .collect();
+                    let left = items.iter().map(|r| r.left()).fold(f32::MAX, f32::min);
+                    let right = items.iter().map(|r| r.right()).fold(f32::MIN, f32::max);
+                    assert!(
+                        ((left + right) / 2.0 - g.center().x).abs() <= 1.0,
+                        "{tab:?}/{name}: controls centred"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ribbon_uses_office_style_button_sizes() {
+        let sizes: Vec<(String, ItemSize)> = HOME_GROUPS
+            .iter()
+            .flat_map(|g| g.items.iter())
+            .map(|&i| (ribbon_item_label(i, Theme::Light, 1.0), item_size(i)))
+            .collect();
+        let size_of = |l: &str| sizes.iter().find(|(s, _)| s == l).unwrap().1;
+        for l in ["New", "Open…", "+ Person", "Fit All"] {
+            assert_eq!(size_of(l), ItemSize::Large, "{l}");
+        }
+        for l in ["Save", "Save As…", "Undo", "Redo"] {
+            assert_eq!(size_of(l), ItemSize::Small, "{l}");
+        }
+        for l in ["−", "100%", "+"] {
+            assert_eq!(size_of(l), ItemSize::Compact, "{l}");
+        }
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        let r = |l: &str| item_rect(&app, l).unwrap();
+        // Tall buttons are taller than stacked ones; pairs stack.
+        assert!(r("New").height() > 2.0 * r("Save").height());
+        assert!(
+            r("Save").bottom() <= r("Save As…").top(),
+            "Save above Save As"
+        );
+        assert!((r("Save").left() - r("Save As…").left()).abs() < 0.5);
+        assert!(r("Undo").bottom() <= r("Redo").top(), "Undo above Redo");
+        // Zoom controls form one row.
+        assert!((r("−").center().y - r("+").center().y).abs() < 0.5);
+        assert!(r("−").right() <= r("100%").left() + 0.5);
+        assert!(r("100%").right() <= r("+").left() + 0.5);
+    }
+
+    #[test]
+    fn keyboard_focused_ribbon_button_shows_a_focus_ring() {
+        for theme in [Theme::Light, Theme::Dark] {
+            let mut app = LineageApp::new(None);
+            app.set_theme(theme);
+            let ctx = egui::Context::default();
+            run_frame(&mut app, &ctx, vec![]);
+            // Tab through the window until a ribbon button has focus.
+            let mut shapes = Vec::new();
+            for _ in 0..60 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
+                    events: vec![
+                        egui::Event::PointerGone,
+                        egui::Event::Key {
+                            key: Key::Tab,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| app.frame_ui(ui));
+                out.textures_delta.clear();
+                if app.ribbon_layout.focused.is_some() {
+                    // Repaint once more: focus moves after this frame drew.
+                    let input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(input, |ui| app.frame_ui(ui));
+                    out.textures_delta.clear();
+                    shapes = out.shapes;
+                    break;
+                }
+            }
+            let (label, rect) = app
+                .ribbon_layout
+                .focused
+                .clone()
+                .expect("Tab reaches a ribbon button");
+            assert!(
+                ctx.input(|i| i.pointer.hover_pos()).is_none(),
+                "{label}: focused without hovering"
+            );
+            let ring = ribbon_focus_stroke(theme.palette());
+            let painted = shapes.iter().any(|c| match &c.shape {
+                egui::Shape::Rect(r) => {
+                    r.stroke == ring
+                        && r.rect.expand(0.5).contains_rect(rect)
+                        && rect.expand(0.5).contains_rect(r.rect)
+                }
+                _ => false,
+            });
+            assert!(painted, "{}: focus ring around {label}", theme.label());
+            assert!(
+                crate::theme::contrast(ring.color, theme.palette().ribbon_body) >= 3.0,
+                "{}: focus ring visible on the ribbon",
+                theme.label()
+            );
+
+            // Unfocused buttons get no ring.
+            ctx.memory_mut(|m| m.stop_text_input());
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.frame_ui(ui));
+            out.textures_delta.clear();
+            assert!(app.ribbon_layout.focused.is_none());
+            let rings = out
+                .shapes
+                .iter()
+                .filter(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.stroke == ring))
+                .count();
+            assert_eq!(rings, 0, "{}: no ring without focus", theme.label());
+        }
+    }
+
+    #[test]
+    fn every_ribbon_button_has_its_own_icon() {
+        for theme in [Theme::Light, Theme::Dark] {
+            let mut seen = Vec::new();
+            for tab in RibbonTab::ALL {
+                for g in tab.groups() {
+                    for &item in g.items {
+                        let icon = ribbon_item_icon(item, theme);
+                        assert!(!seen.contains(&icon), "{item:?} shares {icon:?}");
+                        seen.push(icon);
+                    }
+                }
+            }
+        }
+        let toggle = RibbonItem::Action(MenuAction::ToggleTheme);
+        assert_eq!(
+            ribbon_item_icon(toggle, Theme::Light),
+            RibbonIcon::DarkTheme
+        );
+        assert_eq!(
+            ribbon_item_icon(toggle, Theme::Dark),
+            RibbonIcon::LightTheme
+        );
+    }
+
+    #[test]
+    fn ribbon_icons_and_labels_are_readable_in_light_and_dark() {
+        use crate::theme::contrast;
+        for theme in [Theme::Light, Theme::Dark] {
+            let p = theme.palette();
+            let name = theme.label();
+            let mut app = LineageApp::new(None);
+            app.set_theme(theme);
+            let ctx = egui::Context::default();
+            run_frame(&mut app, &ctx, vec![]);
+            run_frame(&mut app, &ctx, vec![]);
+            let w = ctx.global_style().visuals.widgets.clone();
+            let icons = ribbon_icon_colors(p);
+            for (bg, where_) in [
+                (p.ribbon_body, "body"),
+                (w.hovered.weak_bg_fill, "hovered button"),
+            ] {
+                assert!(contrast(p.text, bg) >= 4.5, "{name}: label on {where_}");
+                // Non-text graphics need 3:1 (WCAG 1.4.11).
+                for (c, what) in [
+                    (icons.ink, "icon outline"),
+                    (icons.accent, "icon accent"),
+                    (icons.accent2, "icon highlight"),
+                ] {
+                    assert!(contrast(c, bg) >= 3.0, "{name}: {what} on {where_}");
+                }
+            }
+            assert!(
+                contrast(p.ribbon_label, p.ribbon_body) >= 4.5,
+                "{name}: group captions"
+            );
+        }
+    }
+
+    // ----- branch focus, collapse and minimap -------------------------------
+
+    /// ```text
+    /// gpa ─ gma
+    ///    │
+    /// dad ─ mom
+    ///    │
+    /// me ─ spouse    sib
+    ///    │
+    ///   kid
+    /// ```
+    struct FamilyIds {
+        gpa: PersonId,
+        gma: PersonId,
+        dad: PersonId,
+        mom: PersonId,
+        me: PersonId,
+        spouse: PersonId,
+        sib: PersonId,
+        kid: PersonId,
+    }
+
+    fn family_app() -> (LineageApp, FamilyIds) {
+        let mut d = TreeDocument::new();
+        let mut add = |n: &str| d.add_person(PersonData::named(n)).unwrap();
+        let ids = FamilyIds {
+            gpa: add("Grandpa"),
+            gma: add("Grandma"),
+            dad: add("Dad"),
+            mom: add("Mom"),
+            me: add("Me"),
+            spouse: add("Spouse"),
+            sib: add("Sib"),
+            kid: add("Kid"),
+        };
+        d.link_partners(ids.gpa, ids.gma).unwrap();
+        d.link_parent(ids.gpa, ids.dad).unwrap();
+        d.link_parent(ids.gma, ids.dad).unwrap();
+        d.link_partners(ids.dad, ids.mom).unwrap();
+        for c in [ids.me, ids.sib] {
+            d.link_parent(ids.dad, c).unwrap();
+            d.link_parent(ids.mom, c).unwrap();
+        }
+        d.link_partners(ids.me, ids.spouse).unwrap();
+        d.link_parent(ids.me, ids.kid).unwrap();
+        d.link_parent(ids.spouse, ids.kid).unwrap();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        (app, ids)
+    }
+
+    fn shown(app: &LineageApp) -> BTreeSet<PersonId> {
+        app.layout.nodes.keys().copied().collect()
+    }
+
+    fn ids(list: &[PersonId]) -> BTreeSet<PersonId> {
+        list.iter().copied().collect()
+    }
+
+    fn click_item(app: &mut LineageApp, ctx: &egui::Context, label: &str) {
+        let at = item_rect(app, label)
+            .unwrap_or_else(|| panic!("{label} drawn"))
+            .center();
+        click_at(app, ctx, at);
+    }
+
+    fn badge_of(app: &LineageApp, id: PersonId) -> Option<Rect> {
+        app.canvas_layout
+            .badges
+            .iter()
+            .find(|(b, _)| *b == id)
+            .map(|(_, r)| *r)
+    }
+
+    #[test]
+    fn focus_buttons_filter_the_canvas_without_touching_the_tree() {
+        let (mut app, f) = family_app();
+        let ctx = egui::Context::default();
+        app.ribbon.tab = RibbonTab::Explore;
+        run_frame(&mut app, &ctx, vec![]);
+        let before = app.doc.clone();
+        let everyone: BTreeSet<PersonId> = app.doc.person_ids().collect();
+        assert_eq!(shown(&app), everyone);
+
+        // Without a selection only "Whole Tree" works.
+        click_item(&mut app, &ctx, "Ancestors");
+        assert_eq!(app.focus, BranchFocus::All, "disabled without a selection");
+
+        app.selected = Some(f.me);
+        run_frame(&mut app, &ctx, vec![]);
+        click_item(&mut app, &ctx, "Ancestors");
+        assert_eq!(app.focus, BranchFocus::Ancestors(f.me));
+        assert_eq!(shown(&app), ids(&[f.me, f.dad, f.mom, f.gpa, f.gma]));
+        assert_eq!(app.status, "Showing ancestors of Me");
+
+        click_item(&mut app, &ctx, "Descendants");
+        assert_eq!(shown(&app), ids(&[f.me, f.spouse, f.kid]));
+
+        click_item(&mut app, &ctx, "Lineage");
+        assert_eq!(
+            shown(&app),
+            ids(&[f.gpa, f.gma, f.dad, f.mom, f.me, f.spouse, f.kid])
+        );
+        assert!(!shown(&app).contains(&f.sib));
+
+        click_item(&mut app, &ctx, "Whole Tree");
+        assert_eq!(app.focus, BranchFocus::All);
+        assert_eq!(shown(&app), everyone);
+
+        assert_eq!(app.doc, before, "focus never edits the tree");
+        assert!(!app.history.can_undo(), "and records no undo step");
+        assert!(!app.is_modified());
+    }
+
+    #[test]
+    fn focus_banner_names_the_view_and_shows_all_again() {
+        let (mut app, f) = family_app();
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.canvas_layout.show_all.is_none(), "no banner unfiltered");
+        app.set_focus(BranchFocus::Descendants(f.me));
+        app.collapsed.insert(f.dad);
+        run_frame(&mut app, &ctx, vec![]);
+        let button = app.canvas_layout.show_all.expect("banner while focused");
+        click_at(&mut app, &ctx, button.center());
+        assert_eq!(app.focus, BranchFocus::All);
+        assert!(app.collapsed.is_empty());
+        assert_eq!(shown(&app).len(), app.doc.len());
+        assert!(app.canvas_layout.show_all.is_none());
+    }
+
+    #[test]
+    fn card_badge_collapses_and_expands_descendants() {
+        let (mut app, f) = family_app();
+        let ctx = egui::Context::default();
+        app.show_minimap = false;
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(
+            badge_of(&app, f.dad).is_none(),
+            "badge only on hover / selection"
+        );
+        app.selected = Some(f.dad);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(badge_of(&app, f.sib).is_none(), "no badge without children");
+        let before = app.doc.clone();
+
+        let badge = badge_of(&app, f.dad).expect("selected parent shows a badge");
+        let card = app.camera.rect_to_screen(
+            app.canvas_layout.canvas.unwrap(),
+            app.layout.rect(f.dad).unwrap(),
+        );
+        assert!(
+            (badge.center() - card.center_bottom()).length() < 0.5,
+            "on the card edge"
+        );
+        click_at(&mut app, &ctx, badge.center());
+        assert!(app.collapsed.contains(&f.dad));
+        assert_eq!(
+            app.selected,
+            Some(f.dad),
+            "a badge click is not a selection"
+        );
+        assert_eq!(shown(&app), ids(&[f.gpa, f.gma, f.dad, f.mom]));
+        assert_eq!(app.view.hidden_descendants_of(f.dad), 3, "me, sib, kid");
+        assert_eq!(app.badge_label(f.dad), "+3");
+        assert!(app
+            .status
+            .starts_with("Collapsed Dad (3 descendants hidden)"));
+
+        // The "+3" badge stays without selection, and expands again.
+        app.selected = None;
+        run_frame(&mut app, &ctx, vec![]);
+        let badge = badge_of(&app, f.dad).expect("collapsed badge always shows");
+        click_at(&mut app, &ctx, badge.center());
+        assert!(app.collapsed.is_empty());
+        assert_eq!(shown(&app).len(), app.doc.len());
+
+        assert_eq!(app.doc, before, "collapse never edits the tree");
+        assert!(!app.history.can_undo());
+        assert!(!app.is_modified());
+    }
+
+    #[test]
+    fn expand_all_and_inspector_toggle_share_the_collapsed_set() {
+        let (mut app, f) = family_app();
+        let ctx = egui::Context::default();
+        app.ribbon.tab = RibbonTab::Explore;
+        run_frame(&mut app, &ctx, vec![]);
+        // Expand All is disabled with nothing collapsed.
+        click_item(&mut app, &ctx, "Expand All");
+        assert!(app.status != "Expanded every branch");
+
+        app.toggle_collapsed(f.me);
+        app.toggle_collapsed(f.gpa);
+        app.toggle_collapsed(f.sib); // no children: ignored
+        assert_eq!(app.collapsed, ids(&[f.me, f.gpa]));
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(shown(&app), ids(&[f.gpa, f.gma]));
+        click_item(&mut app, &ctx, "Expand All");
+        assert!(app.collapsed.is_empty());
+        assert_eq!(app.status, "Expanded every branch");
+        assert_eq!(shown(&app).len(), app.doc.len());
+        assert!(!app.history.can_undo());
+    }
+
+    #[test]
+    fn deleting_the_focused_person_falls_back_to_the_whole_tree() {
+        let (mut app, f) = family_app();
+        let ctx = egui::Context::default();
+        app.set_focus(BranchFocus::Descendants(f.me));
+        app.collapsed.insert(f.kid);
+        app.collapsed.insert(f.me);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(shown(&app), ids(&[f.me, f.spouse]));
+
+        app.delete(f.me);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.focus, BranchFocus::All, "anchor gone");
+        assert!(!app.collapsed.contains(&f.me), "deleted ids pruned");
+        assert_eq!(
+            app.status,
+            "The focused person is gone; showing the whole tree"
+        );
+        assert_eq!(shown(&app).len(), app.doc.len());
+
+        // Undo brings the person back; the view stays usable.
+        app.undo();
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.doc.contains(f.me));
+        assert_eq!(app.focus, BranchFocus::All);
+        assert!(shown(&app).contains(&f.me));
+    }
+
+    #[test]
+    fn new_open_and_import_reset_focus_and_collapse() {
+        let (mut app, f) = family_app();
+        let ctx = egui::Context::default();
+        let reset = |app: &mut LineageApp| {
+            app.set_focus(BranchFocus::Lineage(f.me));
+            app.collapsed.insert(f.dad);
+            app.show_minimap = true;
+        };
+        reset(&mut app);
+        app.new_document();
+        assert_eq!(app.focus, BranchFocus::All);
+        assert!(app.collapsed.is_empty());
+
+        let (mut app, f) = family_app();
+        let path = temp_path("focus-open");
+        app.save_to(&path);
+        reset(&mut app);
+        app.open_path(&path);
+        assert_eq!(app.focus, BranchFocus::All);
+        assert!(app.collapsed.is_empty());
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(shown(&app).len(), app.doc.len());
+        let _ = std::fs::remove_file(&path);
+
+        reset(&mut app);
+        let ged = write_ged(
+            "focus-reset",
+            "0 HEAD\n1 GEDC\n2 VERS 5.5.1\n0 @I1@ INDI\n1 NAME Ann /Lee/\n0 TRLR\n",
+        );
+        app.import_path(&ged);
+        assert_eq!(app.doc.len(), 1);
+        assert_eq!(app.focus, BranchFocus::All);
+        assert!(app.collapsed.is_empty());
+        let _ = std::fs::remove_file(&ged);
+        let _ = f;
+    }
+
+    #[test]
+    fn search_and_new_people_reveal_hidden_branches() {
+        let (mut app, f) = family_app();
+        let ctx = egui::Context::default();
+        app.toggle_collapsed(f.dad);
+        app.toggle_collapsed(f.spouse);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(!shown(&app).contains(&f.kid));
+        app.search = "kid".into();
+        app.refresh_search();
+        app.goto_result(0);
+        assert_eq!(app.selected, Some(f.kid));
+        assert!(app.view.is_visible(f.kid), "search result revealed");
+        assert!(
+            app.collapsed.is_empty(),
+            "both collapsed ancestors expanded"
+        );
+
+        app.set_focus(BranchFocus::Ancestors(f.me));
+        app.jump_to(f.sib);
+        assert_eq!(app.focus, BranchFocus::All, "out-of-focus target");
+        assert!(app.view.is_visible(f.sib));
+
+        // A child added under a collapsed person shows up selected.
+        app.toggle_collapsed(f.me);
+        let r = app.mutate(|d| d.add_child(f.me, PersonData::named("New kid")));
+        app.apply_add(r);
+        let new = app.selected.unwrap();
+        assert!(app.view.is_visible(new));
+        assert!(!app.collapsed.contains(&f.me));
+    }
+
+    #[test]
+    fn minimap_toggles_and_hides_on_empty_trees() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.show_minimap, "on by default");
+        assert!(
+            app.canvas_layout.minimap.is_none(),
+            "hidden on an empty tree"
+        );
+
+        let (mut app, _) = family_app();
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        let map = app.canvas_layout.minimap.expect("minimap with a tree");
+        let canvas = app.canvas_layout.canvas.unwrap();
+        assert!(canvas.contains_rect(map));
+        assert!(
+            (canvas.right() - map.right() - MINIMAP_MARGIN).abs() < 0.5
+                && (canvas.bottom() - map.bottom() - MINIMAP_MARGIN).abs() < 0.5,
+            "bottom-right corner"
+        );
+        let view = app.canvas_layout.minimap_view.unwrap();
+        assert!(map.contains_rect(view), "viewport box inside the map");
+
+        dispatch_frame(&mut app, &ctx, MenuAction::ToggleMinimap);
+        assert!(!app.show_minimap);
+        assert!(app.canvas_layout.minimap.is_none());
+        app.ribbon.tab = RibbonTab::Explore;
+        run_frame(&mut app, &ctx, vec![]);
+        click_item(&mut app, &ctx, "Minimap");
+        assert!(app.show_minimap, "ribbon button toggles it back");
+        assert!(app.canvas_layout.minimap.is_some());
+
+        // Zooming in shrinks the viewport box.
+        let before = app.canvas_layout.minimap_view.unwrap();
+        app.request_zoom(3.0);
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        let after = app.canvas_layout.minimap_view.unwrap();
+        assert!(
+            after.width() < before.width() * 0.6,
+            "{before:?} → {after:?}"
+        );
+    }
+
+    #[test]
+    fn minimap_click_glides_the_camera_there() {
+        let (mut app, _) = family_app();
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        app.request_zoom(4.0);
+        run_frame(&mut app, &ctx, vec![]);
+        let map = app.canvas_layout.minimap.unwrap();
+        let target_at = map.left_top() + vec2(30.0, 40.0);
+        let want = MinimapTransform::new(map, app.layout.bounds).to_world(target_at);
+        let start = app.camera.center;
+        let zoom = app.camera.zoom;
+
+        click_at(&mut app, &ctx, target_at);
+        assert_eq!(app.selected, None, "the canvas under it is not clicked");
+        assert_eq!(app.camera.zoom, zoom, "panning keeps the zoom");
+        let moved = app.camera.center;
+        assert!(
+            app.pan_target.is_some() && moved != want,
+            "glides rather than jumping"
+        );
+        assert!(
+            (moved - want).length() < (start - want).length(),
+            "on its way"
+        );
+        for _ in 0..120 {
+            run_frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.pan_target.is_none(), "glide finishes");
+        assert!(
+            (app.camera.center - want).length() < 1e-3,
+            "{:?}",
+            app.camera.center
+        );
+    }
+
+    #[test]
+    fn minimap_drag_pans_the_camera_along() {
+        let (mut app, _) = family_app();
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        let map = app.canvas_layout.minimap.unwrap();
+        let xf = MinimapTransform::new(map, app.layout.bounds);
+        let from = map.center() - vec2(40.0, 10.0);
+        let to = map.center() + vec2(40.0, 10.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        run_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(from)]);
+        run_frame(&mut app, &ctx, vec![button(from, true)]);
+        let mut seen = Vec::new();
+        for i in 1..=8 {
+            let at = from + (to - from) * (i as f32 / 8.0);
+            run_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+            seen.push(app.camera.center);
+            if i > 2 {
+                assert!(
+                    (app.camera.center - xf.to_world(at)).length() < 1e-3,
+                    "follows the pointer at step {i}"
+                );
+            }
+        }
+        run_frame(&mut app, &ctx, vec![button(to, false)]);
+        run_frame(&mut app, &ctx, vec![egui::Event::PointerGone]);
+        assert!((app.camera.center - xf.to_world(to)).length() < 1e-3);
+        assert!(seen.windows(2).all(|w| w[1].x >= w[0].x), "moves steadily");
+        assert!(app.pan_target.is_none());
+    }
+
+    #[test]
+    fn minimap_geometry_round_trips_and_needs_room() {
+        let map = Rect::from_min_size(pos2(500.0, 400.0), MINIMAP_SIZE);
+        let bounds = lineage_core::Rect::new(-100.0, 50.0, 4000.0, 600.0);
+        let xf = MinimapTransform::new(map, bounds);
+        let inner = map.shrink(MINIMAP_PAD).expand(0.01);
+        let whole = xf.rect_to_map(bounds);
+        assert!(inner.contains_rect(whole), "{whole:?} fits");
+        assert!((whole.center() - inner.center()).length() < 0.01, "centred");
+        let w = pos2(1234.0, 321.0);
+        assert!((xf.to_world(xf.to_map(w)) - w).length() < 1e-2);
+        assert!(minimap_rect(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 600.0))).is_none());
+        assert!(minimap_rect(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))).is_some());
+    }
+
+    #[test]
+    fn explore_commands_are_reachable_at_the_minimum_width() {
+        let (mut app, f) = family_app();
+        let ctx = egui::Context::default();
+        app.selected = Some(f.me);
+        app.ribbon.tab = RibbonTab::Explore;
+        narrow_frame(&mut app, &ctx, vec![]);
+        narrow_frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            group_labels(&app),
+            ["Analyze", "Focus", "Dynasty", "Overview"]
+        );
+        let window = Rect::from_min_size(Pos2::ZERO, NARROW);
+        let labels: Vec<String> = EXPLORE_GROUPS
+            .iter()
+            .flat_map(|g| g.items.iter())
+            .map(|&i| ribbon_item_label(i, app.theme, app.camera.zoom))
+            .collect();
+        for label in labels.iter().rev().chain(labels.iter()) {
+            let r = scroll_ribbon_to(&mut app, &ctx, label);
+            assert!(window.contains_rect(r), "{label} reachable at 640px");
+        }
+        // Groups keep their order and labels sit below their buttons.
+        let groups = app.ribbon_layout.groups.clone();
+        for pair in groups.windows(2) {
+            assert!(pair[0].1.right() <= pair[1].1.left() + 0.5);
+        }
+        let r = scroll_ribbon_to(&mut app, &ctx, "Lineage");
+        narrow_click(&mut app, &ctx, r.center());
+        assert_eq!(
+            app.focus,
+            BranchFocus::Lineage(f.me),
+            "works once scrolled to"
+        );
+        let r = scroll_ribbon_to(&mut app, &ctx, "Minimap");
+        let on = app.show_minimap;
+        narrow_click(&mut app, &ctx, r.center());
+        assert_eq!(app.show_minimap, !on);
+    }
+
+    #[test]
+    fn explore_uses_office_style_sizes_for_focus_controls() {
+        assert_eq!(
+            item_size(RibbonItem::Focus(FocusMode::All)),
+            ItemSize::Large
+        );
+        for item in [
+            RibbonItem::Focus(FocusMode::Ancestors),
+            RibbonItem::Focus(FocusMode::Descendants),
+            RibbonItem::Focus(FocusMode::Lineage),
+            RibbonItem::ExpandAll,
+        ] {
+            assert_eq!(item_size(item), ItemSize::Small, "{item:?}");
+        }
+        assert_eq!(
+            item_size(RibbonItem::Action(MenuAction::ToggleMinimap)),
+            ItemSize::Large
+        );
+        assert_eq!(
+            FocusMode::of(BranchFocus::Lineage(PersonId(1))),
+            FocusMode::Lineage
+        );
+        for mode in [
+            FocusMode::All,
+            FocusMode::Ancestors,
+            FocusMode::Descendants,
+            FocusMode::Lineage,
+        ] {
+            assert_eq!(FocusMode::of(mode.around(PersonId(4))), mode);
+            assert!(!mode.hint().is_empty());
+        }
+    }
+
+    #[test]
+    fn focus_badges_and_minimap_are_readable_in_light_and_dark() {
+        use crate::theme::contrast;
+        for theme in [Theme::Light, Theme::Dark] {
+            let p = theme.palette();
+            let name = theme.label();
+            // An "on" ribbon toggle: label and icons on its fill.
+            let icons = ribbon_icon_colors(p);
+            assert!(
+                contrast(p.text, p.card_selected) >= 4.5,
+                "{name}: active label"
+            );
+            for (c, what) in [
+                (icons.ink, "ink"),
+                (icons.accent, "accent"),
+                (icons.accent2, "highlight"),
+            ] {
+                assert!(contrast(c, p.card_selected) >= 3.0, "{name}: active {what}");
+            }
+            assert!(
+                contrast(p.selection_stroke, p.ribbon_body) >= 3.0,
+                "{name}: active outline"
+            );
+            // Badges, collapsed and expanded, hovered or not.
+            for collapsed in [false, true] {
+                for hovered in [false, true] {
+                    let (fill, text, stroke) = badge_colors(p, collapsed, hovered);
+                    assert!(
+                        contrast(text, fill) >= 4.5,
+                        "{name}: badge text (collapsed {collapsed}, hovered {hovered})"
+                    );
+                    let edge = if stroke.is_empty() {
+                        fill
+                    } else {
+                        stroke.color
+                    };
+                    assert!(
+                        contrast(edge, p.card_fill) >= 3.0 || contrast(edge, p.canvas_bg) >= 3.0,
+                        "{name}: badge stands out"
+                    );
+                }
+            }
+            // Minimap cards, selection, path and viewport on its background.
+            for (c, what) in [
+                (p.connector, "cards"),
+                (p.selection_stroke, "selection"),
+                (p.path_highlight, "path"),
+                (p.ribbon_accent, "viewport"),
+            ] {
+                assert!(contrast(c, p.ribbon_body) >= 3.0, "{name}: minimap {what}");
+            }
+            assert!(
+                contrast(p.text, p.ribbon_body) >= 4.5,
+                "{name}: banner text"
+            );
+        }
+    }
+
+    // ----- houses, titles and succession ----------------------------------
+
+    /// King → Prince → Grandson (ruler) of house Wessex; the prince's
+    /// wife married in from Mercia; a Mercian ruler with no heirs; a
+    /// commoner with no house.
+    struct Dynasty {
+        king: PersonId,
+        prince: PersonId,
+        wife: PersonId,
+        grandson: PersonId,
+        offa: PersonId,
+        commoner: PersonId,
+    }
+
+    fn royal(name: &str, house: &str, ruler: bool) -> PersonData {
+        PersonData {
+            name: name.into(),
+            house: house.into(),
+            is_ruler: ruler,
+            ..PersonData::default()
+        }
+    }
+
+    fn dynasty_app() -> (LineageApp, Dynasty) {
+        let mut d = TreeDocument::new();
+        let king = d.add_person(royal("Alfred", "Wessex", true)).unwrap();
+        let prince = d.add_child(king, royal("Edward", "Wessex", false)).unwrap();
+        let wife = d
+            .add_partner(prince, royal("Ælfflæd", "Mercia", false))
+            .unwrap();
+        let grandson = d
+            .add_child_with(prince, Some(wife), royal("Æthelstan", "Wessex", true))
+            .unwrap();
+        let offa = d.add_person(royal("Offa", "Mercia", true)).unwrap();
+        let commoner = d.add_person(PersonData::named("Commoner")).unwrap();
+        d.person_data_mut(king).unwrap().title = "King of Wessex".into();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        (
+            app,
+            Dynasty {
+                king,
+                prince,
+                wife,
+                grandson,
+                offa,
+                commoner,
+            },
+        )
+    }
+
+    fn data_of(app: &LineageApp, id: PersonId) -> PersonData {
+        app.doc.person(id).unwrap().data.clone()
+    }
+
+    #[test]
+    fn house_and_title_fields_coalesce_and_undo_redo() {
+        let (mut app, a) = app_with_person();
+        let start = app.history.undo_len();
+        type_into(&mut app, a, TextField::House, "Wessex");
+        assert_eq!(app.history.undo_len(), start + 1, "one step per session");
+        type_into(&mut app, a, TextField::Title, "the Great");
+        assert_eq!(app.history.undo_len(), start + 2, "new field, new step");
+        app.end_text_edit();
+        let p = data_of(&app, a);
+        assert_eq!(
+            (p.house.as_str(), p.title.as_str()),
+            ("Wessex", "the Great")
+        );
+        assert_eq!(
+            app.doc.search_people("wessex"),
+            vec![a],
+            "search matches house"
+        );
+        app.undo();
+        assert_eq!(data_of(&app, a).title, "");
+        assert_eq!(data_of(&app, a).house, "Wessex");
+        app.undo();
+        assert_eq!(data_of(&app, a).house, "");
+        app.redo();
+        app.redo();
+        assert_eq!(data_of(&app, a).title, "the Great");
+    }
+
+    #[test]
+    fn ruler_checkbox_is_its_own_undo_step() {
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        let start = app.history.undo_len();
+        let rect = app.ruler_checkbox.expect("inspector shows the ruler box");
+        click_at(&mut app, &ctx, rect.center());
+        assert!(data_of(&app, a).is_ruler, "clicking ticks the box");
+        assert_eq!(app.history.undo_len(), start + 1);
+        app.undo();
+        assert!(!data_of(&app, a).is_ruler);
+        app.redo();
+        assert!(data_of(&app, a).is_ruler);
+        // Setting the same value again records nothing.
+        app.set_ruler(a, true);
+        assert_eq!(app.history.undo_len(), start + 1);
+        // Typing then ticking: two separate steps, typing undone last.
+        type_into(&mut app, a, TextField::Title, "Duke");
+        app.set_ruler(a, false);
+        assert_eq!(app.history.undo_len(), start + 3);
+        app.undo();
+        assert!(data_of(&app, a).is_ruler);
+        assert_eq!(data_of(&app, a).title, "Duke");
+    }
+
+    #[test]
+    fn house_field_completes_houses_of_the_tree() {
+        let (mut app, d) = dynasty_app();
+        app.selected = Some(d.commoner);
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::House, "mer");
+        assert!(popup_rect(&ctx, TextField::House).is_some(), "popup open");
+        let start = app.history.undo_len();
+        press(&mut app, &ctx, Key::Tab, Modifiers::NONE);
+        assert_eq!(data_of(&app, d.commoner).house, "Mercia");
+        assert_eq!(
+            app.history.undo_len(),
+            start,
+            "accept joins the typing step"
+        );
+        app.end_text_edit();
+        app.undo();
+        assert_eq!(data_of(&app, d.commoner).house, "");
+    }
+
+    #[test]
+    fn house_suggestions_rank_prefix_first_and_skip_exact() {
+        let houses: Vec<String> = ["Mercia", "Normandy", "Wessex", "York of Mercia"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            suggest_houses("mer", &houses, 8),
+            ["Mercia", "York of Mercia"]
+        );
+        assert_eq!(suggest_houses("MERCIA", &houses, 8), ["York of Mercia"]);
+        assert_eq!(suggest_houses("", &houses, 2), ["Mercia", "Normandy"]);
+        assert!(suggest_houses("zzz", &houses, 8).is_empty());
+    }
+
+    #[test]
+    fn cards_draw_house_bars_crowns_and_subtitles() {
+        let (mut app, d) = dynasty_app();
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        let cl = &app.canvas_layout;
+        let barred: BTreeSet<PersonId> = cl.house_bars.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(
+            barred,
+            ids(&[d.king, d.prince, d.wife, d.grandson, d.offa]),
+            "every housed card, nobody else"
+        );
+        let pal = app.palette();
+        let color = |id: PersonId| cl.house_bars.iter().find(|b| b.0 == id).unwrap().2;
+        assert_eq!(color(d.king), color(d.grandson), "same house, same colour");
+        assert_eq!(
+            color(d.king),
+            pal.house_accents[lineage_core::house_color_index("Wessex").unwrap()]
+        );
+        let crowned: BTreeSet<PersonId> = cl.crowns.iter().map(|(id, _)| *id).collect();
+        assert_eq!(crowned, ids(&[d.king, d.grandson, d.offa]));
+        let z = app.camera.zoom;
+        for (id, bar, _) in &cl.house_bars {
+            let card = app
+                .camera
+                .rect_to_screen(cl.canvas.unwrap(), app.layout.rect(*id).unwrap());
+            assert!(card.expand(0.5).contains_rect(*bar), "bar inside card");
+            assert!(bar.width() <= card::HOUSE_BAR_WIDTH * z + 0.01);
+        }
+        for (id, crown) in &cl.crowns {
+            let card = app
+                .camera
+                .rect_to_screen(cl.canvas.unwrap(), app.layout.rect(*id).unwrap());
+            assert!(card.contains_rect(*crown), "crown inside card");
+            assert!(crown.center().x > card.center().x && crown.center().y < card.center().y);
+        }
+        let sub = |id: PersonId| {
+            cl.subtitles
+                .iter()
+                .find(|s| s.0 == id)
+                .map(|s| (s.1.clone(), s.2))
+        };
+        assert_eq!(sub(d.king).unwrap().0, "King of Wessex · Wessex");
+        assert_eq!(sub(d.prince).unwrap().0, "Wessex");
+        assert!(sub(d.commoner).is_none());
+        for (id, _, rect) in &cl.subtitles {
+            let card = app
+                .camera
+                .rect_to_screen(cl.canvas.unwrap(), app.layout.rect(*id).unwrap());
+            assert!(card.contains_rect(*rect), "subtitle inside card");
+        }
+    }
+
+    #[test]
+    fn succession_toggle_highlights_rulers_and_their_links() {
+        let (mut app, d) = dynasty_app();
+        let ctx = egui::Context::default();
+        app.ribbon.tab = RibbonTab::Explore;
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.canvas_layout.succession_cards.is_empty(),
+            "off by default"
+        );
+        assert_eq!(app.canvas_layout.succession_segments, 0);
+        let before = app.doc.clone();
+        let undo = app.history.undo_len();
+        click_item(&mut app, &ctx, "Succession");
+        assert!(app.succession);
+        run_frame(&mut app, &ctx, vec![]);
+        let cards: BTreeSet<PersonId> =
+            app.canvas_layout.succession_cards.iter().copied().collect();
+        assert_eq!(cards, ids(&[d.king, d.prince, d.grandson, d.offa]));
+        assert!(
+            !cards.contains(&d.wife),
+            "married-in parent is not on the line"
+        );
+        // King → prince and prince → grandson are highlighted.
+        assert!(app.canvas_layout.succession_segments >= 4);
+        assert_eq!(app.doc, before, "a view setting only");
+        assert_eq!(app.history.undo_len(), undo);
+        // The cache follows edits: un-marking the grandson drops the line.
+        app.set_ruler(d.grandson, false);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.canvas_layout.succession_segments, 0);
+        assert!(!app.canvas_layout.succession_cards.contains(&d.prince));
+        click_item(&mut app, &ctx, "Succession");
+        assert!(!app.succession);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.canvas_layout.succession_cards.is_empty());
+    }
+
+    #[test]
+    fn house_filter_shows_one_house_without_touching_the_document() {
+        let (mut app, d) = dynasty_app();
+        let ctx = egui::Context::default();
+        app.ribbon.tab = RibbonTab::Explore;
+        run_frame(&mut app, &ctx, vec![]);
+        let before = app.doc.clone();
+        let undo = app.history.undo_len();
+        click_item(&mut app, &ctx, "House Filter");
+        assert_eq!(
+            *app.tree_houses(),
+            vec!["Mercia".to_string(), "Wessex".to_string()]
+        );
+        app.set_house_filter(Some("Mercia".into()));
+        run_frame(&mut app, &ctx, vec![]);
+        // Mercians plus their partners (the prince married in).
+        assert_eq!(shown(&app), ids(&[d.wife, d.prince, d.offa]));
+        assert!(
+            app.canvas_layout.show_all.is_some(),
+            "banner names the filter"
+        );
+        assert_eq!(app.doc, before);
+        assert_eq!(app.history.undo_len(), undo);
+        app.set_house_filter(Some("wessex".into()));
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(shown(&app), ids(&[d.king, d.prince, d.wife, d.grandson]));
+        // Revealing someone outside the house drops the filter.
+        app.ensure_visible(d.commoner);
+        assert_eq!(app.house_filter, None);
+        assert!(shown(&app).contains(&d.commoner));
+        // A filter whose house disappears is dropped with a note.
+        app.set_house_filter(Some("Mercia".into()));
+        for id in [d.wife, d.offa] {
+            app.mutate(|doc| {
+                doc.person_data_mut(id).unwrap().house.clear();
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        }
+        app.mark_structure_changed();
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.house_filter, None);
+        assert!(app.status.contains("Mercia"), "{}", app.status);
+        assert_eq!(shown(&app).len(), app.doc.len());
+        // Show All clears the filter too.
+        app.set_house_filter(Some("Wessex".into()));
+        run_frame(&mut app, &ctx, vec![]);
+        let button = app.canvas_layout.show_all.expect("banner");
+        click_at(&mut app, &ctx, button.center());
+        assert_eq!(app.house_filter, None);
+    }
+
+    #[test]
+    fn house_filter_menu_picks_a_house() {
+        let (mut app, d) = dynasty_app();
+        let ctx = egui::Context::default();
+        app.ribbon.tab = RibbonTab::Explore;
+        run_frame(&mut app, &ctx, vec![]);
+        click_item(&mut app, &ctx, "House Filter");
+        run_frame(&mut app, &ctx, vec![]);
+        let menu = app.ribbon_layout.house_menu.clone();
+        let labels: Vec<&str> = menu.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(labels, ["Mercia", "Wessex"]);
+        let found = menu.iter().find(|(l, _)| l == "Wessex").map(|(_, r)| *r);
+        let r = found.expect("menu lists Wessex");
+        click_at(&mut app, &ctx, r.center());
+        assert_eq!(app.house_filter.as_deref(), Some("Wessex"));
+        assert!(!shown(&app).contains(&d.offa));
+    }
+
+    #[test]
+    fn dynasty_controls_are_reachable_at_the_minimum_width() {
+        let (mut app, _) = dynasty_app();
+        let ctx = egui::Context::default();
+        app.ribbon.tab = RibbonTab::Explore;
+        narrow_frame(&mut app, &ctx, vec![]);
+        narrow_frame(&mut app, &ctx, vec![]);
+        let window = Rect::from_min_size(Pos2::ZERO, NARROW);
+        for label in ["House Filter", "Succession"] {
+            let r = scroll_ribbon_to(&mut app, &ctx, label);
+            assert!(window.contains_rect(r), "{label} reachable at 640px");
+        }
+        let r = scroll_ribbon_to(&mut app, &ctx, "Succession");
+        narrow_click(&mut app, &ctx, r.center());
+        assert!(app.succession, "works once scrolled to");
+        assert_eq!(item_size(RibbonItem::Succession), ItemSize::Large);
+        assert_eq!(item_size(RibbonItem::HouseFilter), ItemSize::Large);
+    }
+
+    #[test]
+    fn house_filter_is_disabled_without_houses() {
+        let (mut app, _) = family_app();
+        let ctx = egui::Context::default();
+        app.ribbon.tab = RibbonTab::Explore;
+        run_frame(&mut app, &ctx, vec![]);
+        click_item(&mut app, &ctx, "House Filter");
+        assert_eq!(app.house_filter, None);
+        assert!(app.tree_houses().is_empty());
+    }
+
+    #[test]
+    fn view_settings_keep_legacy_files_byte_identical() {
+        let old = r#"{
+  "format": "lineage",
+  "version": 1,
+  "next_id": 1,
+  "people": [
+    {
+      "id": 1,
+      "name": "A",
+      "birth": "1900",
+      "death": "",
+      "notes": ""
+    }
+  ],
+  "parent_child": [],
+  "partners": []
+}"#;
+        let mut app = LineageApp::new(None);
+        app.replace_document(lineage_core::file::from_json(old).unwrap(), None);
+        let ctx = egui::Context::default();
+        app.toggle_succession();
+        app.selected = Some(PersonId(1));
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(lineage_core::file::to_json(&app.doc), old);
+        // Ticking and unticking the ruler box leaves it identical too.
+        app.set_ruler(PersonId(1), true);
+        assert!(lineage_core::file::to_json(&app.doc).contains("is_ruler"));
+        app.set_ruler(PersonId(1), false);
+        assert_eq!(lineage_core::file::to_json(&app.doc), old);
+    }
+
+    #[test]
+    fn dynasty_marks_render_in_both_themes() {
+        for theme in [Theme::Light, Theme::Dark] {
+            let (mut app, d) = dynasty_app();
+            app.theme = theme;
+            app.succession = true;
+            let ctx = egui::Context::default();
+            run_frame(&mut app, &ctx, vec![]);
+            run_frame(&mut app, &ctx, vec![]);
+            let pal = theme.palette();
+            let bar = app
+                .canvas_layout
+                .house_bars
+                .iter()
+                .find(|b| b.0 == d.king)
+                .unwrap()
+                .2;
+            assert!(pal.house_accents.contains(&bar), "{theme:?} palette used");
+            assert!(crate::theme::contrast(bar, pal.card_fill) >= 3.0);
+            assert!(crate::theme::contrast(pal.crown, pal.card_fill) >= 3.0);
+            assert!(!app.canvas_layout.succession_cards.is_empty());
+        }
+    }
+
+    #[test]
+    fn subtitle_colour_is_readable_on_every_card_state() {
+        for theme in [Theme::Light, Theme::Dark] {
+            let pal = theme.palette();
+            for (fill, selected, what) in [
+                (pal.card_fill, false, "plain"),
+                (pal.card_hover, false, "hovered"),
+                (pal.card_selected, true, "selected"),
+            ] {
+                let c = crate::theme::contrast(subtitle_color(pal, selected), fill);
+                assert!(c >= 4.5, "{theme:?} {what} subtitle: {c:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn typing_a_house_refreshes_an_active_house_filter() {
+        let (mut app, d) = dynasty_app();
+        let ctx = egui::Context::default();
+        app.set_house_filter(Some("Mercia".into()));
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(shown(&app), ids(&[d.wife, d.prince, d.offa]));
+        // The commoner joins Mercia by typing: shown at once.
+        type_into(&mut app, d.commoner, TextField::House, "Mercia");
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(shown(&app).contains(&d.commoner), "new member shown");
+        app.end_text_edit();
+        // Undo / redo of the typing update the filtered view too.
+        app.undo();
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(!shown(&app).contains(&d.commoner), "undo hides again");
+        app.redo();
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(shown(&app).contains(&d.commoner), "redo shows again");
+        // Renaming a member out of the house hides them (and their
+        // married-in partner if no other member holds them).
+        type_into(&mut app, d.offa, TextField::House, "x");
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(!shown(&app).contains(&d.offa), "renamed member hidden");
+        app.end_text_edit();
+        assert_eq!(app.house_filter.as_deref(), Some("Mercia"));
+    }
+
+    #[test]
+    fn renaming_the_last_member_clears_the_house_filter() {
+        let (mut app, d) = dynasty_app();
+        let ctx = egui::Context::default();
+        app.set_house_filter(Some("Wessex".into()));
+        run_frame(&mut app, &ctx, vec![]);
+        for id in [d.king, d.prince, d.grandson] {
+            let mut data = data_of(&app, id);
+            data.house = "Normandy".into();
+            app.edit_text(id, TextField::House, data);
+            app.end_text_edit();
+            run_frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.house_filter, None, "filter dropped once empty");
+        assert!(app.status.contains("Wessex"), "{}", app.status);
+        assert_eq!(shown(&app).len(), app.doc.len(), "everyone shown");
+        // Undo brings Wessex back, but the filter stays off.
+        app.undo();
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(data_of(&app, d.grandson).house, "Wessex");
+        assert_eq!(shown(&app).len(), app.doc.len());
     }
 }

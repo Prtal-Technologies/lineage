@@ -27,8 +27,42 @@ pub struct Palette {
     pub weak_text: Color32,
     pub connector: Color32,
     pub search_hit: Color32,
+    /// Outline and connectors of the Find Relationship path.
+    pub path_highlight: Color32,
     pub danger: Color32,
     pub warning: Color32,
+    /// Ribbon tab bar background (always visible).
+    pub ribbon_bar: Color32,
+    /// Ribbon body background; the active tab shares it.
+    pub ribbon_body: Color32,
+    /// Subtle vertical line between ribbon groups.
+    pub ribbon_divider: Color32,
+    /// Small muted label under each ribbon group, and inactive tab text.
+    pub ribbon_label: Color32,
+    /// Underline of the active ribbon tab.
+    pub ribbon_accent: Color32,
+    /// House accent bars, indexed by `lineage_core::house_color_index`.
+    pub house_accents: [Color32; lineage_core::HOUSE_PALETTE_LEN],
+    /// The ruler crown badge on cards.
+    pub crown: Color32,
+    /// Outline of rulers and connectors of the succession line while the
+    /// Succession highlight is on.
+    pub succession: Color32,
+}
+
+/// Light house accents: the same hues the image exports use.
+const fn light_house_accents() -> [Color32; lineage_core::HOUSE_PALETTE_LEN] {
+    let a = lineage_core::card::HOUSE_ACCENTS_LIGHT;
+    [
+        hex(a[0]),
+        hex(a[1]),
+        hex(a[2]),
+        hex(a[3]),
+        hex(a[4]),
+        hex(a[5]),
+        hex(a[6]),
+        hex(a[7]),
+    ]
 }
 
 const fn hex(rgb: u32) -> Color32 {
@@ -47,8 +81,17 @@ const LIGHT: Palette = Palette {
     weak_text: hex(0x5E625F),
     connector: hex(0x8A857A),
     search_hit: hex(0xD98E04),
+    path_highlight: hex(0x2F6FDB),
     danger: hex(0xC0392B),
     warning: hex(0xA8661A),
+    ribbon_bar: hex(0xECE9E2),
+    ribbon_body: hex(0xFAF9F6),
+    ribbon_divider: hex(0xD5D0C5),
+    ribbon_label: hex(0x5E625F),
+    ribbon_accent: hex(0x1D7A55),
+    house_accents: light_house_accents(),
+    crown: hex(lineage_core::card::CROWN_LIGHT),
+    succession: hex(0x946200),
 };
 
 const DARK: Palette = Palette {
@@ -63,8 +106,26 @@ const DARK: Palette = Palette {
     weak_text: hex(0xA3A9A5),
     connector: hex(0x7C8580),
     search_hit: hex(0xF0B429),
+    path_highlight: hex(0x6FA8FF),
     danger: hex(0xE06C5F),
     warning: hex(0xF0B429),
+    ribbon_bar: hex(0x1B1F21),
+    ribbon_body: hex(0x262B2E),
+    ribbon_divider: hex(0x3E464B),
+    ribbon_label: hex(0xA3A9A5),
+    ribbon_accent: hex(0x4FC08D),
+    house_accents: [
+        hex(0xEC7063),
+        hex(0x5DADE2),
+        hex(0x58D68D),
+        hex(0xBB8FCE),
+        hex(0xF5B041),
+        hex(0x48C9B0),
+        hex(0xE59866),
+        hex(0xAEB6BF),
+    ],
+    crown: hex(0xF0C419),
+    succession: hex(0xE8B923),
 };
 
 impl Theme {
@@ -119,27 +180,30 @@ impl Theme {
     }
 }
 
+/// WCAG relative luminance of an sRGB colour.
+#[cfg(test)]
+pub(crate) fn luminance(c: Color32) -> f64 {
+    let lin = |v: u8| {
+        let v = f64::from(v) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// WCAG contrast ratio between two colours (1.0 to 21.0).
+#[cfg(test)]
+pub(crate) fn contrast(a: Color32, b: Color32) -> f64 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// WCAG relative luminance of an sRGB colour.
-    fn luminance(c: Color32) -> f64 {
-        let lin = |v: u8| {
-            let v = f64::from(v) / 255.0;
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-    }
-
-    fn contrast(a: Color32, b: Color32) -> f64 {
-        let (la, lb) = (luminance(a), luminance(b));
-        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-    }
 
     #[test]
     fn default_is_light_and_toggle_round_trips() {
@@ -191,8 +255,58 @@ mod tests {
                 contrast(p.search_hit, p.canvas_bg) >= 2.0,
                 "{name}: search outline"
             );
+            assert!(
+                contrast(p.path_highlight, p.canvas_bg) >= 3.0,
+                "{name}: relationship path"
+            );
+            assert!(
+                contrast(p.path_highlight, p.card_fill) >= 3.0,
+                "{name}: relationship path on cards"
+            );
+            assert_ne!(
+                p.path_highlight, p.selection_stroke,
+                "{name}: path distinct"
+            );
+            assert_ne!(p.path_highlight, p.search_hit, "{name}: path distinct");
             assert_ne!(p.card_fill, p.card_selected, "{name}: selection visible");
             assert_ne!(p.card_fill, p.card_hover, "{name}: hover visible");
+        }
+    }
+
+    #[test]
+    fn house_crown_and_succession_colours_contrast_in_both_themes() {
+        for t in [Theme::Light, Theme::Dark] {
+            let p = t.palette();
+            let name = t.label();
+            for (i, c) in p.house_accents.iter().enumerate() {
+                for (bg, what) in [
+                    (p.card_fill, "card"),
+                    (p.card_hover, "hover"),
+                    (p.card_selected, "selected"),
+                ] {
+                    assert!(
+                        contrast(*c, bg) >= 3.0,
+                        "{name}: house {i} on {what} ({:.2})",
+                        contrast(*c, bg)
+                    );
+                }
+            }
+            let unique: std::collections::BTreeSet<_> =
+                p.house_accents.iter().map(|c| c.to_array()).collect();
+            assert_eq!(unique.len(), p.house_accents.len(), "{name}: distinct");
+            for bg in [p.card_fill, p.card_hover, p.card_selected] {
+                assert!(contrast(p.crown, bg) >= 3.0, "{name}: crown");
+            }
+            assert!(
+                contrast(p.succession, p.canvas_bg) >= 3.0,
+                "{name}: succession line"
+            );
+            assert!(
+                contrast(p.succession, p.card_fill) >= 2.0,
+                "{name}: succession outline"
+            );
+            assert_ne!(p.succession, p.selection_stroke, "{name}");
+            assert_ne!(p.succession, p.path_highlight, "{name}");
         }
     }
 

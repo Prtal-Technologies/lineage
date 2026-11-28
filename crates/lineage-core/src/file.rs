@@ -111,7 +111,7 @@ pub fn save(doc: &TreeDocument, path: &Path) -> Result<(), FileError> {
 
 /// Writes `bytes` to a temporary file next to `path`, syncs it, then
 /// renames it over `path`, so readers never see a partial file.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),

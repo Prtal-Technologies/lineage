@@ -1,0 +1,786 @@
+//! Export of the whole family tree as an image: SVG, PNG or PDF.
+//!
+//! Everything is drawn from one SVG description of the complete
+//! [`TreeLayoutEngine`] layout (person cards with names and life spans,
+//! partner lines and the parent→children connectors). PNG output is
+//! rasterised from that SVG with `resvg`/`tiny-skia` and PDF output is a
+//! single vector page produced by `svg2pdf`. All three are pure Rust, so
+//! no C/C++ toolchain is needed on any platform.
+//!
+//! The PNG and PDF renderers use an embedded font (Ubuntu Light, shipped
+//! with egui) so the output does not depend on the fonts installed on the
+//! machine. The SVG names a font list that viewers resolve themselves.
+//!
+//! Output size is capped: PNGs never exceed [`PNG_MAX_SIDE`] pixels on a
+//! side or [`PNG_MAX_PIXELS`] in total, and PDF pages never exceed
+//! [`PDF_MAX_PAGE_PT`] points; larger trees are scaled down to fit.
+
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+use resvg::tiny_skia;
+use resvg::usvg;
+use thiserror::Error;
+
+use crate::file::write_atomic;
+use crate::layout::{Rect, TreeLayout, TreeLayoutEngine};
+use crate::model::TreeDocument;
+
+/// Blank space around the tree in SVG/PNG output, in layout units.
+pub const PADDING: f32 = 40.0;
+/// Preferred PNG pixels per layout unit (2× for crisp text).
+pub const PNG_SCALE: f32 = 2.0;
+/// Largest PNG width or height, in pixels.
+pub const PNG_MAX_SIDE: u32 = 16_384;
+/// Largest PNG area, in pixels (≈ 160 MiB of RGBA while rendering).
+pub const PNG_MAX_PIXELS: u64 = 40_000_000;
+/// Printable margin around the tree on the PDF page, in points.
+pub const PDF_MARGIN_PT: f32 = 36.0;
+/// Largest PDF page side, in points (the 200-inch PDF viewer limit).
+pub const PDF_MAX_PAGE_PT: f32 = 14_400.0;
+
+const FONT_STACK: &str = "Ubuntu, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif";
+const NAME_SIZE: f32 = 14.0;
+const DATE_SIZE: f32 = 11.0;
+const BACKGROUND: &str = "#ffffff";
+const CARD_FILL: &str = "#f3f5f9";
+const CARD_STROKE: &str = "#8e9aab";
+const LINE: &str = "#5b6676";
+const NAME_COLOR: &str = "#1d2430";
+const DATE_COLOR: &str = "#5a6577";
+const EMPTY_SIZE: (f32, f32) = (360.0, 120.0);
+
+/// Image formats the tree can be exported to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Svg,
+    Png,
+    Pdf,
+}
+
+impl ExportFormat {
+    pub const ALL: [ExportFormat; 3] = [ExportFormat::Svg, ExportFormat::Png, ExportFormat::Pdf];
+
+    /// File extension without the dot.
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::Svg => "svg",
+            ExportFormat::Png => "png",
+            ExportFormat::Pdf => "pdf",
+        }
+    }
+
+    /// Human-readable name for file dialogs.
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportFormat::Svg => "SVG image",
+            ExportFormat::Png => "PNG image",
+            ExportFormat::Pdf => "PDF document",
+        }
+    }
+
+    /// Format named by `path`'s extension (case-insensitive), if any.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        Self::ALL.into_iter().find(|f| f.extension() == ext)
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ExportError {
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("could not prepare the image: {0}")]
+    Svg(String),
+    #[error("could not allocate a {0}×{1} pixel image")]
+    Raster(u32, u32),
+    #[error("could not encode the PNG: {0}")]
+    Png(String),
+    #[error("could not create the PDF: {0}")]
+    Pdf(String),
+    #[error("unsupported export file type (use .svg, .png or .pdf)")]
+    UnsupportedFormat,
+}
+
+/// Maps layout coordinates onto the output page.
+#[derive(Debug, Clone, Copy)]
+struct Frame {
+    page_w: f32,
+    page_h: f32,
+    scale: f32,
+    tx: f32,
+    ty: f32,
+}
+
+impl Frame {
+    /// Page fitting `bounds` plus `pad` on each side at scale 1.
+    fn padded(bounds: Rect, pad: f32) -> Self {
+        Frame {
+            page_w: bounds.w + 2.0 * pad,
+            page_h: bounds.h + 2.0 * pad,
+            scale: 1.0,
+            tx: pad - bounds.x,
+            ty: pad - bounds.y,
+        }
+    }
+}
+
+fn layout_of(doc: &TreeDocument) -> TreeLayout {
+    TreeLayoutEngine::default().layout(doc)
+}
+
+/// Renders the complete tree as a standalone SVG document.
+pub fn export_tree_svg(doc: &TreeDocument) -> String {
+    let layout = layout_of(doc);
+    let frame = if layout.nodes.is_empty() {
+        empty_frame()
+    } else {
+        Frame::padded(layout.bounds, PADDING)
+    };
+    build_svg(doc, &layout, frame)
+}
+
+/// Renders the complete tree as PNG bytes, at [`PNG_SCALE`] pixels per
+/// layout unit or less if needed to respect the size caps.
+pub fn export_tree_png(doc: &TreeDocument) -> Result<Vec<u8>, ExportError> {
+    let layout = layout_of(doc);
+    let frame = if layout.nodes.is_empty() {
+        empty_frame()
+    } else {
+        Frame::padded(layout.bounds, PADDING)
+    };
+    let tree = parse_svg(&build_svg(doc, &layout, frame))?;
+    let (w, h, scale) = png_size(frame.page_w, frame.page_h);
+    let mut pixmap = tiny_skia::Pixmap::new(w, h).ok_or(ExportError::Raster(w, h))?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    pixmap
+        .encode_png()
+        .map_err(|e| ExportError::Png(e.to_string()))
+}
+
+/// Renders the complete tree as a single-page vector PDF whose page fits
+/// the tree plus a [`PDF_MARGIN_PT`] margin (scaled down if the page would
+/// exceed [`PDF_MAX_PAGE_PT`]).
+pub fn export_tree_pdf(doc: &TreeDocument) -> Result<Vec<u8>, ExportError> {
+    let layout = layout_of(doc);
+    let frame = if layout.nodes.is_empty() {
+        empty_frame()
+    } else {
+        pdf_frame(layout.bounds)
+    };
+    let tree = parse_svg(&build_svg(doc, &layout, frame))?;
+    svg2pdf::to_pdf(
+        &tree,
+        svg2pdf::ConversionOptions::default(),
+        svg2pdf::PageOptions { dpi: 72.0 },
+    )
+    .map_err(|e| ExportError::Pdf(e.to_string()))
+}
+
+/// Renders `doc` in `format`.
+pub fn export_tree(doc: &TreeDocument, format: ExportFormat) -> Result<Vec<u8>, ExportError> {
+    match format {
+        ExportFormat::Svg => Ok(export_tree_svg(doc).into_bytes()),
+        ExportFormat::Png => export_tree_png(doc),
+        ExportFormat::Pdf => export_tree_pdf(doc),
+    }
+}
+
+/// Renders `doc` in the format named by `path`'s extension and writes it
+/// atomically (temporary file + rename), so a failed export never leaves
+/// a truncated file behind. Returns the format written.
+pub fn save_tree_export(doc: &TreeDocument, path: &Path) -> Result<ExportFormat, ExportError> {
+    let format = ExportFormat::from_path(path).ok_or(ExportError::UnsupportedFormat)?;
+    let bytes = export_tree(doc, format)?;
+    write_atomic(path, &bytes)?;
+    Ok(format)
+}
+
+fn empty_frame() -> Frame {
+    Frame {
+        page_w: EMPTY_SIZE.0,
+        page_h: EMPTY_SIZE.1,
+        scale: 1.0,
+        tx: 0.0,
+        ty: 0.0,
+    }
+}
+
+/// Pixel size and scale for a page of `w`×`h` layout units.
+fn png_size(w: f32, h: f32) -> (u32, u32, f32) {
+    let (w, h) = (f64::from(w.max(1.0)), f64::from(h.max(1.0)));
+    let side = f64::from(PNG_MAX_SIDE);
+    let scale = f64::from(PNG_SCALE)
+        .min(side / w)
+        .min(side / h)
+        .min((PNG_MAX_PIXELS as f64 / (w * h)).sqrt());
+    // Floor (not round) so the caps hold exactly.
+    let px = |v: f64| ((v * scale).floor() as u32).clamp(1, PNG_MAX_SIDE);
+    (px(w), px(h), scale as f32)
+}
+
+fn pdf_frame(bounds: Rect) -> Frame {
+    let room = PDF_MAX_PAGE_PT - 2.0 * PDF_MARGIN_PT;
+    let scale = 1.0f32
+        .min(room / bounds.w.max(1.0))
+        .min(room / bounds.h.max(1.0));
+    Frame {
+        page_w: bounds.w * scale + 2.0 * PDF_MARGIN_PT,
+        page_h: bounds.h * scale + 2.0 * PDF_MARGIN_PT,
+        scale,
+        tx: PDF_MARGIN_PT - bounds.x * scale,
+        ty: PDF_MARGIN_PT - bounds.y * scale,
+    }
+}
+
+fn usvg_options() -> &'static usvg::Options<'static> {
+    static OPTIONS: OnceLock<usvg::Options<'static>> = OnceLock::new();
+    OPTIONS.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(
+            epaint_default_fonts::UBUNTU_LIGHT,
+        )));
+        let family = db
+            .faces()
+            .next()
+            .and_then(|f| f.families.first())
+            .map(|(name, _)| name.clone())
+            .unwrap_or_else(|| "Ubuntu".into());
+        db.set_sans_serif_family(family.clone());
+        db.set_serif_family(family.clone());
+        db.set_monospace_family(family.clone());
+        db.set_cursive_family(family.clone());
+        db.set_fantasy_family(family.clone());
+        usvg::Options {
+            font_family: family,
+            fontdb: Arc::new(db),
+            ..usvg::Options::default()
+        }
+    })
+}
+
+fn parse_svg(svg: &str) -> Result<usvg::Tree, ExportError> {
+    usvg::Tree::from_str(svg, usvg_options()).map_err(|e| ExportError::Svg(e.to_string()))
+}
+
+/// Number formatting for SVG attributes: at most two decimals, no `-0`.
+fn num(v: f32) -> String {
+    let r = (v * 100.0).round() / 100.0;
+    let r = if r == 0.0 { 0.0 } else { r };
+    let s = format!("{r:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// Escapes text for XML content and attribute values, dropping characters
+/// XML 1.0 cannot represent at all.
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(' '),
+            c if (c as u32) < 0x20 || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_owned()
+    } else {
+        let mut t: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    }
+}
+
+fn line(out: &mut String, (x1, y1): (f32, f32), (x2, y2): (f32, f32)) {
+    out.push_str(&format!(
+        "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"/>\n",
+        num(x1),
+        num(y1),
+        num(x2),
+        num(y2)
+    ));
+}
+
+fn build_svg(doc: &TreeDocument, layout: &TreeLayout, frame: Frame) -> String {
+    let (pw, ph) = (num(frame.page_w), num(frame.page_h));
+    let mut s = String::new();
+    s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    s.push_str(&format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" \
+         width=\"{pw}\" height=\"{ph}\" viewBox=\"0 0 {pw} {ph}\">\n"
+    ));
+    s.push_str(&format!(
+        "<title>Family tree ({} {})</title>\n",
+        doc.len(),
+        if doc.len() == 1 { "person" } else { "people" }
+    ));
+    s.push_str(&format!(
+        "<rect x=\"0\" y=\"0\" width=\"{pw}\" height=\"{ph}\" fill=\"{BACKGROUND}\"/>\n"
+    ));
+
+    if layout.nodes.is_empty() {
+        s.push_str(&format!(
+            "<text x=\"{}\" y=\"{}\" font-family=\"{FONT_STACK}\" font-size=\"16\" \
+             fill=\"{DATE_COLOR}\" text-anchor=\"middle\">This tree is empty</text>\n",
+            num(frame.page_w / 2.0),
+            num(frame.page_h / 2.0 + 5.5)
+        ));
+        s.push_str("</svg>\n");
+        return s;
+    }
+
+    s.push_str(&format!(
+        "<g transform=\"matrix({} 0 0 {} {} {})\">\n",
+        num(frame.scale),
+        num(frame.scale),
+        num(frame.tx),
+        num(frame.ty)
+    ));
+
+    // Connectors first so cards sit on top of them.
+    s.push_str(&format!(
+        "<g id=\"partners\" stroke=\"{LINE}\" stroke-width=\"1.5\" stroke-linecap=\"round\" fill=\"none\">\n"
+    ));
+    for (a, b) in doc.partner_links() {
+        let (Some(ra), Some(rb)) = (layout.rect(a), layout.rect(b)) else {
+            continue;
+        };
+        let (l, r) = if ra.center().0 <= rb.center().0 {
+            (ra, rb)
+        } else {
+            (rb, ra)
+        };
+        if (ra.center().1 - rb.center().1).abs() < 0.5 {
+            let y = l.center().1;
+            line(&mut s, (l.right(), y), (r.x, y));
+        } else {
+            line(&mut s, l.center(), r.center());
+        }
+    }
+    s.push_str("</g>\n");
+
+    s.push_str(&format!(
+        "<g id=\"descent\" stroke=\"{LINE}\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" fill=\"none\">\n"
+    ));
+    for j in &layout.junctions {
+        let tops: Vec<(f32, f32)> = j
+            .children
+            .iter()
+            .filter_map(|c| layout.rect(*c))
+            .map(|r| (r.center().0, r.y))
+            .collect();
+        let (lo, hi) = j
+            .drops
+            .iter()
+            .chain(&tops)
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p.0), hi.max(p.0))
+            });
+        if !lo.is_finite() {
+            continue;
+        }
+        // One path per connector so overlapping segments join seamlessly.
+        let bus = num(j.bus_y);
+        let mut d = String::new();
+        for &(x, y) in &j.drops {
+            d.push_str(&format!("M{} {}V{bus}", num(x), num(y)));
+        }
+        if hi > lo {
+            d.push_str(&format!("M{} {bus}H{}", num(lo), num(hi)));
+        }
+        for &(x, y) in &tops {
+            d.push_str(&format!("M{} {bus}V{}", num(x), num(y)));
+        }
+        s.push_str(&format!("<path d=\"{d}\"/>\n"));
+    }
+    s.push_str("</g>\n");
+
+    s.push_str(&format!(
+        "<g id=\"people\" font-family=\"{FONT_STACK}\" text-anchor=\"middle\">\n"
+    ));
+    for person in doc.people() {
+        let Some(r) = layout.rect(person.id) else {
+            continue;
+        };
+        let (cx, cy) = r.center();
+        s.push_str(&format!(
+            "<g id=\"person-{}\">\n<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" \
+             rx=\"8\" fill=\"{CARD_FILL}\" stroke=\"{CARD_STROKE}\" stroke-width=\"1\"/>\n",
+            person.id.0,
+            num(r.x + 0.5),
+            num(r.y + 0.5),
+            num(r.w - 1.0),
+            num(r.h - 1.0)
+        ));
+        let lifespan = person.lifespan();
+        // Same per-character budget as the on-screen cards.
+        let name_chars = ((r.w / 7.5) as usize).max(3);
+        let date_chars = ((r.w / 6.0) as usize).max(3);
+        // Baselines placed so each line's x-height is centred on its slot.
+        let name_y = if lifespan.is_empty() {
+            cy + NAME_SIZE * 0.35
+        } else {
+            cy - 9.0 + NAME_SIZE * 0.35
+        };
+        s.push_str(&format!(
+            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"{NAME_COLOR}\">{}</text>\n",
+            num(cx),
+            num(name_y),
+            num(NAME_SIZE),
+            xml_escape(&truncate(person.display_name(), name_chars))
+        ));
+        if !lifespan.is_empty() {
+            s.push_str(&format!(
+                "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"{DATE_COLOR}\">{}</text>\n",
+                num(cx),
+                num(cy + 11.0 + DATE_SIZE * 0.35),
+                num(DATE_SIZE),
+                xml_escape(&truncate(&lifespan, date_chars))
+            ));
+        }
+        s.push_str("</g>\n");
+    }
+    s.push_str("</g>\n</g>\n</svg>\n");
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::PersonData;
+
+    fn person(name: &str, birth: &str, death: &str) -> PersonData {
+        PersonData {
+            name: name.into(),
+            birth: birth.into(),
+            death: death.into(),
+            ..PersonData::default()
+        }
+    }
+
+    /// Three generations: a couple, two children (one partnered), a grandchild.
+    fn family() -> TreeDocument {
+        let mut d = TreeDocument::new();
+        let a = d
+            .add_person(person("Ada <Lovelace> & \"Co\"", "1815", "1852"))
+            .unwrap();
+        let b = d
+            .add_partner(a, person("William 'King'", "1805", ""))
+            .unwrap();
+        let c = d
+            .add_child_with(a, Some(b), person("Byron", "1836", "1862"))
+            .unwrap();
+        let _ = d
+            .add_child_with(a, Some(b), person("Annabella", "1837", ""))
+            .unwrap();
+        let e = d.add_partner(c, person("Emily", "", "1900")).unwrap();
+        d.add_child_with(c, Some(e), person("Grandchild", "", ""))
+            .unwrap();
+        d
+    }
+
+    fn doc_of(n: usize) -> TreeDocument {
+        let mut d = TreeDocument::new();
+        for i in 0..n {
+            d.add_person(PersonData::named(format!("P{i}"))).unwrap();
+        }
+        d
+    }
+
+    fn parses(svg: &str) -> roxml::Document<'_> {
+        roxml::Document::parse(svg).unwrap_or_else(|e| panic!("invalid XML: {e}\n{svg}"))
+    }
+
+    use usvg::roxmltree as roxml;
+
+    fn png_dims(png: &[u8]) -> (u32, u32) {
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "PNG signature");
+        assert_eq!(&png[12..16], b"IHDR");
+        let be = |i: usize| u32::from_be_bytes(png[i..i + 4].try_into().unwrap());
+        (be(16), be(20))
+    }
+
+    fn assert_pdf(pdf: &[u8]) {
+        assert!(pdf.starts_with(b"%PDF-"), "PDF header");
+        let tail = String::from_utf8_lossy(&pdf[pdf.len().saturating_sub(32)..]);
+        assert!(tail.trim_end().ends_with("%%EOF"), "PDF trailer: {tail:?}");
+    }
+
+    /// The PDF's /MediaBox as (width, height).
+    fn media_box(pdf: &[u8]) -> (f32, f32) {
+        let text = String::from_utf8_lossy(pdf);
+        let i = text.find("/MediaBox").expect("MediaBox");
+        let rest = &text[i..];
+        let (open, close) = (rest.find('[').unwrap(), rest.find(']').unwrap());
+        let v: Vec<f32> = rest[open + 1..close]
+            .split_whitespace()
+            .map(|n| n.parse().unwrap())
+            .collect();
+        (v[2] - v[0], v[3] - v[1])
+    }
+
+    #[test]
+    fn svg_is_valid_xml_with_every_person_and_connector() {
+        let d = family();
+        let svg = export_tree_svg(&d);
+        let xml = parses(&svg);
+        let root = xml.root_element();
+        assert_eq!(root.tag_name().name(), "svg");
+        let w: f32 = root.attribute("width").unwrap().parse().unwrap();
+        let h: f32 = root.attribute("height").unwrap().parse().unwrap();
+        let bounds = layout_of(&d).bounds;
+        assert_eq!(w, bounds.w + 2.0 * PADDING);
+        assert_eq!(h, bounds.h + 2.0 * PADDING);
+
+        let cards = xml
+            .descendants()
+            .filter(|n| n.attribute("id").is_some_and(|i| i.starts_with("person-")))
+            .count();
+        assert_eq!(cards, d.len());
+        let texts: Vec<String> = xml
+            .descendants()
+            .filter(|n| n.has_tag_name("text"))
+            .filter_map(|n| n.text().map(str::to_owned))
+            .collect();
+        assert!(texts.contains(&"Ada <Lovelace> & \"Co\"".to_string()));
+        assert!(texts.contains(&"William 'King'".to_string()));
+        assert!(texts.contains(&"1815 – 1852".to_string()));
+        assert!(texts.contains(&"b. 1805".to_string()));
+        assert!(texts.contains(&"d. 1900".to_string()));
+
+        let group = |id: &str| {
+            xml.descendants()
+                .find(|n| n.attribute("id") == Some(id))
+                .unwrap()
+        };
+        let partner_lines = group("partners")
+            .children()
+            .filter(|n| n.has_tag_name("line"))
+            .count();
+        assert_eq!(partner_lines, 2);
+        // One path per junction: (drop + bus + 2 children), and (drop + child)
+        // for the lone grandchild centred under its parents (no bus needed).
+        let paths: Vec<&str> = group("descent")
+            .children()
+            .filter(|n| n.has_tag_name("path"))
+            .map(|n| n.attribute("d").unwrap())
+            .collect();
+        assert_eq!(paths.len(), layout_of(&d).junctions.len());
+        assert_eq!(paths.len(), 2);
+        let moves: usize = paths.iter().map(|p| p.matches('M').count()).sum();
+        assert_eq!(moves, 4 + 2);
+        // Escaped in the source, not raw.
+        assert!(svg.contains("Ada &lt;Lovelace&gt; &amp; &quot;Co&quot;"));
+        assert!(svg.contains("William &apos;King&apos;"));
+    }
+
+    #[test]
+    fn svg_drops_characters_xml_cannot_hold() {
+        let mut d = TreeDocument::new();
+        d.add_person(person("A\u{0}B\u{1b}C\tD\nE", "", ""))
+            .unwrap();
+        let svg = export_tree_svg(&d);
+        let xml = parses(&svg);
+        assert!(xml
+            .descendants()
+            .any(|n| n.has_tag_name("text") && n.text() == Some("ABC D E")));
+        assert_eq!(xml_escape("<&>\"'"), "&lt;&amp;&gt;&quot;&apos;");
+    }
+
+    #[test]
+    fn long_names_are_truncated_to_fit_the_card() {
+        let mut d = TreeDocument::new();
+        d.add_person(PersonData::named("x".repeat(200))).unwrap();
+        let svg = export_tree_svg(&d);
+        assert!(svg.contains(&format!("{}…", "x".repeat(23))));
+        assert!(!svg.contains(&"x".repeat(25)));
+    }
+
+    #[test]
+    fn empty_tree_exports_in_every_format() {
+        let d = TreeDocument::new();
+        let svg = export_tree_svg(&d);
+        let xml = parses(&svg);
+        assert!(xml
+            .descendants()
+            .any(|n| n.text() == Some("This tree is empty")));
+
+        let png = export_tree_png(&d).unwrap();
+        let (w, h) = png_dims(&png);
+        assert_eq!(
+            (w, h),
+            (
+                (EMPTY_SIZE.0 * PNG_SCALE) as u32,
+                (EMPTY_SIZE.1 * PNG_SCALE) as u32
+            )
+        );
+        let pdf = export_tree_pdf(&d).unwrap();
+        assert_pdf(&pdf);
+    }
+
+    #[test]
+    fn png_has_signature_and_full_tree_dimensions() {
+        let d = family();
+        let png = export_tree_png(&d).unwrap();
+        let (w, h) = png_dims(&png);
+        let b = layout_of(&d).bounds;
+        assert_eq!(w, ((b.w + 2.0 * PADDING) * PNG_SCALE) as u32);
+        assert_eq!(h, ((b.h + 2.0 * PADDING) * PNG_SCALE) as u32);
+        assert!(w > 0 && h > 0);
+    }
+
+    #[test]
+    fn png_actually_draws_cards_and_text() {
+        let tree = parse_svg(&export_tree_svg(&family())).unwrap();
+        // Text was shaped with the embedded font rather than silently dropped.
+        let mut text_nodes = 0;
+        fn walk(g: &usvg::Group, n: &mut usize) {
+            for c in g.children() {
+                match c {
+                    usvg::Node::Group(g) => walk(g, n),
+                    usvg::Node::Text(t) => {
+                        assert!(!t.flattened().children().is_empty(), "glyphs rendered");
+                        *n += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        walk(tree.root(), &mut text_nodes);
+        assert!(text_nodes >= 6);
+
+        let size = tree.size().to_int_size();
+        let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height()).unwrap();
+        resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
+        let distinct: std::collections::BTreeSet<[u8; 4]> = pixmap
+            .pixels()
+            .iter()
+            .map(|p| [p.red(), p.green(), p.blue(), p.alpha()])
+            .collect();
+        assert!(distinct.len() > 4, "more than a blank page");
+    }
+
+    #[test]
+    fn pdf_has_header_trailer_and_page_with_margins() {
+        let d = family();
+        let pdf = export_tree_pdf(&d).unwrap();
+        assert_pdf(&pdf);
+        let b = layout_of(&d).bounds;
+        let (w, h) = media_box(&pdf);
+        assert!((w - (b.w + 2.0 * PDF_MARGIN_PT)).abs() < 0.5, "{w}");
+        assert!((h - (b.h + 2.0 * PDF_MARGIN_PT)).abs() < 0.5, "{h}");
+    }
+
+    #[test]
+    fn oversized_tree_is_capped() {
+        // 2000 unrelated people in one row: ~440k layout units wide.
+        let d = doc_of(2000);
+        let b = layout_of(&d).bounds;
+        assert!(b.w > PNG_MAX_SIDE as f32 * 10.0);
+
+        let (w, h) = png_dims(&export_tree_png(&d).unwrap());
+        assert!(w <= PNG_MAX_SIDE && h <= PNG_MAX_SIDE, "{w}×{h}");
+        assert!(u64::from(w) * u64::from(h) <= PNG_MAX_PIXELS);
+        assert!(w > h && h >= 1);
+
+        let pdf = export_tree_pdf(&d).unwrap();
+        assert_pdf(&pdf);
+        let (pw, ph) = media_box(&pdf);
+        assert!(
+            pw <= PDF_MAX_PAGE_PT + 0.5 && ph <= PDF_MAX_PAGE_PT + 0.5,
+            "{pw}×{ph}"
+        );
+    }
+
+    #[test]
+    fn png_size_respects_both_caps() {
+        assert_eq!(png_size(100.0, 50.0), (200, 100, 2.0));
+        let (w, h, _) = png_size(1e6, 10.0);
+        assert_eq!(w, PNG_MAX_SIDE);
+        assert!(h >= 1);
+        let (w, h, _) = png_size(10_000.0, 10_000.0);
+        assert!(u64::from(w) * u64::from(h) <= PNG_MAX_PIXELS);
+        assert!(w <= PNG_MAX_SIDE && h <= PNG_MAX_SIDE);
+        assert_eq!(png_size(0.0, 0.0).0, 2);
+    }
+
+    #[test]
+    fn format_from_path_is_case_insensitive() {
+        assert_eq!(
+            ExportFormat::from_path(Path::new("a/Tree.SVG")),
+            Some(ExportFormat::Svg)
+        );
+        assert_eq!(
+            ExportFormat::from_path(Path::new("t.png")),
+            Some(ExportFormat::Png)
+        );
+        assert_eq!(
+            ExportFormat::from_path(Path::new("t.Pdf")),
+            Some(ExportFormat::Pdf)
+        );
+        assert_eq!(ExportFormat::from_path(Path::new("t.ged")), None);
+        assert_eq!(ExportFormat::from_path(Path::new("noext")), None);
+    }
+
+    #[test]
+    fn save_writes_each_format_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = family();
+        for f in ExportFormat::ALL {
+            let path = dir.path().join(format!("tree.{}", f.extension()));
+            assert_eq!(save_tree_export(&d, &path).unwrap(), f);
+            let bytes = std::fs::read(&path).unwrap();
+            match f {
+                ExportFormat::Svg => drop(parses(std::str::from_utf8(&bytes).unwrap())),
+                ExportFormat::Png => drop(png_dims(&bytes)),
+                ExportFormat::Pdf => assert_pdf(&bytes),
+            }
+            // Overwriting works and leaves no temporary files behind.
+            save_tree_export(&d, &path).unwrap();
+        }
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["tree.pdf", "tree.png", "tree.svg"]);
+
+        assert!(matches!(
+            save_tree_export(&d, &dir.path().join("tree.ged")),
+            Err(ExportError::UnsupportedFormat)
+        ));
+        assert!(matches!(
+            save_tree_export(&d, Path::new("/definitely/not/here/t.svg")),
+            Err(ExportError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn output_is_deterministic() {
+        let d = family();
+        assert_eq!(export_tree_svg(&d), export_tree_svg(&d));
+        assert_eq!(export_tree_png(&d).unwrap(), export_tree_png(&d).unwrap());
+    }
+
+    #[test]
+    fn num_formats_compactly() {
+        assert_eq!(num(1.0), "1");
+        assert_eq!(num(1.5), "1.5");
+        assert_eq!(num(-0.001), "0");
+        assert_eq!(num(2.125), "2.13");
+    }
+}

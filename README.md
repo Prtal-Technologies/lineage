@@ -6,7 +6,7 @@ A simple, fast, local-first cross-platform genealogy application for Windows, Li
 
 | Crate | Purpose |
 |---|---|
-| `crates/lineage-core` | Headless domain model (`TreeDocument`), deterministic generational `TreeLayoutEngine`, atomic `.lineage` JSON save/load, GEDCOM 5.5.1 / 7.0 import and export. No GUI dependencies. |
+| `crates/lineage-core` | Headless domain model (`TreeDocument`), deterministic generational `TreeLayoutEngine`, atomic `.lineage` JSON save/load, GEDCOM 5.5.1 / 7.0 import and export, whole-tree SVG / PNG / PDF image export (pure Rust: `resvg`, `svg2pdf`). No GUI dependencies. |
 | `crates/lineage-app` | `eframe`/`egui` desktop binary `lineage`: pan/zoom tree canvas, Fit All, search-and-center, native Open/Save/Save As, inspector. |
 
 ```sh
@@ -64,3 +64,13 @@ who are not partners are marked with the `_NOPARTNER` extension tag so re-import
 them partners. Names or dates GEDCOM cannot hold verbatim (a literal `/`, line breaks, odd
 whitespace) are written in normalised form plus `_FULLNAME`/`_FULLDATE` extensions so Lineage
 reads them back exactly; the export lists them, as other programs see only the normalised form.
+
+Image export: **Export Image / PDF…** saves the whole tree (every person card with name and
+birth–death dates, partner lines and parent→children connectors) as an SVG, PNG or PDF; the
+format follows the chosen extension (`.png` if none is given). Like Export GEDCOM it is a copy:
+the current file and its saved state are unchanged, and it refuses to overwrite the open
+`.lineage` file or the imported `.ged` file. PNGs render at 2× for crisp text, scaled down to at
+most 16384 px per side and 40 megapixels for very large trees; PDFs are a single vector page sized
+to the tree plus a 0.5-inch margin (scaled down to the 200-inch PDF page limit if needed). PNG and
+PDF text uses an embedded font (Ubuntu Light, covering Latin, Greek and Cyrillic), so output is
+identical on every machine; SVG text uses the viewer's fonts. Files are written atomically.

@@ -7,8 +7,8 @@ use eframe::egui::{
     Pos2, Rect, Sense, Stroke, StrokeKind,
 };
 use lineage_core::{
-    GedcomImportResult, History, PersonData, PersonId, Restored, TreeDocument, TreeLayout,
-    TreeLayoutEngine, FILE_EXTENSION, GEDCOM_EXTENSION, MAX_PARENTS,
+    ExportFormat, GedcomImportResult, History, PersonData, PersonId, Restored, TreeDocument,
+    TreeLayout, TreeLayoutEngine, FILE_EXTENSION, GEDCOM_EXTENSION, MAX_PARENTS,
 };
 
 use crate::camera::Camera;
@@ -359,6 +359,76 @@ impl LineageApp {
                 self.error = Some(format!("Could not export {}:\n{e}", path.display()));
                 false
             }
+        }
+    }
+
+    /// Asks where to export the whole tree as an SVG, PNG or PDF image.
+    fn image_export_dialog(&mut self) {
+        let stem = self
+            .path
+            .as_deref()
+            .or(self.import_source.as_deref())
+            .and_then(Path::file_stem)
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Family".into());
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Export Image / PDF")
+            .set_file_name(format!("{stem}.{}", ExportFormat::Png.extension()));
+        for f in [ExportFormat::Png, ExportFormat::Svg, ExportFormat::Pdf] {
+            dialog = dialog.add_filter(f.label(), &[f.extension()]);
+        }
+        if let Some(dir) = self.current_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(mut path) = dialog.save_file() else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension(ExportFormat::Png.extension());
+        }
+        self.image_export_to(&path);
+    }
+
+    /// Renders the whole tree to `path` as SVG, PNG or PDF (chosen by the
+    /// extension). Like a GEDCOM export this is a copy, not a save: the
+    /// document's path and saved state are untouched. Refuses to overwrite
+    /// the open `.lineage` file or the GEDCOM the tree was imported from.
+    fn image_export_to(&mut self, path: &Path) -> bool {
+        let fail = |app: &mut Self, why: &str| {
+            app.status = format!("Export failed: {}", display_file(path));
+            app.error = Some(format!("Could not export {}:\n{why}", path.display()));
+            false
+        };
+        if self.path.as_deref().is_some_and(|cur| same_file(path, cur)) {
+            return fail(
+                self,
+                "that is the open tree's .lineage file. \
+                 Choose a different file name for the image.",
+            );
+        }
+        if self
+            .import_source
+            .as_deref()
+            .is_some_and(|src| same_file(path, src))
+        {
+            return fail(
+                self,
+                "that is the GEDCOM file this tree was imported from. \
+                 Choose a different file name for the image.",
+            );
+        }
+        match lineage_core::save_tree_export(&self.doc, path) {
+            Ok(format) => {
+                let n = self.doc.len();
+                self.status = format!(
+                    "Exported {} ({}, {n} {})",
+                    display_file(path),
+                    format.label(),
+                    if n == 1 { "person" } else { "people" }
+                );
+                true
+            }
+            Err(e) => fail(self, &e.to_string()),
         }
     }
 
@@ -861,6 +931,13 @@ impl LineageApp {
                 .clicked()
             {
                 self.export_dialog();
+            }
+            if ui
+                .button("Export Image / PDF…")
+                .on_hover_text("Save the whole tree as an SVG, PNG or PDF image")
+                .clicked()
+            {
+                self.image_export_dialog();
             }
             ui.separator();
             if ui
@@ -2266,6 +2343,97 @@ mod tests {
         let other = dir.join(format!("family.{GEDCOM_EXTENSION}"));
         assert!(app.export_to(&other));
         assert!(app.error.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_export_writes_each_format_without_touching_saved_state() {
+        let dir = tempfile_dir("image-export");
+        let (mut app, a) = app_with_person();
+        let r = app.mutate(|d| d.add_child(a, PersonData::named("Kid")));
+        app.apply_add(r);
+        let saved = dir.join(format!("family.{FILE_EXTENSION}"));
+        assert!(app.save_to(&saved));
+        let r = app.mutate(|d| d.add_child(a, PersonData::named("Kid 2")));
+        app.apply_add(r);
+        assert!(app.is_modified());
+
+        for (ext, magic) in [
+            ("svg", &b"<?xml"[..]),
+            ("png", b"\x89PNG"),
+            ("PDF", b"%PDF-"),
+        ] {
+            let out = dir.join(format!("tree.{ext}"));
+            assert!(app.image_export_to(&out), "{ext}: {:?}", app.error);
+            assert!(app.error.is_none());
+            assert!(std::fs::read(&out).unwrap().starts_with(magic), "{ext}");
+            assert!(app.status.starts_with("Exported tree."), "{}", app.status);
+            assert!(app.status.contains("3 people"), "{}", app.status);
+        }
+        assert!(app.is_modified(), "an image export is not a save");
+        assert_eq!(app.path.as_deref(), Some(saved.as_path()));
+
+        // Unsupported extension and unwritable folder both report errors.
+        assert!(!app.image_export_to(&dir.join("tree.jpg")));
+        assert!(app.error.as_deref().unwrap().contains(".svg, .png or .pdf"));
+        assert!(app.status.starts_with("Export failed"), "{}", app.status);
+        app.error = None;
+        assert!(!app.image_export_to(Path::new("/definitely/not/here/t.png")));
+        assert!(app.error.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_export_refuses_to_overwrite_open_or_imported_source() {
+        let dir = tempfile_dir("image-export-guard");
+        // The open .lineage file, even when given an image name via a link.
+        let (mut app, _) = app_with_person();
+        let saved = dir.join(format!("family.{FILE_EXTENSION}"));
+        assert!(app.save_to(&saved));
+        let original = std::fs::read(&saved).unwrap();
+        assert!(!app.image_export_to(&saved));
+        assert!(app.error.as_deref().unwrap().contains("open tree"));
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.png");
+            std::os::unix::fs::symlink(&saved, &link).unwrap();
+            app.error = None;
+            assert!(!app.image_export_to(&link), "symlink to the open file");
+            assert!(app.error.as_deref().unwrap().contains("open tree"));
+        }
+        assert_eq!(std::fs::read(&saved).unwrap(), original, "not overwritten");
+
+        // The GEDCOM the tree was imported from.
+        let ged = dir.join(format!("source.{GEDCOM_EXTENSION}"));
+        std::fs::write(
+            &ged,
+            "0 HEAD\n1 GEDC\n2 VERS 5.5.1\n0 @I1@ INDI\n1 NAME Ann\n0 TRLR\n",
+        )
+        .unwrap();
+        let ged_bytes = std::fs::read(&ged).unwrap();
+        let mut app = LineageApp::new(None);
+        app.import_path(&ged);
+        assert_eq!(app.doc.len(), 1);
+        assert!(!app.image_export_to(&ged));
+        assert!(app.error.as_deref().unwrap().contains("imported from"));
+        assert!(app.status.starts_with("Export failed"));
+        assert_eq!(std::fs::read(&ged).unwrap(), ged_bytes, "not overwritten");
+
+        // A different name in the same folder still exports.
+        app.error = None;
+        assert!(app.image_export_to(&dir.join("source.png")));
+        assert!(app.error.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_export_of_empty_tree_succeeds() {
+        let dir = tempfile_dir("image-export-empty");
+        let mut app = LineageApp::new(None);
+        let out = dir.join("empty.pdf");
+        assert!(app.image_export_to(&out));
+        assert!(std::fs::read(&out).unwrap().starts_with(b"%PDF-"));
+        assert!(app.status.contains("0 people"), "{}", app.status);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

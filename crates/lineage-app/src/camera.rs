@@ -2,7 +2,8 @@
 
 use eframe::egui::{pos2, vec2, Pos2, Rect, Vec2};
 
-pub const MIN_ZOOM: f32 = 0.05;
+/// Low enough that Fit All can frame trees thousands of nodes wide.
+pub const MIN_ZOOM: f32 = 0.005;
 pub const MAX_ZOOM: f32 = 4.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -111,6 +112,20 @@ mod tests {
         cam.fit(canvas(), b, 20.0);
         let s = cam.rect_to_screen(canvas(), b);
         assert!(canvas().expand(0.5).contains_rect(s), "{s:?}");
+    }
+
+    #[test]
+    fn fit_contains_oversized_bounds() {
+        // ~700 nodes side by side: needs a zoom well below the old 0.05.
+        let mut cam = Camera::default();
+        let b = lineage_core::Rect::new(0.0, 0.0, 150_000.0, 3_000.0);
+        cam.fit(canvas(), b, 20.0);
+        assert!(cam.zoom < 0.05 && cam.zoom >= MIN_ZOOM, "{}", cam.zoom);
+        let s = cam.rect_to_screen(canvas(), b);
+        assert!(canvas().expand(0.5).contains_rect(s), "{s:?}");
+        // Zooming out stops at the floor.
+        cam.zoom_at(canvas(), canvas().center(), 1e-6);
+        assert_eq!(cam.zoom, MIN_ZOOM);
     }
 
     #[test]

@@ -1,21 +1,30 @@
 //! Lineage core: a headless genealogy domain model, a deterministic
 //! generational layout engine, the `.lineage` file format and GEDCOM
-//! 5.5.1 / 7.0 import and export.
+//! 5.5.1 / 7.0 import and export, and SVG / PNG / PDF image export of
+//! the whole tree.
 //!
 //! This crate has no GUI dependencies so it can be tested and reused
 //! independently of the desktop application.
 
+pub mod card;
 pub mod file;
 pub mod gedcom;
 pub mod history;
 pub mod layout;
 pub mod model;
+pub mod render_export;
 
-pub use file::{load, save, FileError, FILE_EXTENSION};
+pub use card::CardText;
+pub use file::{load, save, write_atomic, FileError, FILE_EXTENSION};
 pub use gedcom::{
-    export_gedcom, export_gedcom_as, import_gedcom, load_gedcom_file, save_gedcom_file,
-    GedcomError, GedcomImportResult, GedcomVersion, GedcomWarning, GEDCOM_EXTENSION,
+    export_gedcom, export_gedcom_as, export_gedcom_report, import_gedcom, load_gedcom_file,
+    save_gedcom_file, GedcomError, GedcomExport, GedcomImportResult, GedcomVersion, GedcomWarning,
+    GEDCOM_EXTENSION,
 };
 pub use history::{resolve_selection, History, Restored, DEFAULT_HISTORY_CAPACITY};
-pub use layout::{LayoutConfig, NodeLayout, Rect, TreeLayout, TreeLayoutEngine};
+pub use layout::{Junction, LayoutConfig, NodeLayout, Rect, TreeLayout, TreeLayoutEngine};
 pub use model::{Person, PersonData, PersonId, TreeDocument, TreeError, MAX_PARENTS};
+pub use render_export::{
+    export_tree, export_tree_pdf, export_tree_png, export_tree_svg, missing_glyphs,
+    save_tree_export, ExportError, ExportFormat,
+};

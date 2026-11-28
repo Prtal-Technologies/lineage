@@ -11,6 +11,10 @@
 //!    barycenter of their parents and placed as close to it as possible
 //!    without ever overlapping the previous unit.
 //!
+//! 5. **Junctions** – children sharing the same parents (and row) hang off
+//!    one connector whose horizontal bus gets its own lane in the gap above
+//!    the row, so connectors whose spans overlap never share a bus line.
+//!
 //! All iteration uses ordered collections and ties are broken by id, so the
 //! same document always yields exactly the same layout. Rows never overlap
 //! vertically and nodes in a row are separated by at least a gap, so no two
@@ -80,7 +84,7 @@ impl Default for LayoutConfig {
     fn default() -> Self {
         Self {
             node_width: 180.0,
-            node_height: 64.0,
+            node_height: 72.0,
             partner_gap: 30.0,
             sibling_gap: 40.0,
             component_gap: 100.0,
@@ -96,12 +100,44 @@ pub struct NodeLayout {
     pub generation: u32,
 }
 
+/// One parent→children connector: lines drop from the parents to a
+/// horizontal bus at `bus_y`, from which a line falls to each child.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Junction {
+    /// The children's shared parent set, ascending by id.
+    pub parents: Vec<PersonId>,
+    /// Children fed by this connector, ascending by id.
+    pub children: Vec<PersonId>,
+    /// World points where the connector leaves the parents: the midpoint
+    /// between a partnered couple on one row, else each parent's bottom.
+    pub drops: Vec<(f32, f32)>,
+    /// World y of the horizontal bus; strictly inside the gap above the
+    /// children's row and distinct from every overlapping junction there.
+    pub bus_y: f32,
+}
+
+impl Junction {
+    /// Horizontal extent of the bus (drops and child centres).
+    pub fn span(&self, layout: &TreeLayout) -> (f32, f32) {
+        let xs = self.drops.iter().map(|d| d.0).chain(
+            self.children
+                .iter()
+                .filter_map(|c| layout.rect(*c).map(|r| r.center().0)),
+        );
+        xs.fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), x| {
+            (lo.min(x), hi.max(x))
+        })
+    }
+}
+
 /// Result of a layout pass.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TreeLayout {
     pub nodes: BTreeMap<PersonId, NodeLayout>,
     /// Bounding box of all nodes (zero rect if empty).
     pub bounds: Rect,
+    /// Parent→children connectors, ordered by (parents, child row).
+    pub junctions: Vec<Junction>,
 }
 
 impl TreeLayout {
@@ -162,7 +198,91 @@ impl TreeLayoutEngine {
             .map(|n| n.rect)
             .reduce(|a, b| a.union(&b))
             .unwrap_or_default();
-        TreeLayout { nodes, bounds }
+        let mut layout = TreeLayout {
+            nodes,
+            bounds,
+            junctions: Vec::new(),
+        };
+        layout.junctions = self.junctions(doc, &layout);
+        layout
+    }
+
+    /// Groups children by (parent set, row) and gives each group's bus a
+    /// lane. Within a row, lanes are assigned greedily left to right so
+    /// that junctions whose spans overlap (or nearly touch) or that share a
+    /// parent (one person's children with different partners) get
+    /// different lanes; lanes are spread evenly over the gap above the row.
+    fn junctions(&self, doc: &TreeDocument, layout: &TreeLayout) -> Vec<Junction> {
+        let c = &self.config;
+        let mut groups: BTreeMap<(Vec<PersonId>, u32), Vec<PersonId>> = BTreeMap::new();
+        for child in doc.person_ids() {
+            let parents = doc.parents_of(child);
+            if parents.is_empty() {
+                continue;
+            }
+            let gen = layout.nodes[&child].generation;
+            groups.entry((parents, gen)).or_default().push(child);
+        }
+
+        let mut out = Vec::new();
+        let mut rows: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for ((parents, gen), children) in groups {
+            let rects: Vec<Rect> = parents.iter().filter_map(|p| layout.rect(*p)).collect();
+            let drops = match (parents.as_slice(), rects.as_slice()) {
+                ([a, b], [ra, rb]) if doc.are_partners(*a, *b) && ra.y == rb.y => {
+                    vec![((ra.center().0 + rb.center().0) / 2.0, ra.center().1)]
+                }
+                _ => rects.iter().map(|r| (r.center().0, r.bottom())).collect(),
+            };
+            rows.entry(gen).or_default().push(out.len());
+            out.push(Junction {
+                parents,
+                children,
+                drops,
+                bus_y: 0.0,
+            });
+        }
+
+        let margin = c.sibling_gap / 2.0;
+        for indices in rows.values() {
+            let top = layout.nodes[&out[indices[0]].children[0]].rect.y;
+            let mut order: Vec<(f32, f32, usize)> = indices
+                .iter()
+                .map(|&i| {
+                    let (lo, hi) = out[i].span(layout);
+                    (lo, hi, i)
+                })
+                .collect();
+            order.sort_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then(a.1.total_cmp(&b.1))
+                    .then(out[a.2].parents.cmp(&out[b.2].parents))
+            });
+            // Lane members as (lo, hi, junction index).
+            let mut lanes: Vec<Vec<(f32, f32, usize)>> = Vec::new();
+            let mut lane_of = Vec::with_capacity(order.len());
+            for &(lo, hi, i) in &order {
+                let conflicts = |&(l, h, k): &(f32, f32, usize)| {
+                    (lo < h + margin && l < hi + margin)
+                        || out[i].parents.iter().any(|p| out[k].parents.contains(p))
+                };
+                let free = lanes.iter().position(|lane| !lane.iter().any(conflicts));
+                let lane = match free {
+                    Some(k) => k,
+                    None => {
+                        lanes.push(Vec::new());
+                        lanes.len() - 1
+                    }
+                };
+                lanes[lane].push((lo, hi, i));
+                lane_of.push((i, lane));
+            }
+            let n = lanes.len() as f32;
+            for (i, lane) in lane_of {
+                out[i].bus_y = top - c.generation_gap * (lane as f32 + 1.0) / (n + 1.0);
+            }
+        }
+        out
     }
 
     fn layout_component(
@@ -428,6 +548,43 @@ mod tests {
         PersonData::named(n)
     }
 
+    #[test]
+    fn default_cards_fit_full_birth_and_death_dates() {
+        use crate::card::{date_lines, text_room, CardText, DATE_SIZE, NAME_SIZE};
+        use crate::render_export::GlyphMeasure;
+        let c = LayoutConfig::default();
+        let mut m = GlyphMeasure::default();
+        let mut measure = |t: &str, size: f32| m.width(t, size);
+        // The longest month name, on both lines, fits without truncation,
+        // even with a qualifier, measured with the export fonts.
+        let lines = date_lines(
+            "September 28, 1901",
+            "September 28, 2020",
+            c.node_width,
+            &mut measure,
+        );
+        assert_eq!(lines, ["b. September 28, 1901", "d. September 28, 2020"]);
+        let longest = measure("d. abt. September 28, 2020", DATE_SIZE);
+        assert!(longest <= text_room(c.node_width), "{longest}");
+        // Name plus two date lines fit the card height with padding.
+        let mut d = TreeDocument::new();
+        let id = d
+            .add_person(PersonData {
+                name: "Eleanor".into(),
+                birth: "February 15, 1944".into(),
+                death: "April 26, 2020".into(),
+                ..PersonData::default()
+            })
+            .unwrap();
+        let layout = TreeLayoutEngine::default().layout(&d);
+        let r = layout.rect(id).unwrap();
+        let text = CardText::new(d.person(id).unwrap(), r.w, &mut measure);
+        assert_eq!(text.dates, ["b. February 15, 1944", "d. April 26, 2020"]);
+        let top = text.name_offset() - NAME_SIZE / 2.0;
+        let bottom = text.date_offsets()[1] + DATE_SIZE / 2.0;
+        assert!(r.h / 2.0 + top >= 10.0 && r.h / 2.0 - bottom >= 10.0);
+    }
+
     fn assert_no_overlap(layout: &TreeLayout) {
         let v: Vec<_> = layout.nodes.iter().collect();
         for i in 0..v.len() {
@@ -603,6 +760,91 @@ mod tests {
         assert_no_overlap(&l);
     }
 
+    /// Every child hangs off exactly one junction, every bus sits strictly
+    /// inside the gap above its row, and overlapping buses in one row never
+    /// share a lane.
+    fn assert_junctions_valid(doc: &TreeDocument, l: &TreeLayout) {
+        let gap = LayoutConfig::default().generation_gap;
+        let mut fed = BTreeSet::new();
+        for j in &l.junctions {
+            for &c in &j.children {
+                assert!(fed.insert(c), "{c} in two junctions");
+                assert_eq!(doc.parents_of(c), j.parents);
+                let top = l.rect(c).unwrap().y;
+                assert!(j.bus_y < top && j.bus_y > top - gap, "{j:?}");
+            }
+        }
+        let with_parents = doc
+            .person_ids()
+            .filter(|c| !doc.parents_of(*c).is_empty())
+            .count();
+        assert_eq!(fed.len(), with_parents);
+        for (i, a) in l.junctions.iter().enumerate() {
+            for b in &l.junctions[i + 1..] {
+                let (ga, gb) = (
+                    l.nodes[&a.children[0]].generation,
+                    l.nodes[&b.children[0]].generation,
+                );
+                let ((alo, ahi), (blo, bhi)) = (a.span(l), b.span(l));
+                let share = a.parents.iter().any(|p| b.parents.contains(p));
+                if ga == gb && (share || (alo <= bhi && blo <= ahi)) {
+                    assert_ne!(a.bus_y, b.bus_y, "{a:?} vs {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_partner_children_get_distinct_bus_lanes() {
+        let mut d = TreeDocument::new();
+        let hub = d.add_person(p("Hub")).unwrap();
+        let x = d.add_partner(hub, p("X")).unwrap();
+        let y = d.add_partner(hub, p("Y")).unwrap();
+        for (co, n) in [(x, "XK"), (y, "YK")] {
+            for i in 0..2 {
+                d.add_child_with(hub, Some(co), p(&format!("{n}{i}")))
+                    .unwrap();
+            }
+        }
+        let solo = d.add_child_with(hub, None, p("Solo")).unwrap();
+        let l = TreeLayoutEngine::default().layout(&d);
+        assert_eq!(l.junctions.len(), 3);
+        let lanes: BTreeSet<u32> = l.junctions.iter().map(|j| j.bus_y.to_bits()).collect();
+        assert_eq!(lanes.len(), 3, "{:?}", l.junctions);
+        // Couples drop from their midpoint; a single parent from below.
+        let solo_j = l.junctions.iter().find(|j| j.children == [solo]).unwrap();
+        let hr = l.rect(hub).unwrap();
+        assert_eq!(solo_j.drops, vec![(hr.center().0, hr.bottom())]);
+        let xr = l.rect(x).unwrap();
+        let xj = l.junctions.iter().find(|j| j.parents.contains(&x)).unwrap();
+        assert_eq!(
+            xj.drops,
+            vec![((xr.center().0 + hr.center().0) / 2.0, hr.center().1)]
+        );
+        assert_junctions_valid(&d, &l);
+    }
+
+    #[test]
+    fn disjoint_sibling_groups_share_a_lane() {
+        let mut d = TreeDocument::new();
+        let a = d.add_person(p("A")).unwrap();
+        d.add_child(a, p("A1")).unwrap();
+        let far = d.add_person(p("Far")).unwrap();
+        let b = d.add_partner(far, p("B")).unwrap();
+        // Link the two families so they are one component but far apart.
+        let g = d.add_person(p("G")).unwrap();
+        d.link_parent(g, a).unwrap();
+        d.link_parent(g, far).unwrap();
+        let b1 = d.add_child(b, p("B1")).unwrap();
+        let l = TreeLayoutEngine::default().layout(&d);
+        assert_junctions_valid(&d, &l);
+        let a1 = l.junctions.iter().find(|j| j.parents == [a]).unwrap();
+        let bj = l.junctions.iter().find(|j| j.children == [b1]).unwrap();
+        let ((_, ahi), (blo, _)) = (a1.span(&l), bj.span(&l));
+        assert!(ahi + 20.0 < blo, "spans are apart");
+        assert_eq!(a1.bus_y, bj.bus_y, "unrelated, apart: one lane");
+    }
+
     #[test]
     fn bounds_cover_all_nodes() {
         let d = random_tree(7, 60);
@@ -634,6 +876,7 @@ mod tests {
             assert_eq!(l1.nodes.len(), d.len());
             assert_no_overlap(&l1);
             assert_children_below_parents(&d, &l1);
+            assert_junctions_valid(&d, &l1);
         }
     }
 

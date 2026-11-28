@@ -1194,8 +1194,11 @@ impl Writer {
     /// [`FULL_DATE_TAG`] extension).
     fn date(&mut self, level: usize, date: &str) -> Option<String> {
         let norm = date.split_whitespace().collect::<Vec<_>>().join(" ");
-        let (value, phrase) = if is_gedcom_date(&norm) {
-            (norm.clone(), None)
+        // Lineage's standard forms ("Abt 1920", "15 Feb 1944") are GEDCOM
+        // dates once upper-cased; the exact text is kept in the extension.
+        let upper = norm.to_ascii_uppercase();
+        let (value, phrase) = if is_gedcom_date(&upper) {
+            (upper, None)
         } else {
             match self.version {
                 GedcomVersion::V551 => (format!("({norm})"), None),
@@ -1215,6 +1218,11 @@ impl Writer {
             return None;
         }
         self.extension(level + 1, FULL_DATE_TAG, date);
+        // Only the letter case differs ("Abt 1920" → "ABT 1920"): other
+        // programs read the same date, so it is not worth reporting.
+        if read_back == date.to_ascii_uppercase() {
+            return None;
+        }
         Some(read_back)
     }
 
@@ -1305,23 +1313,11 @@ fn split_chunks(s: &str, max: usize) -> Vec<&str> {
     out
 }
 
-/// True for simple GEDCOM date values such as `1850`, `12 DEC 1815`,
-/// `ABT 1850` or `BET 1850 AND 1860`. Anything else is exported as a
-/// date phrase so no free text is lost.
+/// True for structured GEDCOM date values such as `1850`, `12 DEC 1815`,
+/// `ABT 1850` or `BET 1850 AND 1860` with valid calendar dates. Anything
+/// else is exported as a date phrase so no free text is lost.
 fn is_gedcom_date(s: &str) -> bool {
-    const WORDS: [&str; 21] = [
-        "ABT", "CAL", "EST", "BEF", "AFT", "FROM", "TO", "BET", "AND", "JAN", "FEB", "MAR", "APR",
-        "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
-    ];
-    let mut has_number = false;
-    for tok in s.split(' ') {
-        if !tok.is_empty() && tok.len() <= 4 && tok.bytes().all(|b| b.is_ascii_digit()) {
-            has_number = true;
-        } else if !WORDS.contains(&tok) {
-            return false;
-        }
-    }
-    has_number
+    crate::dates::is_gedcom_date(s)
 }
 
 /// GEDCOM `NAME` value: the last word is marked as the surname.
@@ -2291,6 +2287,65 @@ mod tests {
             ged.contains("2 DATE (10/12/1850)\n1 NAME") || ged.contains("2 DATE (10/12/1850)\n0 ")
         );
         assert!(!ged.contains("_FULLNAME Plain"));
+    }
+
+    #[test]
+    fn standard_mixed_case_dates_export_as_gedcom_dates() {
+        let mut d = TreeDocument::new();
+        d.add_person(PersonData {
+            birth: "Abt 1920".into(),
+            death: "15 Feb 1944".into(),
+            ..PersonData::named("A")
+        })
+        .unwrap();
+        for version in [GedcomVersion::V551, GedcomVersion::V70] {
+            let export = export_gedcom_report(&d, version);
+            assert!(
+                export
+                    .text
+                    .contains("2 DATE ABT 1920\n3 _FULLDATE Abt 1920\n"),
+                "{}",
+                export.text
+            );
+            assert!(export
+                .text
+                .contains("2 DATE 15 FEB 1944\n3 _FULLDATE 15 Feb 1944\n"));
+            assert_eq!(export.lossy, Vec::<String>::new(), "case-only: not lossy");
+            let back = import(&export.text).document;
+            let p = back.people().next().unwrap();
+            assert_eq!(
+                (p.data.birth.as_str(), p.data.death.as_str()),
+                ("Abt 1920", "15 Feb 1944")
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_or_malformed_mixed_case_dates_export_as_phrases() {
+        let mut d = TreeDocument::new();
+        d.add_person(PersonData {
+            birth: "30 Feb 1944".into(),
+            death: "Feb 1944 15".into(),
+            ..PersonData::named("A")
+        })
+        .unwrap();
+        let v551 = export_gedcom_report(&d, GedcomVersion::V551).text;
+        assert!(v551.contains("2 DATE (30 Feb 1944)\n"), "{v551}");
+        assert!(v551.contains("2 DATE (Feb 1944 15)\n"), "{v551}");
+        let v70 = export_gedcom_report(&d, GedcomVersion::V70).text;
+        assert!(v70.contains("2 DATE\n3 PHRASE 30 Feb 1944\n"), "{v70}");
+        assert!(v70.contains("2 DATE\n3 PHRASE Feb 1944 15\n"), "{v70}");
+        for text in [&v551, &v70] {
+            assert!(!text.contains("30 FEB 1944"), "{text}");
+            assert!(!text.contains("FEB 1944 15"), "{text}");
+            let back = import(text).document;
+            let p = back.people().next().unwrap();
+            assert_eq!(
+                (p.data.birth.as_str(), p.data.death.as_str()),
+                ("30 Feb 1944", "Feb 1944 15"),
+                "round-trips exactly"
+            );
+        }
     }
 
     /// People with places and couples with marriage details, including

@@ -8,9 +8,9 @@ use eframe::egui::{
     Pos2, Rect, Sense, Stroke, StrokeKind,
 };
 use lineage_core::{
-    card, normalize_place, suggest_places, CardText, ExportFormat, GedcomImportResult, History,
-    MarriageData, PersonData, PersonId, PlaceSource, Restored, TreeDocument, TreeLayout,
-    TreeLayoutEngine, FILE_EXTENSION, GEDCOM_EXTENSION, MAX_PARENTS,
+    card, normalize_date, normalize_place, suggest_dates, suggest_places, CardText, ExportFormat,
+    GedcomImportResult, History, MarriageData, PersonData, PersonId, PlaceSource, Restored,
+    TreeDocument, TreeLayout, TreeLayoutEngine, FILE_EXTENSION, GEDCOM_EXTENSION, MAX_PARENTS,
 };
 
 use crate::camera::Camera;
@@ -114,13 +114,44 @@ impl TextField {
             TextField::BirthPlace | TextField::DeathPlace | TextField::MarriagePlace(_)
         )
     }
+
+    /// Date fields get date hints and are auto-formatted on blur.
+    fn is_date(self) -> bool {
+        matches!(
+            self,
+            TextField::Birth | TextField::Death | TextField::MarriageDate(_)
+        )
+    }
+
+    /// The marriage partner whose partnership this field edits.
+    fn partner(self) -> Option<PersonId> {
+        match self {
+            TextField::MarriageDate(p) | TextField::MarriagePlace(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// How this field is tidied when it loses focus (if Auto-format is on).
+    fn formatter(self) -> Option<fn(&str) -> String> {
+        if self.is_place() {
+            Some(normalize_place)
+        } else if self.is_date() {
+            Some(normalize_date)
+        } else {
+            None
+        }
+    }
 }
 
-/// Storage key of the "Auto-format places" setting.
+/// Storage key of the "Auto-format places and dates" setting (the key
+/// predates date formatting and is kept so the saved choice carries over).
 pub const AUTO_FORMAT_PLACES_KEY: &str = "lineage.auto_format_places";
 
 /// Most suggestions shown below a place field.
 const PLACE_SUGGESTION_LIMIT: usize = 8;
+
+/// Most suggestions shown below a date field.
+const DATE_SUGGESTION_LIMIT: usize = 6;
 
 /// Distinct places of the tree with counts, shared with the popup closure.
 type TreePlaces = Arc<Vec<(String, usize)>>;
@@ -557,7 +588,7 @@ impl LineageApp {
             ));
             return false;
         }
-        // Close any typing session (auto-formatting a place field inside its
+        // Close any typing session (auto-formatting a place or date field inside its
         // step) before writing, so the file holds what the inspector will
         // show and later keystrokes start a new step that marks the
         // document modified again.
@@ -578,7 +609,7 @@ impl LineageApp {
 
     /// Runs `action` now, or asks to discard unsaved changes first.
     fn request(&mut self, action: PendingAction) {
-        // Flush the typing session first (formatting a place field) so a
+        // Flush the typing session first (formatting a place or date field) so a
         // no-op session can't fake unsaved changes.
         self.end_text_edit_on_blur();
         if self.is_modified() {
@@ -615,7 +646,7 @@ impl LineageApp {
     fn toggle_auto_format_places(&mut self) {
         self.auto_format_places = !self.auto_format_places;
         self.status = format!(
-            "Auto-format places {}",
+            "Auto-format places and dates {}",
             if self.auto_format_places { "on" } else { "off" }
         );
     }
@@ -744,7 +775,7 @@ impl LineageApp {
 
     /// Opens a typing session for `field` of `id` unless it is already the
     /// open one; opening records one undo step for the whole session. A
-    /// previous session is finished as if its field lost focus (a place is
+    /// previous session is finished as if its field lost focus (a place or date is
     /// auto-formatted in that session's step); returns that session.
     fn begin_text_edit(&mut self, id: PersonId, field: TextField) -> Option<(PersonId, TextField)> {
         if self.text_edit == Some((id, field)) {
@@ -789,12 +820,16 @@ impl LineageApp {
         field: TextField,
         mut data: MarriageData,
     ) {
-        // As in `edit_text`: keep the place just auto-formatted when the
-        // date of the same partnership starts a session in the same frame.
+        // As in `edit_text`: keep the place or date just auto-formatted
+        // when the other field of the same partnership starts a session in
+        // the same frame.
         if let Some((prev_id, prev)) = self.begin_text_edit(id, field) {
-            if prev_id == id && prev == TextField::MarriagePlace(partner) && prev != field {
+            if prev_id == id && prev.partner() == Some(partner) && prev != field {
                 if let Some(cur) = self.doc.marriage(id, partner) {
-                    data.place = cur.place.clone();
+                    match prev {
+                        TextField::MarriagePlace(_) => data.place = cur.place.clone(),
+                        _ => data.date = cur.date.clone(),
+                    }
                 }
             }
         }
@@ -803,27 +838,34 @@ impl LineageApp {
         }
     }
 
-    /// Closes the typing session because its field lost focus. A place
-    /// field is auto-formatted first (when enabled), inside the session's
-    /// undo step, so typing plus formatting undo together.
+    /// Closes the typing session because its field lost focus. A place or
+    /// date field is auto-formatted first (when enabled), inside the
+    /// session's undo step, so typing plus formatting undo together.
     fn end_text_edit_on_blur(&mut self) {
-        if let Some((id, field)) = self.text_edit.filter(|(_, f)| f.is_place()) {
+        if let Some((id, field)) = self.text_edit {
             if self.auto_format_places {
-                self.normalize_place_field(id, field);
+                if let Some(format) = field.formatter() {
+                    self.format_field(id, field, format);
+                }
             }
         }
         self.end_text_edit();
     }
 
-    /// Normalises the place in `field` of `id` in the open session.
-    fn normalize_place_field(&mut self, id: PersonId, field: TextField) {
-        if let TextField::MarriagePlace(partner) = field {
+    /// Rewrites the text of `field` of `id` with `format`, in the open
+    /// session; nothing changes when the text is already formatted.
+    fn format_field(&mut self, id: PersonId, field: TextField, format: fn(&str) -> String) {
+        if let Some(partner) = field.partner() {
             let Some(mut m) = self.doc.marriage(id, partner).cloned() else {
                 return;
             };
-            let place = normalize_place(&m.place);
-            if place != m.place {
-                m.place = place;
+            let text = match field {
+                TextField::MarriagePlace(_) => &mut m.place,
+                _ => &mut m.date,
+            };
+            let formatted = format(text);
+            if formatted != *text {
+                *text = formatted;
                 if self.doc.set_marriage(id, partner, m).is_ok() {
                     self.revision += 1;
                 }
@@ -833,14 +875,12 @@ impl LineageApp {
         let Some(mut data) = self.doc.person(id).map(|p| p.data.clone()) else {
             return;
         };
-        let text = match field {
-            TextField::BirthPlace => &mut data.birth_place,
-            TextField::DeathPlace => &mut data.death_place,
-            _ => return,
+        let Some(text) = person_field_mut(&mut data, field) else {
+            return;
         };
-        let place = normalize_place(text);
-        if place != *text {
-            *text = place;
+        let formatted = format(text);
+        if formatted != *text {
+            *text = formatted;
             if self.doc.update_person(id, data).is_ok() {
                 self.revision += 1;
                 self.refresh_search();
@@ -1190,7 +1230,7 @@ impl LineageApp {
         if !ctx.input(|i| i.viewport().close_requested()) || self.allow_close {
             return;
         }
-        // Flush the typing session first (formatting a place field) so a
+        // Flush the typing session first (formatting a place or date field) so a
         // no-op session can't fake unsaved changes.
         self.end_text_edit_on_blur();
         if self.is_modified() {
@@ -1307,9 +1347,11 @@ impl LineageApp {
             ui.menu_button("Settings", |ui| {
                 let mut on = self.auto_format_places;
                 if ui
-                    .checkbox(&mut on, "Auto-format places")
+                    .checkbox(&mut on, "Auto-format places and dates")
                     .on_hover_text(
-                        "Tidy spacing and capitalisation of a place when you leave its field",
+                        "When you leave a field, tidy a place's spacing and capitalisation \
+                         and write an unambiguous date in standard form (15 Feb 1944, \
+                         Abt 1920)",
                     )
                     .changed()
                 {
@@ -1400,12 +1442,7 @@ impl LineageApp {
                     track(&r, TextField::Name);
                     ui.end_row();
                     ui.label("Born");
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut data.birth)
-                            .id(TextField::Birth.widget_id())
-                            .hint_text("e.g. 1850")
-                            .desired_width(f32::INFINITY),
-                    );
+                    let r = date_field(ui, &mut data.birth, TextField::Birth);
                     track(&r, TextField::Birth);
                     ui.end_row();
                     ui.label("Birth place");
@@ -1413,11 +1450,7 @@ impl LineageApp {
                     track(&r, TextField::BirthPlace);
                     ui.end_row();
                     ui.label("Died");
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut data.death)
-                            .id(TextField::Death.widget_id())
-                            .desired_width(f32::INFINITY),
-                    );
+                    let r = date_field(ui, &mut data.death, TextField::Death);
                     track(&r, TextField::Death);
                     ui.end_row();
                     ui.label("Death place");
@@ -1588,11 +1621,7 @@ impl LineageApp {
                         let r = if field.is_place() {
                             place_field(ui, text, field, &places)
                         } else {
-                            ui.add(
-                                egui::TextEdit::singleline(text)
-                                    .id(field.widget_id())
-                                    .desired_width(f32::INFINITY),
-                            )
+                            date_field(ui, text, field)
                         };
                         if r.changed() {
                             edited = Some(field);
@@ -2290,6 +2319,37 @@ fn place_field(
                             PlaceSource::Gazetteer => suggestion,
                         }
                     })
+                    .collect()
+            },
+        );
+    let mut response = output.text_edit.response.response;
+    if output.accepted.is_some() {
+        response.mark_changed();
+    }
+    response
+}
+
+/// A single-line date field with a hint popup below it: the standard
+/// form of the date typed so far, both readings of an ambiguous numeric
+/// date (US month/day and day/month), and qualifier templates (`Abt`,
+/// `Bef`, `Aft`, `Bet … and …`). Keys and acceptance work as in
+/// [`place_field`].
+fn date_field(ui: &mut egui::Ui, text: &mut String, field: TextField) -> egui::Response {
+    let output = egui::CompletionPopup::new(field.widget_id())
+        .word_boundary(|_| false)
+        .align(egui::RectAlign::BOTTOM_START)
+        .show(
+            ui,
+            egui::TextEdit::singleline(text)
+                .hint_text("e.g. 15 Feb 1850, Abt 1850")
+                .desired_width(f32::INFINITY),
+            |query| {
+                if query.word_range.end.0 != query.text.chars().count() {
+                    return Vec::new();
+                }
+                suggest_dates(query.text, DATE_SUGGESTION_LIMIT)
+                    .into_iter()
+                    .map(|s| egui::Suggestion::new(s.text).description(s.hint.label()))
                     .collect()
             },
         );
@@ -4066,12 +4126,13 @@ mod tests {
         let (mut app, a) = app_with_person();
         let ctx = egui::Context::default();
         typed_place(&mut app, &ctx, TextField::BirthPlace, "chi");
-        // Gazetteer order: "Chicago, Illinois, USA", "Chile", "China", …
+        // Gazetteer order: "Chiang Mai, Thailand", "Chiapas, Mexico",
+        // "Chicago, Cook County, Illinois, United States", …
         press(&mut app, &ctx, Key::ArrowDown, Modifiers::NONE);
         press(&mut app, &ctx, Key::ArrowDown, Modifiers::NONE);
         press(&mut app, &ctx, Key::ArrowUp, Modifiers::NONE);
         press(&mut app, &ctx, Key::Enter, Modifiers::NONE);
-        assert_eq!(birth_place(&app, a), "Chile");
+        assert_eq!(birth_place(&app, a), "Chiapas, Mexico");
         assert_eq!(
             app.text_focus,
             Some((a, TextField::BirthPlace)),
@@ -4120,11 +4181,333 @@ mod tests {
                 }],
             );
         }
-        assert_eq!(app.doc.marriage(a, b).unwrap().place, "Zürich, Switzerland");
+        // The middle of "Zürich, Switzerland", "Zürich, Zürich, Switzerland"
+        // and "Winterthur, Zürich, Switzerland".
+        assert_eq!(
+            app.doc.marriage(a, b).unwrap().place,
+            "Zürich, Zürich, Switzerland"
+        );
         assert_eq!(
             app.text_focus,
             Some((a, field)),
             "click kept focus in the field"
+        );
+    }
+
+    // ----- date hints and auto-format ------------------------------------
+
+    fn birth(app: &LineageApp, id: PersonId) -> String {
+        app.doc.person(id).unwrap().data.birth.clone()
+    }
+
+    #[test]
+    fn blur_normalizes_date_within_the_typing_step() {
+        let (mut app, a) = app_with_person();
+        let start = app.history.undo_len();
+        type_into(&mut app, a, TextField::Birth, "February 15, 1944");
+        app.end_text_edit_on_blur();
+        assert_eq!(birth(&app, a), "15 Feb 1944");
+        assert_eq!(
+            app.history.undo_len(),
+            start + 1,
+            "typing + format = one step"
+        );
+        app.undo();
+        assert_eq!(birth(&app, a), "", "one undo reverts typing and formatting");
+        app.redo();
+        assert_eq!(birth(&app, a), "15 Feb 1944");
+
+        type_into(&mut app, a, TextField::Death, "c. 1920");
+        app.end_text_edit_on_blur();
+        assert_eq!(app.doc.person(a).unwrap().data.death, "Abt 1920");
+    }
+
+    #[test]
+    fn blur_normalizes_marriage_date() {
+        let (mut app, a) = app_with_person();
+        let b = app
+            .mutate(|d| d.add_partner(a, PersonData::named("B")))
+            .unwrap();
+        let start = app.history.undo_len();
+        type_marriage(
+            &mut app,
+            a,
+            TextField::MarriageDate(b),
+            "between 1880 and 1890",
+        );
+        app.end_text_edit_on_blur();
+        assert_eq!(app.doc.marriage(a, b).unwrap().date, "Bet 1880 and 1890");
+        assert_eq!(app.history.undo_len(), start + 1);
+        app.undo();
+        assert_eq!(app.doc.marriage(a, b).unwrap().date, "");
+    }
+
+    #[test]
+    fn ambiguous_dates_and_disabled_setting_are_left_as_typed() {
+        let (mut app, a) = app_with_person();
+        for raw in ["2/3/1944", "spring 1920", "@#DJULIAN@ 1700", "1750/51"] {
+            let mut data = app.doc.person(a).unwrap().data.clone();
+            data.birth.clear();
+            app.mutate(|d| d.update_person(a, data)).unwrap();
+            type_into(&mut app, a, TextField::Birth, raw);
+            app.end_text_edit_on_blur();
+            assert_eq!(birth(&app, a), raw);
+        }
+
+        app.toggle_auto_format_places();
+        type_into(&mut app, a, TextField::Death, "about 1920");
+        app.end_text_edit_on_blur();
+        assert_eq!(app.doc.person(a).unwrap().data.death, "about 1920");
+    }
+
+    #[test]
+    fn save_new_and_close_format_the_focused_date_first() {
+        let (mut app, a) = app_with_person();
+        let start = app.history.undo_len();
+        type_into(&mut app, a, TextField::Birth, "1944-02-15");
+        let path = temp_path("date-save");
+        assert!(app.save_to(&path));
+        let saved = lineage_core::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(saved.person(a).unwrap().data.birth, "15 Feb 1944");
+        assert!(!app.is_modified());
+        assert_eq!(app.history.undo_len(), start + 1);
+
+        type_into(&mut app, a, TextField::Death, "after 1910");
+        app.request(PendingAction::New);
+        assert_eq!(app.confirm_discard, Some(PendingAction::New));
+        assert_eq!(app.doc.person(a).unwrap().data.death, "Aft 1910");
+        app.confirm_discard = None;
+
+        let b = app
+            .mutate(|d| d.add_partner(a, PersonData::named("B")))
+            .unwrap();
+        type_marriage(&mut app, a, TextField::MarriageDate(b), "before 1890");
+        request_close(&mut app);
+        assert_eq!(app.confirm_discard, Some(PendingAction::Quit));
+        assert_eq!(app.doc.marriage(a, b).unwrap().date, "Bef 1890");
+    }
+
+    #[test]
+    fn switching_fields_in_one_frame_keeps_the_formatted_date() {
+        let (mut app, a) = app_with_person();
+        type_into(&mut app, a, TextField::Birth, "feb 15 1944");
+        // A copy taken before the date session was finished.
+        let mut stale = app.doc.person(a).unwrap().data.clone();
+        stale.birth_place.push('Y');
+        app.edit_text(a, TextField::BirthPlace, stale);
+        let data = &app.doc.person(a).unwrap().data;
+        assert_eq!(data.birth, "15 Feb 1944", "formatted, not overwritten");
+        assert_eq!(data.birth_place, "Y");
+
+        // A partnership's date followed by its place.
+        let b = app
+            .mutate(|d| d.add_partner(a, PersonData::named("B")))
+            .unwrap();
+        type_marriage(&mut app, a, TextField::MarriageDate(b), "~1900");
+        let mut stale = app.doc.marriage(a, b).unwrap().clone();
+        stale.place.push('E');
+        app.edit_marriage(a, b, TextField::MarriagePlace(b), stale);
+        let m = app.doc.marriage(a, b).unwrap();
+        assert_eq!((m.date.as_str(), m.place.as_str()), ("Abt 1900", "E"));
+    }
+
+    #[test]
+    fn date_popup_offers_both_readings_of_an_ambiguous_date() {
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::Birth, "2/3/1944");
+        assert!(popup_rect(&ctx, TextField::Birth).is_some(), "popup shown");
+        press(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(birth(&app, a), "3 Feb 1944", "first: month/day (US)");
+
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::Birth, "2/3/1944");
+        press(&mut app, &ctx, Key::ArrowDown, Modifiers::NONE);
+        press(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(birth(&app, a), "2 Mar 1944", "second: day/month");
+        assert_eq!(app.text_focus, Some((a, TextField::Birth)), "focus kept");
+    }
+
+    #[test]
+    fn tab_accepts_a_qualifier_template_in_one_step() {
+        let (mut app, a) = app_with_person();
+        let start = app.history.undo_len();
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::Death, "1920");
+        press(&mut app, &ctx, Key::Tab, Modifiers::NONE);
+        assert_eq!(app.doc.person(a).unwrap().data.death, "Abt 1920");
+        assert_eq!(
+            app.history.undo_len(),
+            start + 1,
+            "typing + accept = one step"
+        );
+        app.undo();
+        assert_eq!(app.doc.person(a).unwrap().data.death, "");
+    }
+
+    #[test]
+    fn switching_fields_through_the_ui_formats_the_date_left() {
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::Birth, "circa 1850");
+        press(&mut app, &ctx, Key::Escape, Modifiers::NONE);
+        ctx.memory_mut(|m| m.request_focus(TextField::Notes.widget_id()));
+        run_frame(&mut app, &ctx, vec![egui::Event::Text("n".into())]);
+        run_frame(&mut app, &ctx, vec![]);
+        let data = &app.doc.person(a).unwrap().data;
+        assert_eq!(data.birth, "Abt 1850");
+        assert_eq!(data.notes, "n");
+    }
+
+    // ----- typo tolerance ------------------------------------------------
+
+    #[test]
+    fn blur_keeps_misspelled_months_as_typed() {
+        let (mut app, a) = app_with_person();
+        for raw in [
+            "Febuary 15, 1944",
+            "Septmeber 6, 1977",
+            "aril 1920",
+            "Marc 1920",
+            "abt Januray 1920",
+        ] {
+            let mut data = app.doc.person(a).unwrap().data.clone();
+            data.birth.clear();
+            app.mutate(|d| d.update_person(a, data)).unwrap();
+            type_into(&mut app, a, TextField::Birth, raw);
+            app.end_text_edit_on_blur();
+            assert_eq!(birth(&app, a), raw, "never rewritten without a pick");
+        }
+
+        let b = app
+            .mutate(|d| d.add_partner(a, PersonData::named("B")))
+            .unwrap();
+        type_marriage(&mut app, a, TextField::MarriageDate(b), "Febuary 1900");
+        app.end_text_edit_on_blur();
+        assert_eq!(app.doc.marriage(a, b).unwrap().date, "Febuary 1900");
+        // Exact month names are still formatted on blur.
+        type_into(&mut app, a, TextField::Death, "abt February 15, 1944");
+        app.end_text_edit_on_blur();
+        assert_eq!(app.doc.person(a).unwrap().data.death, "Abt 15 Feb 1944");
+    }
+
+    #[test]
+    fn ambiguous_typos_and_disabled_setting_keep_dates_as_typed() {
+        let (mut app, a) = app_with_person();
+        for raw in [
+            "Juny 1920",
+            "Mary 1920",
+            "Mai 1920",
+            "junk 1920",
+            "spring 1920",
+            // Suggested, never rewritten on blur.
+            "augusts 1920",
+            "formed 1920",
+            "abotu 1920",
+            "Ebruary 15, 1944",
+        ] {
+            let mut data = app.doc.person(a).unwrap().data.clone();
+            data.birth.clear();
+            app.mutate(|d| d.update_person(a, data)).unwrap();
+            type_into(&mut app, a, TextField::Birth, raw);
+            app.end_text_edit_on_blur();
+            assert_eq!(birth(&app, a), raw);
+        }
+
+        app.toggle_auto_format_places();
+        type_into(&mut app, a, TextField::Death, "Febuary 15, 1944");
+        app.end_text_edit_on_blur();
+        assert_eq!(app.doc.person(a).unwrap().data.death, "Febuary 15, 1944");
+    }
+
+    #[test]
+    fn date_popup_suggests_the_corrected_month() {
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::Birth, "Januray 1920");
+        assert!(popup_rect(&ctx, TextField::Birth).is_some(), "popup shown");
+        press(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(birth(&app, a), "Jan 1920");
+
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        let start = app.history.undo_len();
+        typed_place(&mut app, &ctx, TextField::Birth, "Febuary 15, 1944");
+        assert!(popup_rect(&ctx, TextField::Birth).is_some(), "popup shown");
+        press(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(birth(&app, a), "15 Feb 1944", "accepted from the popup");
+        assert_eq!(
+            app.history.undo_len(),
+            start + 1,
+            "typing + accept = one step"
+        );
+        app.undo();
+        assert_eq!(birth(&app, a), "");
+
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::Birth, "Septmeber 6, 1977");
+        press(&mut app, &ctx, Key::Tab, Modifiers::NONE);
+        assert_eq!(birth(&app, a), "6 Sep 1977");
+
+        // Every month or qualifier typo is offered, accepted only on request.
+        for (raw, expected) in [
+            ("aril 1920", "Apr 1920"),
+            ("Marc 1920", "Mar 1920"),
+            ("abotu Januray 1920", "Abt Jan 1920"),
+            ("Ebruary 15, 1944", "15 Feb 1944"),
+            ("augusts 1920", "Aug 1920"),
+        ] {
+            let (mut app, a) = app_with_person();
+            let ctx = egui::Context::default();
+            typed_place(&mut app, &ctx, TextField::Birth, raw);
+            assert!(popup_rect(&ctx, TextField::Birth).is_some(), "{raw:?}");
+            press(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+            assert_eq!(birth(&app, a), expected, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn place_popup_tolerates_typos() {
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::BirthPlace, "Chicgao");
+        assert!(
+            popup_rect(&ctx, TextField::BirthPlace).is_some(),
+            "popup shown"
+        );
+        press(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(
+            birth_place(&app, a),
+            "Chicago, Cook County, Illinois, United States"
+        );
+
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::BirthPlace, "Springfeild, il");
+        press(&mut app, &ctx, Key::Tab, Modifiers::NONE);
+        assert_eq!(
+            birth_place(&app, a),
+            "Springfield, Sangamon County, Illinois, United States"
+        );
+
+        // Fuzzy suggestions come straight from the core.
+        assert_eq!(
+            suggest_places("Illnois", &[], 1)[0].text,
+            "Illinois, United States"
+        );
+        assert!(suggest_places("chix", &[], PLACE_SUGGESTION_LIMIT).is_empty());
+
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::BirthPlace, "hicgao");
+        press(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(
+            birth_place(&app, a),
+            "Chicago, Cook County, Illinois, United States",
+            "a mistyped first letter of a long word"
         );
     }
 

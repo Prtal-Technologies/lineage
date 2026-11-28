@@ -7,7 +7,9 @@
 //! independently of the desktop application.
 
 pub mod card;
+pub mod dates;
 pub mod file;
+mod fuzzy;
 pub mod gedcom;
 pub mod history;
 pub mod layout;
@@ -16,6 +18,7 @@ pub mod places;
 pub mod render_export;
 
 pub use card::CardText;
+pub use dates::{normalize_date, suggest_dates, DateHint, DateSuggestion};
 pub use file::{load, save, write_atomic, FileError, FILE_EXTENSION};
 pub use gedcom::{
     export_gedcom, export_gedcom_as, export_gedcom_report, import_gedcom, load_gedcom_file,
@@ -25,7 +28,7 @@ pub use gedcom::{
 pub use history::{resolve_selection, History, Restored, DEFAULT_HISTORY_CAPACITY};
 pub use layout::{Junction, LayoutConfig, NodeLayout, Rect, TreeLayout, TreeLayoutEngine};
 pub use model::{MarriageData, Person, PersonData, PersonId, TreeDocument, TreeError, MAX_PARENTS};
-pub use places::{normalize_place, suggest_places, PlaceSource, PlaceSuggestion, GAZETTEER};
+pub use places::{gazetteer, normalize_place, suggest_places, PlaceSource, PlaceSuggestion};
 pub use render_export::{
     export_tree, export_tree_pdf, export_tree_png, export_tree_svg, missing_glyphs,
     save_tree_export, ExportError, ExportFormat,

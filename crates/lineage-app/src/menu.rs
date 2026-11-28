@@ -100,7 +100,7 @@ impl MenuAction {
             MenuAction::ZoomIn => "Zoom In",
             MenuAction::ZoomOut => "Zoom Out",
             MenuAction::ToggleTheme => "Toggle Light/Dark Theme",
-            MenuAction::ToggleAutoFormatPlaces => "Auto-format Places",
+            MenuAction::ToggleAutoFormatPlaces => "Auto-format Places and Dates",
         }
     }
 
@@ -265,7 +265,7 @@ mod native {
                 undo: undo.expect("Edit menu has Undo"),
                 redo: redo.expect("Edit menu has Redo"),
                 enabled: None,
-                auto_format: auto_format.expect("View menu has Auto-format Places"),
+                auto_format: auto_format.expect("View menu has Auto-format Places and Dates"),
                 rx,
             })
         }
@@ -284,7 +284,7 @@ mod native {
             }
         }
 
-        /// Shows the "Auto-format Places" setting as a check mark.
+        /// Shows the "Auto-format Places and Dates" setting as a check mark.
         pub fn set_auto_format_places(&mut self, on: bool) {
             if self.auto_format.is_checked() != on {
                 self.auto_format.set_checked(on);

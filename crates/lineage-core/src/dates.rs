@@ -540,9 +540,114 @@ fn parse_words(s: &str) -> Option<Date> {
     }
 }
 
+/// True for a structured GEDCOM date value: upper-case keywords and
+/// months, single spaces, and a valid Gregorian date in each position —
+/// `1850`, `DEC 1815`, `12 DEC 1815`, `ABT 1850` (also `CAL`, `EST`,
+/// `BEF`, `AFT`, `TO`), `FROM 1850`, `FROM 1850 TO 1860` and
+/// `BET 1850 AND 1860`. Anything else (`30 FEB 1944`, `FEB 1944 15`,
+/// `ABT`, mixed case) must be written as a date phrase instead.
+pub(crate) fn is_gedcom_date(s: &str) -> bool {
+    let words: Vec<&str> = s.split(' ').collect();
+    let range = |rest: &[&str], sep: &str| match rest.iter().position(|w| *w == sep) {
+        Some(i) => gedcom_simple_date(&rest[..i]) && gedcom_simple_date(&rest[i + 1..]),
+        None => false,
+    };
+    match words.as_slice() {
+        ["BET", rest @ ..] => range(rest, "AND"),
+        ["FROM", rest @ ..] if rest.contains(&"TO") => range(rest, "TO"),
+        ["FROM" | "ABT" | "CAL" | "EST" | "BEF" | "AFT" | "TO", rest @ ..] => {
+            gedcom_simple_date(rest)
+        }
+        all => gedcom_simple_date(all),
+    }
+}
+
+/// `[[day] month] year` with an upper-case month abbreviation, a 1–4
+/// digit year and a day that exists in that month.
+fn gedcom_simple_date(words: &[&str]) -> bool {
+    let number = |s: &str, max_len: usize| {
+        (1..=max_len).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+    };
+    let month = |s: &str| {
+        MONTHS
+            .iter()
+            .position(|m| m.to_ascii_uppercase() == s)
+            .map(|i| i as u32 + 1)
+    };
+    let year = |s: &str| number(s, 4).then(|| s.parse::<u32>().ok()).flatten();
+    let (day, month, year) = match words {
+        [y] => (None, None, year(y)),
+        [m, y] => match month(m) {
+            Some(m) => (None, Some(m), year(y)),
+            None => return false,
+        },
+        [d, m, y] if number(d, 2) => match month(m) {
+            Some(m) => (d.parse().ok(), Some(m), year(y)),
+            None => return false,
+        },
+        _ => return false,
+    };
+    year.is_some_and(|y| Date::new(day, month, y).is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gedcom_date_grammar_and_calendar_validity() {
+        for ok in [
+            "1850",
+            "850",
+            "DEC 1815",
+            "12 DEC 1815",
+            "29 FEB 2000",
+            "ABT 1850",
+            "CAL 1850",
+            "EST 3 MAR 1850",
+            "BEF 1850",
+            "AFT 1850",
+            "TO 1850",
+            "FROM 1850",
+            "FROM 1 JAN 1900 TO 1901",
+            "BET 1850 AND 1860",
+            "BET JAN 1850 AND 4 MAR 1860",
+        ] {
+            assert!(is_gedcom_date(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            " 1850",
+            "1850 ",
+            "ABT  1850",
+            "30 FEB 1944",
+            "31 APR 1944",
+            "29 FEB 1900",
+            "0 FEB 1944",
+            "FEB 1944 15",
+            "1944 FEB 15",
+            "15 FEB",
+            "FEB",
+            "DEC",
+            "ABT",
+            "BET 1850",
+            "BET 1850 AND",
+            "BET AND 1860",
+            "FROM 1850 TO",
+            "ABT ABT 1850",
+            "AND 1850",
+            "12345",
+            "0",
+            "123 FEB 1944",
+            "15 Feb 1944",
+            "abt 1850",
+            "c. 1850",
+            "1850-03",
+            "1850/51",
+        ] {
+            assert!(!is_gedcom_date(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn full_dates_normalize_to_day_month_year() {

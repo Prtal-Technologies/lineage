@@ -24,13 +24,14 @@ pub enum MenuAction {
     ZoomIn,
     ZoomOut,
     ToggleTheme,
+    ToggleAutoFormatPlaces,
 }
 
 // Only the native macOS menu (and tests) read the menu metadata; elsewhere
 // the toolbar calls the same actions directly.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl MenuAction {
-    pub const ALL: [MenuAction; 17] = [
+    pub const ALL: [MenuAction; 18] = [
         MenuAction::About,
         MenuAction::Quit,
         MenuAction::New,
@@ -48,6 +49,7 @@ impl MenuAction {
         MenuAction::ZoomIn,
         MenuAction::ZoomOut,
         MenuAction::ToggleTheme,
+        MenuAction::ToggleAutoFormatPlaces,
     ];
 
     /// Stable menu item id.
@@ -70,6 +72,7 @@ impl MenuAction {
             MenuAction::ZoomIn => "view.zoom_in",
             MenuAction::ZoomOut => "view.zoom_out",
             MenuAction::ToggleTheme => "view.toggle_theme",
+            MenuAction::ToggleAutoFormatPlaces => "view.auto_format_places",
         }
     }
 
@@ -97,6 +100,7 @@ impl MenuAction {
             MenuAction::ZoomIn => "Zoom In",
             MenuAction::ZoomOut => "Zoom Out",
             MenuAction::ToggleTheme => "Toggle Light/Dark Theme",
+            MenuAction::ToggleAutoFormatPlaces => "Auto-format Places",
         }
     }
 
@@ -150,6 +154,7 @@ impl MenuAction {
                     Some(A::ZoomOut),
                     None,
                     Some(A::ToggleTheme),
+                    Some(A::ToggleAutoFormatPlaces),
                 ],
             ),
         ]
@@ -164,7 +169,10 @@ mod native {
     use std::sync::mpsc;
 
     use eframe::egui;
-    use muda::{accelerator::Accelerator, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+    use muda::{
+        accelerator::Accelerator, CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem,
+        Submenu,
+    };
 
     use super::MenuAction;
 
@@ -174,6 +182,7 @@ mod native {
         undo: MenuItem,
         redo: MenuItem,
         enabled: Option<(bool, bool)>,
+        auto_format: CheckMenuItem,
         rx: mpsc::Receiver<MenuAction>,
     }
 
@@ -184,6 +193,7 @@ mod native {
             let menu = Menu::new();
             let mut undo = None;
             let mut redo = None;
+            let mut auto_format = None;
             for (title, entries) in MenuAction::layout() {
                 let sub = Submenu::new(title, true);
                 for entry in entries {
@@ -194,6 +204,18 @@ mod native {
                                 .map(|a| a.parse::<Accelerator>())
                                 .transpose()
                                 .map_err(muda::Error::AcceleratorParseError)?;
+                            if *action == MenuAction::ToggleAutoFormatPlaces {
+                                let item = CheckMenuItem::with_id(
+                                    action.id(),
+                                    action.title(),
+                                    true,
+                                    true,
+                                    accel,
+                                );
+                                sub.append(&item)?;
+                                auto_format = Some(item);
+                                continue;
+                            }
                             let item = MenuItem::with_id(action.id(), action.title(), true, accel);
                             // The app menu gets the standard Hide items
                             // between About and Quit.
@@ -243,6 +265,7 @@ mod native {
                 undo: undo.expect("Edit menu has Undo"),
                 redo: redo.expect("Edit menu has Redo"),
                 enabled: None,
+                auto_format: auto_format.expect("View menu has Auto-format Places"),
                 rx,
             })
         }
@@ -258,6 +281,13 @@ mod native {
                 self.undo.set_enabled(undo);
                 self.redo.set_enabled(redo);
                 self.enabled = Some((undo, redo));
+            }
+        }
+
+        /// Shows the "Auto-format Places" setting as a check mark.
+        pub fn set_auto_format_places(&mut self, on: bool) {
+            if self.auto_format.is_checked() != on {
+                self.auto_format.set_checked(on);
             }
         }
     }

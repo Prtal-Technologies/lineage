@@ -1,15 +1,16 @@
 //! The Lineage desktop UI: toolbar, tree canvas and inspector.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Key, KeyboardShortcut, Modifiers,
     Pos2, Rect, Sense, Stroke, StrokeKind,
 };
 use lineage_core::{
-    card, CardText, ExportFormat, GedcomImportResult, History, MarriageData, PersonData, PersonId,
-    Restored, TreeDocument, TreeLayout, TreeLayoutEngine, FILE_EXTENSION, GEDCOM_EXTENSION,
-    MAX_PARENTS,
+    card, normalize_place, suggest_places, CardText, ExportFormat, GedcomImportResult, History,
+    MarriageData, PersonData, PersonId, PlaceSource, Restored, TreeDocument, TreeLayout,
+    TreeLayoutEngine, FILE_EXTENSION, GEDCOM_EXTENSION, MAX_PARENTS,
 };
 
 use crate::camera::Camera;
@@ -105,7 +106,24 @@ impl TextField {
     fn widget_id(self) -> egui::Id {
         egui::Id::unique(("inspector_field", self))
     }
+
+    /// Place fields get autocomplete and are auto-formatted on blur.
+    fn is_place(self) -> bool {
+        matches!(
+            self,
+            TextField::BirthPlace | TextField::DeathPlace | TextField::MarriagePlace(_)
+        )
+    }
 }
+
+/// Storage key of the "Auto-format places" setting.
+pub const AUTO_FORMAT_PLACES_KEY: &str = "lineage.auto_format_places";
+
+/// Most suggestions shown below a place field.
+const PLACE_SUGGESTION_LIMIT: usize = 8;
+
+/// Distinct places of the tree with counts, shared with the popup closure.
+type TreePlaces = Arc<Vec<(String, usize)>>;
 
 /// Widget id of the toolbar search field.
 fn search_id() -> egui::Id {
@@ -177,6 +195,10 @@ pub struct LineageApp {
     revision: u64,
     /// (revision, selected, kind, query) -> valid link candidates.
     link_cache: Option<(LinkCacheKey, Vec<PersonId>)>,
+    /// (revision, distinct places) for place autocomplete.
+    places_cache: Option<(u64, TreePlaces)>,
+    /// Normalise a place field's text when it loses focus after an edit.
+    auto_format_places: bool,
 
     theme: Theme,
     /// Theme last pushed to egui, so it is applied only on change.
@@ -229,6 +251,8 @@ impl LineageApp {
             link_query: String::new(),
             revision: 0,
             link_cache: None,
+            places_cache: None,
+            auto_format_places: true,
             theme: Theme::default(),
             theme_applied: None,
             show_about: false,
@@ -533,12 +557,14 @@ impl LineageApp {
             ));
             return false;
         }
+        // Close any typing session (auto-formatting a place field inside its
+        // step) before writing, so the file holds what the inspector will
+        // show and later keystrokes start a new step that marks the
+        // document modified again.
+        self.end_text_edit_on_blur();
         match lineage_core::save(&self.doc, path) {
             Ok(()) => {
                 self.path = Some(path.to_path_buf());
-                // Close any typing session so later keystrokes start a new
-                // undo step and correctly mark the document modified again.
-                self.end_text_edit();
                 self.history.mark_saved();
                 self.status = format!("Saved {}", display_file(path));
                 true
@@ -552,8 +578,9 @@ impl LineageApp {
 
     /// Runs `action` now, or asks to discard unsaved changes first.
     fn request(&mut self, action: PendingAction) {
-        // Flush a no-op typing session first so it can't fake unsaved changes.
-        self.end_text_edit();
+        // Flush the typing session first (formatting a place field) so a
+        // no-op session can't fake unsaved changes.
+        self.end_text_edit_on_blur();
         if self.is_modified() {
             self.confirm_discard = Some(action);
         } else {
@@ -579,6 +606,18 @@ impl LineageApp {
     fn toggle_theme(&mut self) {
         self.theme = self.theme.toggled();
         self.status = format!("{} theme", self.theme.label());
+    }
+
+    pub fn set_auto_format_places(&mut self, on: bool) {
+        self.auto_format_places = on;
+    }
+
+    fn toggle_auto_format_places(&mut self) {
+        self.auto_format_places = !self.auto_format_places;
+        self.status = format!(
+            "Auto-format places {}",
+            if self.auto_format_places { "on" } else { "off" }
+        );
     }
 
     fn palette(&self) -> &'static Palette {
@@ -616,6 +655,7 @@ impl LineageApp {
             );
             if let Some(menu) = &mut self.native_menu {
                 menu.set_undo_redo(undo, redo);
+                menu.set_auto_format_places(self.auto_format_places);
             }
         }
     }
@@ -671,6 +711,7 @@ impl LineageApp {
             MenuAction::ZoomIn => self.request_zoom(KEY_ZOOM_STEP),
             MenuAction::ZoomOut => self.request_zoom(1.0 / KEY_ZOOM_STEP),
             MenuAction::ToggleTheme => self.toggle_theme(),
+            MenuAction::ToggleAutoFormatPlaces => self.toggle_auto_format_places(),
         }
     }
 
@@ -692,7 +733,7 @@ impl LineageApp {
 
     /// Runs a document mutation, recording an undo step if it succeeds.
     fn mutate<T, E>(&mut self, f: impl FnOnce(&mut TreeDocument) -> Result<T, E>) -> Result<T, E> {
-        self.end_text_edit();
+        self.end_text_edit_on_blur();
         let before = self.doc.clone();
         let r = f(&mut self.doc);
         if r.is_ok() {
@@ -702,19 +743,37 @@ impl LineageApp {
     }
 
     /// Opens a typing session for `field` of `id` unless it is already the
-    /// open one; opening records one undo step for the whole session.
-    fn begin_text_edit(&mut self, id: PersonId, field: TextField) {
-        if self.text_edit != Some((id, field)) {
-            self.end_text_edit();
-            self.history.record(self.doc.clone(), self.selected);
-            self.text_edit = Some((id, field));
+    /// open one; opening records one undo step for the whole session. A
+    /// previous session is finished as if its field lost focus (a place is
+    /// auto-formatted in that session's step); returns that session.
+    fn begin_text_edit(&mut self, id: PersonId, field: TextField) -> Option<(PersonId, TextField)> {
+        if self.text_edit == Some((id, field)) {
+            return None;
         }
+        let previous = self.text_edit;
+        self.end_text_edit_on_blur();
+        self.history.record(self.doc.clone(), self.selected);
+        self.text_edit = Some((id, field));
+        previous
     }
 
     /// Applies an inspector text edit. The first change in a field opens a
     /// session and records one undo step; further keystrokes extend it.
-    fn edit_text(&mut self, id: PersonId, field: TextField, data: PersonData) {
-        self.begin_text_edit(id, field);
+    fn edit_text(&mut self, id: PersonId, field: TextField, mut data: PersonData) {
+        // `data` was copied before the previous session was finished: keep
+        // that field's (possibly auto-formatted) value from the document.
+        if let Some((prev_id, prev)) = self.begin_text_edit(id, field) {
+            if prev_id == id && prev != field {
+                if let (Some(cur), Some(slot)) = (
+                    self.doc
+                        .person(id)
+                        .and_then(|p| person_field(&p.data, prev)),
+                    person_field_mut(&mut data, prev),
+                ) {
+                    *slot = cur.clone();
+                }
+            }
+        }
         if self.doc.update_person(id, data).is_ok() {
             self.revision += 1;
             self.refresh_search();
@@ -728,11 +787,76 @@ impl LineageApp {
         id: PersonId,
         partner: PersonId,
         field: TextField,
-        data: MarriageData,
+        mut data: MarriageData,
     ) {
-        self.begin_text_edit(id, field);
+        // As in `edit_text`: keep the place just auto-formatted when the
+        // date of the same partnership starts a session in the same frame.
+        if let Some((prev_id, prev)) = self.begin_text_edit(id, field) {
+            if prev_id == id && prev == TextField::MarriagePlace(partner) && prev != field {
+                if let Some(cur) = self.doc.marriage(id, partner) {
+                    data.place = cur.place.clone();
+                }
+            }
+        }
         if self.doc.set_marriage(id, partner, data).is_ok() {
             self.revision += 1;
+        }
+    }
+
+    /// Closes the typing session because its field lost focus. A place
+    /// field is auto-formatted first (when enabled), inside the session's
+    /// undo step, so typing plus formatting undo together.
+    fn end_text_edit_on_blur(&mut self) {
+        if let Some((id, field)) = self.text_edit.filter(|(_, f)| f.is_place()) {
+            if self.auto_format_places {
+                self.normalize_place_field(id, field);
+            }
+        }
+        self.end_text_edit();
+    }
+
+    /// Normalises the place in `field` of `id` in the open session.
+    fn normalize_place_field(&mut self, id: PersonId, field: TextField) {
+        if let TextField::MarriagePlace(partner) = field {
+            let Some(mut m) = self.doc.marriage(id, partner).cloned() else {
+                return;
+            };
+            let place = normalize_place(&m.place);
+            if place != m.place {
+                m.place = place;
+                if self.doc.set_marriage(id, partner, m).is_ok() {
+                    self.revision += 1;
+                }
+            }
+            return;
+        }
+        let Some(mut data) = self.doc.person(id).map(|p| p.data.clone()) else {
+            return;
+        };
+        let text = match field {
+            TextField::BirthPlace => &mut data.birth_place,
+            TextField::DeathPlace => &mut data.death_place,
+            _ => return,
+        };
+        let place = normalize_place(text);
+        if place != *text {
+            *text = place;
+            if self.doc.update_person(id, data).is_ok() {
+                self.revision += 1;
+                self.refresh_search();
+            }
+        }
+    }
+
+    /// Distinct places of the tree, recomputed only after a change.
+    fn tree_places(&mut self) -> TreePlaces {
+        match &self.places_cache {
+            Some((rev, places)) if *rev == self.revision => places.clone(),
+            _ => {
+                let places = Arc::new(self.doc.distinct_places());
+                self.places_cache = Some((self.revision, places.clone()));
+                places
+            }
         }
     }
 
@@ -1066,8 +1190,9 @@ impl LineageApp {
         if !ctx.input(|i| i.viewport().close_requested()) || self.allow_close {
             return;
         }
-        // Flush a no-op typing session first so it can't fake unsaved changes.
-        self.end_text_edit();
+        // Flush the typing session first (formatting a place field) so a
+        // no-op session can't fake unsaved changes.
+        self.end_text_edit_on_blur();
         if self.is_modified() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_discard = Some(PendingAction::Quit);
@@ -1179,6 +1304,18 @@ impl LineageApp {
             {
                 self.toggle_theme();
             }
+            ui.menu_button("Settings", |ui| {
+                let mut on = self.auto_format_places;
+                if ui
+                    .checkbox(&mut on, "Auto-format places")
+                    .on_hover_text(
+                        "Tidy spacing and capitalisation of a place when you leave its field",
+                    )
+                    .changed()
+                {
+                    self.toggle_auto_format_places();
+                }
+            });
             ui.separator();
 
             let resp = ui.add(
@@ -1233,6 +1370,7 @@ impl LineageApp {
             clear_text_undo(ui.ctx(), &self.doc.partners_of(id));
         }
 
+        let places = self.tree_places();
         // Edit a copy so the pre-edit document is still intact when the
         // first keystroke of a session records its undo step.
         if let Some(mut data) = self.doc.person(id).map(|p| p.data.clone()) {
@@ -1271,11 +1409,7 @@ impl LineageApp {
                     track(&r, TextField::Birth);
                     ui.end_row();
                     ui.label("Birth place");
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut data.birth_place)
-                            .id(TextField::BirthPlace.widget_id())
-                            .desired_width(f32::INFINITY),
-                    );
+                    let r = place_field(ui, &mut data.birth_place, TextField::BirthPlace, &places);
                     track(&r, TextField::BirthPlace);
                     ui.end_row();
                     ui.label("Died");
@@ -1287,11 +1421,7 @@ impl LineageApp {
                     track(&r, TextField::Death);
                     ui.end_row();
                     ui.label("Death place");
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut data.death_place)
-                            .id(TextField::DeathPlace.widget_id())
-                            .desired_width(f32::INFINITY),
-                    );
+                    let r = place_field(ui, &mut data.death_place, TextField::DeathPlace, &places);
                     track(&r, TextField::DeathPlace);
                     ui.end_row();
                 });
@@ -1442,6 +1572,7 @@ impl LineageApp {
     ) -> Option<(PersonId, TextField, MarriageData)> {
         // Edit a copy, as for the person fields above.
         let mut data = self.doc.marriage(id, partner)?.clone();
+        let places = self.tree_places();
         let mut edited = None;
         ui.indent(("marriage", partner), |ui| {
             egui::Grid::new(("marriage_fields", partner))
@@ -1454,11 +1585,15 @@ impl LineageApp {
                     ];
                     for (label, field, text) in fields {
                         ui.label(label);
-                        let r = ui.add(
-                            egui::TextEdit::singleline(text)
-                                .id(field.widget_id())
-                                .desired_width(f32::INFINITY),
-                        );
+                        let r = if field.is_place() {
+                            place_field(ui, text, field, &places)
+                        } else {
+                            ui.add(
+                                egui::TextEdit::singleline(text)
+                                    .id(field.widget_id())
+                                    .desired_width(f32::INFINITY),
+                            )
+                        };
                         if r.changed() {
                             edited = Some(field);
                         }
@@ -2012,9 +2147,10 @@ impl eframe::App for LineageApp {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(crate::theme::STORAGE_KEY, self.theme.key().to_owned());
+        storage.set_string(AUTO_FORMAT_PLACES_KEY, self.auto_format_places.to_string());
     }
 
-    /// Only the theme (and window geometry) persist, not egui widget state.
+    /// Only settings (and window geometry) persist, not egui widget state.
     fn persist_egui_memory(&self) -> bool {
         false
     }
@@ -2078,7 +2214,7 @@ impl LineageApp {
         // Typing session ends once its field loses focus (blur, selecting
         // another person, clicking elsewhere).
         if self.text_edit.is_some() && self.text_edit != self.text_focus {
-            self.end_text_edit();
+            self.end_text_edit_on_blur();
         }
 
         self.dialogs(&ctx);
@@ -2092,6 +2228,76 @@ fn is_gedcom_path(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         e.eq_ignore_ascii_case(GEDCOM_EXTENSION) || e.eq_ignore_ascii_case("gedcom")
     })
+}
+
+/// The text of a person's own inspector field.
+fn person_field(data: &PersonData, field: TextField) -> Option<&String> {
+    Some(match field {
+        TextField::Name => &data.name,
+        TextField::Birth => &data.birth,
+        TextField::BirthPlace => &data.birth_place,
+        TextField::Death => &data.death,
+        TextField::DeathPlace => &data.death_place,
+        TextField::Notes => &data.notes,
+        TextField::MarriageDate(_) | TextField::MarriagePlace(_) => return None,
+    })
+}
+
+fn person_field_mut(data: &mut PersonData, field: TextField) -> Option<&mut String> {
+    Some(match field {
+        TextField::Name => &mut data.name,
+        TextField::Birth => &mut data.birth,
+        TextField::BirthPlace => &mut data.birth_place,
+        TextField::Death => &mut data.death,
+        TextField::DeathPlace => &mut data.death_place,
+        TextField::Notes => &mut data.notes,
+        TextField::MarriageDate(_) | TextField::MarriagePlace(_) => return None,
+    })
+}
+
+/// A single-line place field with a suggestion popup below it: tree places
+/// and gazetteer matches for the text typed so far. Up/Down select, Enter
+/// or Tab (or a click) accepts, Escape hides the popup until the text
+/// changes. An accepted suggestion replaces the whole text and is reported
+/// as a change of the returned response, so it joins the typing session.
+fn place_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    field: TextField,
+    places: &[(String, usize)],
+) -> egui::Response {
+    let output = egui::CompletionPopup::new(field.widget_id())
+        // The whole text before the cursor is the query.
+        .word_boundary(|_| false)
+        .align(egui::RectAlign::BOTTOM_START)
+        .show(
+            ui,
+            egui::TextEdit::singleline(text).desired_width(f32::INFINITY),
+            |query| {
+                // Only complete while typing at the end of the text, since
+                // accepting replaces everything before the cursor.
+                if query.word_range.end.0 != query.text.chars().count() {
+                    return Vec::new();
+                }
+                suggest_places(query.text, places, PLACE_SUGGESTION_LIMIT)
+                    .into_iter()
+                    .map(|s| {
+                        let suggestion = egui::Suggestion::new(s.text);
+                        match s.source {
+                            PlaceSource::Tree { count } => {
+                                suggestion.description(format!("{count}× in tree"))
+                            }
+                            PlaceSource::Gazetteer => suggestion,
+                        }
+                    })
+                    .collect()
+            },
+        );
+    let mut response = output.text_edit.response.response;
+    if output.accepted.is_some() {
+        response.mark_changed();
+    }
+    response
 }
 
 /// Label for a link candidate: id first so duplicate names are distinguishable.
@@ -3597,6 +3803,329 @@ mod tests {
         assert!(app.about_icon.is_some(), "icon texture uploaded");
         press(&mut app, &ctx, Key::Escape, Modifiers::NONE);
         assert!(!app.show_about, "Escape closes it");
+    }
+
+    // ----- place autocomplete and auto-format --------------------------
+
+    #[test]
+    fn blur_normalizes_place_within_the_typing_step() {
+        let (mut app, a) = app_with_person();
+        let start = app.history.undo_len();
+        type_into(&mut app, a, TextField::BirthPlace, "  chicago ,  il , usa ");
+        app.end_text_edit_on_blur();
+        let place = |app: &LineageApp| app.doc.person(a).unwrap().data.birth_place.clone();
+        assert_eq!(place(&app), "Chicago, IL, USA");
+        assert_eq!(
+            app.history.undo_len(),
+            start + 1,
+            "typing + format = one step"
+        );
+        app.undo();
+        assert_eq!(place(&app), "", "one undo reverts typing and formatting");
+        app.redo();
+        assert_eq!(
+            place(&app),
+            "Chicago, IL, USA",
+            "redo restores the formatted text"
+        );
+        assert_eq!(app.history.undo_len(), start + 1);
+    }
+
+    #[test]
+    fn blur_normalizes_marriage_place_and_leaves_other_fields_alone() {
+        let (mut app, a) = app_with_person();
+        let b = app
+            .mutate(|d| d.add_partner(a, PersonData::named("B")))
+            .unwrap();
+        let start = app.history.undo_len();
+        type_marriage(&mut app, a, TextField::MarriagePlace(b), "st. louis,mo");
+        app.end_text_edit_on_blur();
+        assert_eq!(app.doc.marriage(a, b).unwrap().place, "St. Louis, MO");
+        assert_eq!(app.history.undo_len(), start + 1);
+        app.undo();
+        assert_eq!(app.doc.marriage(a, b).unwrap().place, "");
+
+        type_into(&mut app, a, TextField::Notes, "  lower  case ");
+        app.end_text_edit_on_blur();
+        assert_eq!(app.doc.person(a).unwrap().data.notes, "  lower  case ");
+    }
+
+    #[test]
+    fn save_while_typing_a_place_formats_it_inside_the_typing_step() {
+        let (mut app, a) = app_with_person();
+        let start = app.history.undo_len();
+        type_into(&mut app, a, TextField::BirthPlace, "leeds ,  england");
+        let path = temp_path("place-save");
+        assert!(app.save_to(&path));
+        assert_eq!(birth_place(&app, a), "Leeds, England");
+        let saved = lineage_core::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            saved.person(a).unwrap().data.birth_place,
+            "Leeds, England",
+            "the file holds the formatted place"
+        );
+        assert!(
+            !app.is_modified(),
+            "formatting is saved, not a pending change"
+        );
+        assert_eq!(
+            app.history.undo_len(),
+            start + 1,
+            "typing + format = one step"
+        );
+        app.undo();
+        assert_eq!(birth_place(&app, a), "");
+    }
+
+    #[test]
+    fn new_and_close_confirmation_format_the_focused_place_first() {
+        let (mut app, a) = app_with_person();
+        let start = app.history.undo_len();
+        type_into(&mut app, a, TextField::DeathPlace, "york");
+        app.request(PendingAction::New);
+        assert_eq!(app.confirm_discard, Some(PendingAction::New));
+        assert_eq!(app.doc.person(a).unwrap().data.death_place, "York");
+        assert_eq!(app.history.undo_len(), start + 1);
+        app.confirm_discard = None;
+
+        let b = app
+            .mutate(|d| d.add_partner(a, PersonData::named("B")))
+            .unwrap();
+        let start = app.history.undo_len();
+        type_marriage(&mut app, a, TextField::MarriagePlace(b), "ely");
+        request_close(&mut app);
+        assert_eq!(app.confirm_discard, Some(PendingAction::Quit));
+        assert_eq!(app.doc.marriage(a, b).unwrap().place, "Ely");
+        assert_eq!(app.history.undo_len(), start + 1);
+    }
+
+    #[test]
+    fn switching_fields_in_one_frame_keeps_the_formatted_place() {
+        let (mut app, a) = app_with_person();
+        let start = app.history.undo_len();
+        type_into(&mut app, a, TextField::BirthPlace, "leeds");
+        // The inspector copied the person before the place session was
+        // finished: that copy still holds the unformatted place.
+        let mut stale = app.doc.person(a).unwrap().data.clone();
+        stale.name.push('X');
+        app.edit_text(a, TextField::Name, stale);
+        let data = &app.doc.person(a).unwrap().data;
+        assert_eq!(data.birth_place, "Leeds", "formatted, not overwritten");
+        assert!(data.name.ends_with('X'));
+        assert_eq!(app.history.undo_len(), start + 2, "one step per field");
+        app.undo();
+        let data = &app.doc.person(a).unwrap().data;
+        assert_eq!(data.birth_place, "Leeds");
+        assert!(!data.name.ends_with('X'));
+        app.undo();
+        assert_eq!(birth_place(&app, a), "");
+
+        // Same for a partnership's place followed by its date.
+        let b = app
+            .mutate(|d| d.add_partner(a, PersonData::named("B")))
+            .unwrap();
+        type_marriage(&mut app, a, TextField::MarriagePlace(b), "ely");
+        let mut stale = app.doc.marriage(a, b).unwrap().clone();
+        stale.date.push('1');
+        app.edit_marriage(a, b, TextField::MarriageDate(b), stale);
+        let m = app.doc.marriage(a, b).unwrap();
+        assert_eq!((m.place.as_str(), m.date.as_str()), ("Ely", "1"));
+    }
+
+    #[test]
+    fn switching_fields_through_the_ui_formats_the_place_left() {
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::DeathPlace, "zzqx  town");
+        // Click-free switch: focus another field and type in the same frame.
+        ctx.memory_mut(|m| m.request_focus(TextField::Notes.widget_id()));
+        run_frame(&mut app, &ctx, vec![egui::Event::Text("n".into())]);
+        run_frame(&mut app, &ctx, vec![]);
+        let data = &app.doc.person(a).unwrap().data;
+        assert_eq!(data.death_place, "Zzqx Town");
+        assert_eq!(data.notes, "n");
+    }
+
+    #[test]
+    fn already_formatted_place_and_disabled_setting_are_left_as_typed() {
+        let (mut app, a) = app_with_person();
+        type_into(&mut app, a, TextField::DeathPlace, "McAllen, Texas");
+        app.end_text_edit_on_blur();
+        assert_eq!(
+            app.doc.person(a).unwrap().data.death_place,
+            "McAllen, Texas"
+        );
+
+        app.toggle_auto_format_places();
+        assert!(!app.auto_format_places);
+        type_into(&mut app, a, TextField::BirthPlace, " leeds ,england");
+        app.end_text_edit_on_blur();
+        assert_eq!(
+            app.doc.person(a).unwrap().data.birth_place,
+            " leeds ,england"
+        );
+    }
+
+    #[test]
+    fn undo_closing_a_place_session_does_not_reformat_or_clear_redo() {
+        let (mut app, a) = app_with_person();
+        type_into(&mut app, a, TextField::BirthPlace, "leeds");
+        app.end_text_edit_on_blur();
+        type_into(&mut app, a, TextField::BirthPlace, ", england");
+        app.undo();
+        // The field then blurs; the session is already closed by undo.
+        app.end_text_edit_on_blur();
+        assert_eq!(app.doc.person(a).unwrap().data.birth_place, "Leeds");
+        assert!(app.history.can_redo(), "redo survives the blur");
+    }
+
+    #[test]
+    fn auto_format_setting_toggles_from_menu_and_persists() {
+        #[derive(Default)]
+        struct Mem(std::collections::HashMap<String, String>);
+        impl eframe::Storage for Mem {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.to_owned(), value);
+            }
+            fn remove_string(&mut self, key: &str) {
+                self.0.remove(key);
+            }
+            fn flush(&mut self) {}
+        }
+        let mut app = LineageApp::new(None);
+        assert!(app.auto_format_places, "on by default");
+        let ctx = egui::Context::default();
+        dispatch_frame(&mut app, &ctx, MenuAction::ToggleAutoFormatPlaces);
+        assert!(!app.auto_format_places);
+        let mut mem = Mem::default();
+        eframe::App::save(&mut app, &mut mem);
+        assert_eq!(mem.0[AUTO_FORMAT_PLACES_KEY], "false");
+        dispatch_frame(&mut app, &ctx, MenuAction::ToggleAutoFormatPlaces);
+        eframe::App::save(&mut app, &mut mem);
+        assert_eq!(mem.0[AUTO_FORMAT_PLACES_KEY], "true");
+    }
+
+    /// An app showing person A (selected) with the given field focused and
+    /// `text` typed into it through egui, so its suggestion popup is open.
+    fn typed_place(app: &mut LineageApp, ctx: &egui::Context, field: TextField, text: &str) {
+        run_frame(app, ctx, vec![]);
+        ctx.memory_mut(|m| m.request_focus(field.widget_id()));
+        run_frame(app, ctx, vec![]);
+        run_frame(app, ctx, vec![egui::Event::Text(text.into())]);
+        // The popup intercepts keys from the frame after it opens.
+        run_frame(app, ctx, vec![]);
+    }
+
+    fn popup_rect(ctx: &egui::Context, field: TextField) -> Option<Rect> {
+        let id = field.widget_id().with("completion_popup");
+        ctx.memory(|m| m.area_rect(id))
+    }
+
+    fn birth_place(app: &LineageApp, id: PersonId) -> String {
+        app.doc.person(id).unwrap().data.birth_place.clone()
+    }
+
+    #[test]
+    fn tab_accepts_first_suggestion_preferring_tree_places() {
+        let (mut app, a) = app_with_person();
+        let b = app
+            .mutate(|d| d.add_person(PersonData::named("B")))
+            .unwrap();
+        let mut data = app.doc.person(b).unwrap().data.clone();
+        data.death_place = "Chiswick, London".into();
+        app.mutate(|d| d.update_person(b, data)).unwrap();
+        app.selected = Some(a);
+        let start = app.history.undo_len();
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::BirthPlace, "chi");
+        assert_eq!(birth_place(&app, a), "chi");
+        press(&mut app, &ctx, Key::Tab, Modifiers::NONE);
+        assert_eq!(birth_place(&app, a), "Chiswick, London", "tree place first");
+        assert_eq!(
+            app.text_focus,
+            Some((a, TextField::BirthPlace)),
+            "Tab accepted instead of moving focus"
+        );
+        assert_eq!(
+            app.history.undo_len(),
+            start + 1,
+            "typing + accept = one step"
+        );
+        app.undo();
+        assert_eq!(birth_place(&app, a), "");
+        app.redo();
+        assert_eq!(birth_place(&app, a), "Chiswick, London");
+    }
+
+    #[test]
+    fn arrow_keys_select_and_enter_accepts() {
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::BirthPlace, "chi");
+        // Gazetteer order: "Chicago, Illinois, USA", "Chile", "China", …
+        press(&mut app, &ctx, Key::ArrowDown, Modifiers::NONE);
+        press(&mut app, &ctx, Key::ArrowDown, Modifiers::NONE);
+        press(&mut app, &ctx, Key::ArrowUp, Modifiers::NONE);
+        press(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(birth_place(&app, a), "Chile");
+        assert_eq!(
+            app.text_focus,
+            Some((a, TextField::BirthPlace)),
+            "focus kept"
+        );
+    }
+
+    #[test]
+    fn escape_hides_popup_and_enter_then_blurs_with_formatting() {
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::BirthPlace, "chi");
+        press(&mut app, &ctx, Key::Escape, Modifiers::NONE);
+        press(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            birth_place(&app, a),
+            "Chi",
+            "kept typed text, formatted on blur"
+        );
+        assert_eq!(app.text_edit, None, "session closed");
+    }
+
+    #[test]
+    fn clicking_a_suggestion_accepts_it_into_the_marriage_place() {
+        let (mut app, a) = app_with_person();
+        let b = app
+            .mutate(|d| d.add_partner(a, PersonData::named("B")))
+            .unwrap();
+        app.selected = Some(a);
+        let field = TextField::MarriagePlace(b);
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, field, "züri");
+        let rect = popup_rect(&ctx, field).expect("popup shown");
+        let at = rect.center();
+        run_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            run_frame(
+                &mut app,
+                &ctx,
+                vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        assert_eq!(app.doc.marriage(a, b).unwrap().place, "Zürich, Switzerland");
+        assert_eq!(
+            app.text_focus,
+            Some((a, field)),
+            "click kept focus in the field"
+        );
     }
 
     #[test]

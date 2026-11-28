@@ -1413,9 +1413,9 @@ impl LineageApp {
                 } else {
                     visuals.text_color()
                 };
-                // Same lines and offsets as the image exports; the card
-                // text is laid out in world units and scaled by the zoom.
-                let text = CardText::new(person, r.width() / z);
+                // Same lines and offsets as the image exports, fitted to
+                // the card with the widths egui actually draws.
+                let text = card_text(ui.ctx(), person, r.width() / z, z);
                 painter.text(
                     r.center() + vec2(0.0, text.name_offset() * z),
                     Align2::CENTER_CENTER,
@@ -1926,6 +1926,24 @@ fn with_export_extension(path: &Path, format: ExportFormat) -> PathBuf {
     p
 }
 
+/// Card text for `person` on a card `card_w` world units wide, fitted
+/// with the width egui lays the text out at zoom `z`.
+fn card_text(ctx: &egui::Context, person: &lineage_core::Person, card_w: f32, z: f32) -> CardText {
+    CardText::new(person, card_w, &mut |t, size| {
+        drawn_width(ctx, t, size, z) / z
+    })
+}
+
+/// On-screen width in pixels of `text` at world font `size` and zoom `z`.
+fn drawn_width(ctx: &egui::Context, text: &str, size: f32, z: f32) -> f32 {
+    let font = FontId::proportional((size * z).max(1.0));
+    ctx.fonts_mut(|f| {
+        f.layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+            .size()
+            .x
+    })
+}
+
 fn display_file(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1956,49 +1974,67 @@ mod tests {
 
     #[test]
     fn canvas_cards_show_full_dates_within_the_card() {
+        let w23 = "W".repeat(23);
+        let people = [
+            ("Eleanor", "February 15, 1944", "April 26, 2020"),
+            ("Theodore", "September 28, 1939", "September 28, 2020"),
+            ("Short", "1944", "2020"),
+            (&w23, &w23, &w23),
+            (
+                "山田太郎山田太郎山田太郎山田太郎",
+                "一九四四年二月十五日",
+                "二〇二〇年四月二十六日",
+            ),
+            (&"龍".repeat(40), &"W".repeat(60), ""),
+        ];
         let mut d = TreeDocument::new();
-        let a = d
-            .add_person(PersonData {
-                name: "Eleanor".into(),
-                birth: "February 15, 1944".into(),
-                death: "April 26, 2020".into(),
-                ..PersonData::default()
+        let ids: Vec<_> = people
+            .iter()
+            .map(|(name, birth, death)| {
+                d.add_person(PersonData {
+                    name: name.to_string(),
+                    birth: birth.to_string(),
+                    death: death.to_string(),
+                    ..PersonData::default()
+                })
+                .unwrap()
             })
-            .unwrap();
-        let b = d
-            .add_person(PersonData {
-                name: "Theodore".into(),
-                birth: "September 28, 1939".into(),
-                death: "September 28, 2020".into(),
-                ..PersonData::default()
-            })
-            .unwrap();
+            .collect();
         let layout = TreeLayoutEngine::default().layout(&d);
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
         out.textures_delta.clear();
-        for (id, want) in [
-            (a, ["b. February 15, 1944", "d. April 26, 2020"]),
-            (b, ["b. September 28, 1939", "d. September 28, 2020"]),
-        ] {
-            let r = layout.rect(id).unwrap();
-            for z in [0.5_f32, 1.0, 2.0] {
-                // The canvas builds the text from the on-screen width.
-                let screen_w = r.w * z;
-                let text = CardText::new(d.person(id).unwrap(), screen_w / z);
-                assert_eq!(text.dates, want);
-                let font = FontId::proportional(card::DATE_SIZE * z);
-                for line in &text.dates {
-                    assert!(!line.contains('…'));
-                    let w = ctx.fonts_mut(|f| {
-                        f.layout_no_wrap(line.clone(), font.clone(), Color32::WHITE)
-                            .size()
-                            .x
-                    });
-                    let room = (r.w - 2.0 * card::TEXT_PADDING) * z;
-                    assert!(w <= room, "{line:?} is {w}px, card text room {room}px");
-                }
-            }
+        for z in [0.25_f32, 0.5, 1.0, 2.0, 4.0] {
+            let texts: Vec<CardText> = ids
+                .iter()
+                .map(|&id| {
+                    let r = layout.rect(id).unwrap();
+                    let text = card_text(&ctx, d.person(id).unwrap(), r.w, z);
+                    // Everything drawn fits the card's padded width on screen.
+                    let room = card::text_room(r.w) * z;
+                    let lines = [(&text.name, card::NAME_SIZE)]
+                        .into_iter()
+                        .chain(text.dates.iter().map(|l| (l, card::DATE_SIZE)));
+                    for (line, size) in lines {
+                        let w = drawn_width(&ctx, line, size, z);
+                        assert!(w <= room + 0.01, "z {z}: {line:?} is {w}px, room {room}px");
+                    }
+                    text
+                })
+                .collect();
+            let dates = |i: usize| texts[i].dates.clone();
+            assert_eq!(
+                dates(0),
+                ["b. February 15, 1944", "d. April 26, 2020"],
+                "z {z}"
+            );
+            assert_eq!(dates(1), ["b. September 28, 1939", "d. September 28, 2020"]);
+            assert_eq!(dates(2), ["1944 – 2020"]);
+            // Wide text is cut by drawn width, not by character count.
+            assert!(texts[3].name.ends_with('…') && !texts[3].name.contains(&w23));
+            assert!(texts[3].dates.iter().all(|l| l.ends_with('…')));
+            assert!(texts[5].name.ends_with('…'));
+            assert!(texts[5].dates[0].ends_with('…'));
         }
     }
 

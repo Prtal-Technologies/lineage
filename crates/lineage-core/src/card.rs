@@ -5,6 +5,10 @@
 //! whole life span (`birth – death`) fits on one line it stays on one;
 //! otherwise it is split into `b. <birth>` and `d. <death>` so full dates
 //! such as "February 15, 1944" and "September 28, 2020" are never cut.
+//!
+//! Fitting uses the real width of the shaped text, supplied by each
+//! renderer as a [`Measure`] function: the canvas measures with egui's
+//! fonts, the exports with the export fonts' glyph advances.
 
 use crate::model::Person;
 
@@ -14,12 +18,13 @@ pub const NAME_SIZE: f32 = 14.0;
 pub const DATE_SIZE: f32 = 11.0;
 /// Horizontal space kept free on each side of the card's text.
 pub const TEXT_PADDING: f32 = 12.0;
-/// Conservative advance of one narrow name character at [`NAME_SIZE`].
-const NAME_CHAR_WIDTH: f32 = 7.5;
-/// Conservative advance of one narrow date character at [`DATE_SIZE`].
-const DATE_CHAR_WIDTH: f32 = 6.0;
 /// Vertical distance between the centres of two stacked date lines.
-const DATE_LINE_STEP: f32 = 14.0;
+const DATE_LINE_STEP: f32 = 15.0;
+/// Appended to text shortened to fit.
+const ELLIPSIS: char = '…';
+
+/// Width in world units of `text` drawn at font size `size` (world units).
+pub type Measure<'a> = dyn FnMut(&str, f32) -> f32 + 'a;
 
 /// The lines drawn on one card.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,10 +36,12 @@ pub struct CardText {
 }
 
 impl CardText {
-    /// Builds the card text for `person` on a card `card_w` units wide.
-    pub fn new(person: &Person, card_w: f32) -> Self {
-        let name = truncate(person.display_name(), name_budget(card_w));
-        let dates = date_lines(&person.data.birth, &person.data.death, card_w);
+    /// Builds the card text for `person` on a card `card_w` units wide,
+    /// measuring text with `measure`.
+    pub fn new(person: &Person, card_w: f32, measure: &mut Measure<'_>) -> Self {
+        let room = text_room(card_w);
+        let name = fit(person.display_name(), NAME_SIZE, room, measure);
+        let dates = date_lines(&person.data.birth, &person.data.death, card_w, measure);
         Self { name, dates }
     }
 
@@ -43,7 +50,7 @@ impl CardText {
         match self.dates.len() {
             0 => 0.0,
             1 => -9.0,
-            _ => -15.0,
+            _ => -16.0,
         }
     }
 
@@ -52,81 +59,66 @@ impl CardText {
         match self.dates.len() {
             0 => Vec::new(),
             1 => vec![11.0],
-            n => (0..n).map(|i| 4.0 + i as f32 * DATE_LINE_STEP).collect(),
+            n => (0..n).map(|i| 3.0 + i as f32 * DATE_LINE_STEP).collect(),
         }
     }
 }
 
-/// Narrow-character budget of the name line.
-fn name_budget(card_w: f32) -> usize {
-    ((card_w / NAME_CHAR_WIDTH) as usize).max(3)
-}
-
-/// Narrow-character budget of one date line, leaving [`TEXT_PADDING`]
-/// free on both sides.
-pub fn date_budget(card_w: f32) -> usize {
-    (((card_w - 2.0 * TEXT_PADDING) / DATE_CHAR_WIDTH) as usize).max(3)
+/// Width available to one text line on a card `card_w` units wide,
+/// leaving [`TEXT_PADDING`] free on both sides.
+pub fn text_room(card_w: f32) -> f32 {
+    (card_w - 2.0 * TEXT_PADDING).max(0.0)
 }
 
 /// Date lines for the given birth and death strings: one `birth – death`
 /// line when it fits the card, else `b. birth` and `d. death` on their
 /// own lines. Only text too long even for its own line is shortened.
-pub fn date_lines(birth: &str, death: &str, card_w: f32) -> Vec<String> {
+pub fn date_lines(birth: &str, death: &str, card_w: f32, measure: &mut Measure<'_>) -> Vec<String> {
     let (b, d) = (birth.trim(), death.trim());
-    let budget = date_budget(card_w);
+    let room = text_room(card_w);
     let lines = match (b.is_empty(), d.is_empty()) {
         (true, true) => return Vec::new(),
         (false, true) => vec![format!("b. {b}")],
         (true, false) => vec![format!("d. {d}")],
         (false, false) => {
             let one = format!("{b} – {d}");
-            if text_width(&one) <= budget {
+            if measure(&one, DATE_SIZE) <= room {
                 vec![one]
             } else {
                 vec![format!("b. {b}"), format!("d. {d}")]
             }
         }
     };
-    lines.iter().map(|l| truncate(l, budget)).collect()
+    lines
+        .iter()
+        .map(|l| fit(l, DATE_SIZE, room, measure))
+        .collect()
 }
 
-/// Whether `c` is drawn about twice as wide as a Latin letter.
-pub fn is_wide(c: char) -> bool {
-    matches!(c as u32,
-        0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF
-        | 0x4E00..=0x9FFF | 0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
-        | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x20000..=0x3FFFD)
-}
-
-fn char_width(c: char) -> usize {
-    if is_wide(c) {
-        2
-    } else {
-        1
-    }
-}
-
-/// Width of `s` in narrow-character units (wide characters count double).
-fn text_width(s: &str) -> usize {
-    s.chars().map(char_width).sum()
-}
-
-/// Shortens `s` to `budget` narrow-character widths, ending with `…`.
-pub fn truncate(s: &str, budget: usize) -> String {
-    if text_width(s) <= budget {
+/// `s` if it is at most `room` wide at font `size`, else its longest
+/// prefix that fits followed by `…` (just `…` if nothing else fits).
+pub fn fit(s: &str, size: f32, room: f32, measure: &mut Measure<'_>) -> String {
+    if measure(s, size) <= room {
         return s.to_owned();
     }
-    let mut t = String::new();
-    let mut used = 1; // room for the ellipsis
-    for c in s.chars() {
-        used += char_width(c);
-        if used > budget {
-            break;
+    let ends: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
+    let shortened = |k: usize| {
+        let mut t = s[..ends[k]].trim_end().to_owned();
+        t.push(ELLIPSIS);
+        t
+    };
+    // Largest k (chars kept) whose shortened form fits; widths grow
+    // with k, so binary search. k = 0 is the bare ellipsis.
+    let (mut lo, mut hi) = (0, ends.len());
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if measure(&shortened(mid), size) <= room {
+            lo = mid;
+        } else {
+            hi = mid;
         }
-        t.push(c);
     }
-    t.push('…');
-    t
+    shortened(lo)
 }
 
 #[cfg(test)]
@@ -136,46 +128,73 @@ mod tests {
 
     const W: f32 = 180.0;
 
-    fn card_w() -> f32 {
-        LayoutConfig::default().node_width
+    /// Fake proportional font: 'W' and CJK are wide, digits/letters
+    /// about half an em.
+    fn fake(s: &str, size: f32) -> f32 {
+        s.chars()
+            .map(|c| match c {
+                'W' | 'M' => 0.95,
+                c if c as u32 >= 0x2E80 => 1.0,
+                _ => 0.5,
+            })
+            .sum::<f32>()
+            * size
+    }
+
+    fn lines(b: &str, d: &str) -> Vec<String> {
+        date_lines(b, d, W, &mut fake)
     }
 
     #[test]
     fn short_life_span_stays_on_one_line() {
-        assert_eq!(date_lines("1944", "2020", W), vec!["1944 – 2020"]);
-        assert_eq!(date_lines(" 1805 ", "", W), vec!["b. 1805"]);
-        assert_eq!(date_lines("", "1890", W), vec!["d. 1890"]);
-        assert!(date_lines(" ", "", W).is_empty());
+        assert_eq!(lines("1944", "2020"), vec!["1944 – 2020"]);
+        assert_eq!(lines(" 1805 ", ""), vec!["b. 1805"]);
+        assert_eq!(lines("", "1890"), vec!["d. 1890"]);
+        assert!(lines(" ", "").is_empty());
     }
 
     #[test]
     fn full_dates_split_onto_two_untruncated_lines() {
-        let lines = date_lines("February 15, 1944", "April 26, 2020", card_w());
-        assert_eq!(lines, vec!["b. February 15, 1944", "d. April 26, 2020"]);
-        let lines = date_lines("September 28, 1901", "September 28, 2020", card_w());
-        assert_eq!(
-            lines,
-            vec!["b. September 28, 1901", "d. September 28, 2020"]
-        );
-        assert!(lines.iter().all(|l| !l.contains('…')));
+        let l = lines("February 15, 1944", "April 26, 2020");
+        assert_eq!(l, vec!["b. February 15, 1944", "d. April 26, 2020"]);
+        let l = lines("September 28, 1901", "September 28, 2020");
+        assert_eq!(l, vec!["b. September 28, 1901", "d. September 28, 2020"]);
     }
 
     #[test]
-    fn longest_month_dates_leave_padding() {
-        // "b. September 28, 2020" with a qualifier still fits with room.
-        let budget = date_budget(card_w());
-        assert!(text_width("d. abt. September 28, 2020") <= budget);
-    }
-
-    #[test]
-    fn absurdly_long_dates_are_still_bounded() {
-        let long = "x".repeat(200);
-        let lines = date_lines(&long, &long, W);
-        assert_eq!(lines.len(), 2);
-        for l in &lines {
-            assert!(l.ends_with('…'));
-            assert_eq!(text_width(l), date_budget(W));
+    fn overlong_text_is_cut_to_the_measured_room() {
+        let room = text_room(W);
+        for s in [
+            "W".repeat(23),
+            "W".repeat(40),
+            "山".repeat(30),
+            "x".repeat(200),
+        ] {
+            for size in [NAME_SIZE, DATE_SIZE] {
+                let t = fit(&s, size, room, &mut fake);
+                assert!(t.ends_with(ELLIPSIS), "{t}");
+                assert!(fake(&t, size) <= room, "{t} too wide");
+                // One more character would not have fitted.
+                let kept = t.chars().count() - 1;
+                let longer: String = s.chars().take(kept + 1).chain([ELLIPSIS]).collect();
+                assert!(fake(&longer, size) > room, "{t} cut too early");
+            }
         }
+        assert_eq!(fit("abc", NAME_SIZE, 1.0, &mut fake), "…");
+        assert_eq!(fit("ab cd", 1.0, 2.0, &mut fake), "ab…");
+    }
+
+    #[test]
+    fn wide_dates_fall_back_to_truncation_per_line() {
+        let wide = "W".repeat(30);
+        let l = lines(&wide, &wide);
+        assert_eq!(l.len(), 2);
+        assert!(l.iter().all(|x| fake(x, DATE_SIZE) <= text_room(W)));
+        let cjk = lines("一九四四年二月十五日", "二〇二〇年四月二十六日");
+        assert_eq!(
+            cjk,
+            ["b. 一九四四年二月十五日", "d. 二〇二〇年四月二十六日"]
+        );
     }
 
     #[test]
@@ -194,22 +213,11 @@ mod tests {
                 .map_or(t.name_offset() + NAME_SIZE / 2.0, |o| o + DATE_SIZE / 2.0);
             assert!(top >= -h / 2.0 + 6.0, "{n} lines: top {top}");
             assert!(bottom <= h / 2.0 - 6.0, "{n} lines: bottom {bottom}");
-            // Lines never overlap.
             let mut prev = t.name_offset() + NAME_SIZE / 2.0;
             for o in offs {
                 assert!(o - DATE_SIZE / 2.0 >= prev, "{n} lines overlap");
                 prev = o + DATE_SIZE / 2.0;
             }
         }
-    }
-
-    #[test]
-    fn wide_characters_count_double_when_truncating() {
-        let name = "山".repeat(30);
-        assert_eq!(truncate(&name, 24), format!("{}…", "山".repeat(11)));
-        assert_eq!(truncate("山田", 4), "山田");
-        assert_eq!(truncate("abc", 3), "abc");
-        assert_eq!(truncate("abcd", 3), "ab…");
-        assert_eq!(truncate("ünïcödé names", 5), "ünïc…");
     }
 }

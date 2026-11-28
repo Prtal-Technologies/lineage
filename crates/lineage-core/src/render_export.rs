@@ -250,6 +250,8 @@ struct Fonts {
     options: usvg::Options<'static>,
     /// `font-family`/`font-weight` attributes selecting the embedded face.
     attrs: String,
+    /// The embedded face, used first for every character.
+    primary: Option<usvg::fontdb::ID>,
 }
 
 /// The embedded face first (so Latin text is identical everywhere), then
@@ -261,6 +263,7 @@ fn fonts() -> &'static Fonts {
         db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(
             epaint_default_fonts::UBUNTU_LIGHT,
         )));
+        let primary = db.faces().next().map(|f| f.id);
         let (family, weight) = db
             .faces()
             .next()
@@ -289,8 +292,52 @@ fn fonts() -> &'static Fonts {
                 ..usvg::Options::default()
             },
             attrs,
+            primary,
         }
     })
+}
+
+/// Measures card text with the export fonts: the sum of each
+/// character's horizontal advance in the face the renderer draws it with
+/// (the embedded face, else the same per-character fallback). Kerning
+/// only ever tightens Latin text, so this never under-estimates it.
+#[derive(Default)]
+pub(crate) struct GlyphMeasure {
+    /// Advance of each character seen so far, in ems.
+    advances: std::collections::HashMap<char, f32>,
+}
+
+impl GlyphMeasure {
+    pub(crate) fn width(&mut self, text: &str, size: f32) -> f32 {
+        text.chars().map(|c| self.advance(c)).sum::<f32>() * size
+    }
+
+    fn advance(&mut self, c: char) -> f32 {
+        *self.advances.entry(c).or_insert_with(|| {
+            let fonts = fonts();
+            let db = &fonts.options.fontdb;
+            let Some(primary) = fonts.primary else {
+                return 0.6; // no fonts at all: a generous guess
+            };
+            let face = if face_has_char(db, primary, c) {
+                primary
+            } else {
+                select_fallback(db, c, &[primary], &is_placeholder_font).unwrap_or(primary)
+            };
+            face_advance(db, face, c).unwrap_or(0.6)
+        })
+    }
+}
+
+/// Horizontal advance of `c` (or `.notdef` when the face lacks it) in ems.
+fn face_advance(db: &usvg::fontdb::Database, id: usvg::fontdb::ID, c: char) -> Option<f32> {
+    db.with_face_data(id, |data, index| {
+        let face = ttf_parser::Face::parse(data, index).ok()?;
+        let glyph = face.glyph_index(c).unwrap_or(ttf_parser::GlyphId(0));
+        let adv = face.glyph_hor_advance(glyph)?;
+        Some(f32::from(adv) / f32::from(face.units_per_em()))
+    })
+    .flatten()
 }
 
 fn parse_svg(svg: &str) -> Result<usvg::Tree, ExportError> {
@@ -370,7 +417,9 @@ fn is_placeholder_family(name: &str) -> bool {
 /// The name and date lines of every card.
 fn card_texts(doc: &TreeDocument) -> impl Iterator<Item = CardText> + '_ {
     let w = TreeLayoutEngine::default().config.node_width;
-    doc.people().map(move |p| CardText::new(p, w))
+    let mut m = GlyphMeasure::default();
+    doc.people()
+        .map(move |p| CardText::new(p, w, &mut |t, size| m.width(t, size)))
 }
 
 /// Number formatting for SVG geometry: at most two decimals, no `-0`.
@@ -526,21 +575,29 @@ fn build_svg(doc: &TreeDocument, layout: &TreeLayout, frame: Frame, font: &str) 
     s.push_str(&format!(
         "<g id=\"people\" {font} text-anchor=\"middle\">\n"
     ));
+    let mut measure = GlyphMeasure::default();
     for person in doc.people() {
         let Some(r) = layout.rect(person.id) else {
             continue;
         };
         let (cx, cy) = r.center();
-        s.push_str(&format!(
-            "<g id=\"person-{}\">\n<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" \
-             rx=\"8\" fill=\"{CARD_FILL}\" stroke=\"{CARD_STROKE}\" stroke-width=\"1\"/>\n",
-            person.id.0,
+        let id = person.id.0;
+        let card = format!(
+            "x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"8\"",
             num(r.x + 0.5),
             num(r.y + 0.5),
             num(r.w - 1.0),
             num(r.h - 1.0)
+        );
+        // Text is clipped to the card, so a viewer substituting a wider
+        // font for the SVG's font list still never draws outside it.
+        s.push_str(&format!(
+            "<g id=\"person-{id}\">\n<rect {card} fill=\"{CARD_FILL}\" \
+             stroke=\"{CARD_STROKE}\" stroke-width=\"1\"/>\n\
+             <clipPath id=\"card-clip-{id}\"><rect {card}/></clipPath>\n\
+             <g clip-path=\"url(#card-clip-{id})\">\n"
         ));
-        let text = CardText::new(person, r.w);
+        let text = CardText::new(person, r.w, &mut |t, size| measure.width(t, size));
         // Baselines placed so each line's x-height is centred on its slot.
         s.push_str(&format!(
             "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"{NAME_COLOR}\">{}</text>\n",
@@ -558,7 +615,7 @@ fn build_svg(doc: &TreeDocument, layout: &TreeLayout, frame: Frame, font: &str) 
                 xml_escape(line)
             ));
         }
-        s.push_str("</g>\n");
+        s.push_str("</g>\n</g>\n");
     }
     s.push_str("</g>\n</g>\n</svg>\n");
     s
@@ -713,8 +770,21 @@ mod tests {
         let mut d = TreeDocument::new();
         d.add_person(PersonData::named("x".repeat(200))).unwrap();
         let svg = export_tree_svg(&d);
-        assert!(svg.contains(&format!("{}…", "x".repeat(23))));
-        assert!(!svg.contains(&"x".repeat(25)));
+        let name = parses(&svg)
+            .descendants()
+            .find(|n| n.has_tag_name("text"))
+            .and_then(|n| n.text().map(str::to_owned))
+            .unwrap();
+        assert!(
+            name.ends_with('…') && name.starts_with("xxxxxxxxxx"),
+            "{name}"
+        );
+        let room = crate::card::text_room(LayoutConfig::default().node_width);
+        let w = GlyphMeasure::default().width(&name, NAME_SIZE);
+        assert!(
+            w <= room && w > room - 10.0,
+            "{name} is {w} wide, room {room}"
+        );
     }
 
     #[test]
@@ -1134,6 +1204,69 @@ mod tests {
         n
     }
 
+    /// Text lines of each card in the rendered tree, with the card's
+    /// bounds, as shaped by usvg with the PNG/PDF fonts.
+    fn rendered_cards(d: &TreeDocument) -> Vec<(usvg::Rect, Vec<usvg::Rect>)> {
+        fn texts(g: &usvg::Group, out: &mut Vec<usvg::Rect>) {
+            for c in g.children() {
+                match c {
+                    usvg::Node::Group(g) => texts(g, out),
+                    usvg::Node::Text(t) => out.push(t.abs_bounding_box()),
+                    _ => {}
+                }
+            }
+        }
+        let layout = layout_of(d);
+        let frame = Frame::padded(layout.bounds, PADDING);
+        let tree = parse_svg(&build_svg(d, &layout, frame, &fonts().attrs)).unwrap();
+        let Some(usvg::Node::Group(people)) = tree.node_by_id("people") else {
+            panic!("people group")
+        };
+        people
+            .children()
+            .iter()
+            .filter_map(|card| {
+                let usvg::Node::Group(card) = card else {
+                    return None;
+                };
+                let rect = card.children().iter().find_map(|c| match c {
+                    usvg::Node::Path(p) => Some(p.abs_bounding_box()),
+                    _ => None,
+                })?;
+                let mut lines = Vec::new();
+                texts(card, &mut lines);
+                Some((rect, lines))
+            })
+            .collect()
+    }
+
+    /// Every line sits inside its card with padding, and none overlap.
+    fn assert_text_inside_cards(d: &TreeDocument, expected_lines: usize) {
+        let mut checked = 0;
+        for (rect, lines) in rendered_cards(d) {
+            let pad = 6.0 * rect.width() / LayoutConfig::default().node_width;
+            for l in &lines {
+                assert!(l.left() >= rect.left() + pad, "{l:?} in {rect:?}");
+                assert!(l.right() <= rect.right() - pad, "{l:?} in {rect:?}");
+                assert!(l.top() >= rect.top() + pad, "{l:?} in {rect:?}");
+                assert!(l.bottom() <= rect.bottom() - pad, "{l:?} in {rect:?}");
+            }
+            for w in lines.windows(2) {
+                assert!(w[0].bottom() <= w[1].top(), "overlap {w:?}");
+            }
+            checked += lines.len();
+        }
+        assert_eq!(checked, expected_lines);
+    }
+
+    fn svg_texts(svg: &str) -> Vec<String> {
+        parses(svg)
+            .descendants()
+            .filter(|n| n.has_tag_name("text"))
+            .filter_map(|n| n.text().map(str::to_owned))
+            .collect()
+    }
+
     #[test]
     fn full_birth_and_death_dates_are_not_truncated_in_exports() {
         let mut d = TreeDocument::new();
@@ -1147,12 +1280,7 @@ mod tests {
         .unwrap();
         d.add_person(person("Short", "1944", "2020")).unwrap();
         let svg = export_tree_svg(&d);
-        let xml = parses(&svg);
-        let texts: Vec<String> = xml
-            .descendants()
-            .filter(|n| n.has_tag_name("text"))
-            .filter_map(|n| n.text().map(str::to_owned))
-            .collect();
+        let texts = svg_texts(&svg);
         for want in [
             "b. February 15, 1944",
             "d. April 26, 2020",
@@ -1166,44 +1294,61 @@ mod tests {
             );
         }
         assert!(!svg.contains('…'), "nothing is truncated:\n{svg}");
+        assert_text_inside_cards(&d, 3 + 3 + 2);
+    }
 
-        // Shaped with the real export fonts, every line sits inside its
-        // card with padding to spare, and lines do not overlap.
-        let layout = layout_of(&d);
-        let frame = Frame::padded(layout.bounds, PADDING);
-        let tree = parse_svg(&build_svg(&d, &layout, frame, &fonts().attrs)).unwrap();
-        let people = tree.node_by_id("people").expect("people group");
-        let usvg::Node::Group(people) = people else {
-            panic!("people is a group")
-        };
-        let mut checked = 0;
-        for card in people.children() {
-            let usvg::Node::Group(card) = card else {
-                continue;
-            };
-            let mut rect = None;
-            let mut lines = Vec::new();
-            for c in card.children() {
-                match c {
-                    usvg::Node::Path(p) => rect = Some(p.abs_bounding_box()),
-                    usvg::Node::Text(t) => lines.push(t.abs_bounding_box()),
-                    _ => {}
-                }
-            }
-            let rect = rect.expect("card rectangle");
-            let pad = 6.0 * rect.width() / LayoutConfig::default().node_width;
-            for l in &lines {
-                assert!(l.left() >= rect.left() + pad, "{l:?} in {rect:?}");
-                assert!(l.right() <= rect.right() - pad, "{l:?} in {rect:?}");
-                assert!(l.top() >= rect.top() + pad, "{l:?} in {rect:?}");
-                assert!(l.bottom() <= rect.bottom() - pad, "{l:?} in {rect:?}");
-            }
-            for w in lines.windows(2) {
-                assert!(w[0].bottom() <= w[1].top(), "overlap {w:?}");
-            }
-            checked += lines.len();
+    #[test]
+    fn wide_latin_and_cjk_text_stays_inside_export_cards() {
+        let mut d = TreeDocument::new();
+        let w23 = "W".repeat(23);
+        d.add_person(person(&w23, &w23, &w23)).unwrap();
+        d.add_person(person(&"W".repeat(60), "WWWW 15, 1944", "MMMM 26, 2020"))
+            .unwrap();
+        d.add_person(person(
+            &"山田太郎".repeat(8),
+            "一九四四年二月十五日",
+            "二〇二〇年四月二十六日",
+        ))
+        .unwrap();
+        d.add_person(person(&"龍".repeat(40), &"龍".repeat(40), ""))
+            .unwrap();
+        let texts = svg_texts(&export_tree_svg(&d));
+        // Wide Latin is cut by measured width, not by a character count.
+        assert!(texts
+            .iter()
+            .any(|t| t.starts_with("WWWW") && t.ends_with('…')));
+        assert!(!texts.iter().any(|t| t.contains(&w23)), "{texts:?}");
+        // Short CJK dates still fit whole when a font for them exists.
+        if missing_glyphs(&d).is_empty() {
+            assert!(
+                texts.iter().any(|t| t == "b. 一九四四年二月十五日"),
+                "{texts:?}"
+            );
         }
-        assert_eq!(checked, 3 + 2 + 2 + 1);
+        assert_text_inside_cards(&d, 3 + 3 + 3 + 2);
+    }
+
+    #[test]
+    fn card_text_is_clipped_to_the_card() {
+        let mut d = TreeDocument::new();
+        let id = d.add_person(person("Ann", "1900", "")).unwrap();
+        let svg = export_tree_svg(&d);
+        let xml = parses(&svg);
+        let clip = format!("card-clip-{}", id.0);
+        assert!(xml
+            .descendants()
+            .any(|n| n.has_tag_name("clipPath") && n.attribute("id") == Some(clip.as_str())));
+        let clipped = xml
+            .descendants()
+            .find(|n| n.attribute("clip-path") == Some(format!("url(#{clip})").as_str()))
+            .expect("clipped text group");
+        assert_eq!(
+            clipped
+                .children()
+                .filter(|n| n.has_tag_name("text"))
+                .count(),
+            2
+        );
     }
 
     #[test]

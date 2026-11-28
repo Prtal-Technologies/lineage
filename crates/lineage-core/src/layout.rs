@@ -550,12 +550,22 @@ mod tests {
 
     #[test]
     fn default_cards_fit_full_birth_and_death_dates() {
-        use crate::card::{date_budget, date_lines, CardText, DATE_SIZE, NAME_SIZE};
+        use crate::card::{date_lines, text_room, CardText, DATE_SIZE, NAME_SIZE};
+        use crate::render_export::GlyphMeasure;
         let c = LayoutConfig::default();
-        // The longest month name, on both lines, fits without truncation.
-        let lines = date_lines("September 28, 1901", "September 28, 2020", c.node_width);
+        let mut m = GlyphMeasure::default();
+        let mut measure = |t: &str, size: f32| m.width(t, size);
+        // The longest month name, on both lines, fits without truncation,
+        // even with a qualifier, measured with the export fonts.
+        let lines = date_lines(
+            "September 28, 1901",
+            "September 28, 2020",
+            c.node_width,
+            &mut measure,
+        );
         assert_eq!(lines, ["b. September 28, 1901", "d. September 28, 2020"]);
-        assert!(date_budget(c.node_width) >= "d. abt. September 28, 2020".len());
+        let longest = measure("d. abt. September 28, 2020", DATE_SIZE);
+        assert!(longest <= text_room(c.node_width), "{longest}");
         // Name plus two date lines fit the card height with padding.
         let mut d = TreeDocument::new();
         let id = d
@@ -568,7 +578,7 @@ mod tests {
             .unwrap();
         let layout = TreeLayoutEngine::default().layout(&d);
         let r = layout.rect(id).unwrap();
-        let text = CardText::new(d.person(id).unwrap(), r.w);
+        let text = CardText::new(d.person(id).unwrap(), r.w, &mut measure);
         assert_eq!(text.dates, ["b. February 15, 1944", "d. April 26, 2020"]);
         let top = text.name_offset() - NAME_SIZE / 2.0;
         let bottom = text.date_offsets()[1] + DATE_SIZE / 2.0;

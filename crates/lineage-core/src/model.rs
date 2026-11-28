@@ -602,6 +602,32 @@ impl TreeDocument {
         Ok(person)
     }
 
+    /// A copy holding only the people in `keep` and the links between
+    /// them, ids unchanged. Used for read-only view projections.
+    pub(crate) fn subset(&self, keep: &BTreeSet<PersonId>) -> TreeDocument {
+        TreeDocument {
+            next_id: self.next_id,
+            people: self
+                .people
+                .iter()
+                .filter(|(id, _)| keep.contains(id))
+                .map(|(id, p)| (*id, p.clone()))
+                .collect(),
+            parent_child: self
+                .parent_child
+                .iter()
+                .filter(|(p, c)| keep.contains(p) && keep.contains(c))
+                .copied()
+                .collect(),
+            partners: self
+                .partners
+                .iter()
+                .filter(|((a, b), _)| keep.contains(a) && keep.contains(b))
+                .map(|(k, m)| (*k, m.clone()))
+                .collect(),
+        }
+    }
+
     // ----- raw access for persistence ----------------------------------
 
     pub(crate) fn next_id(&self) -> u64 {

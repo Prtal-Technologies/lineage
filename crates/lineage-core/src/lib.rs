@@ -19,6 +19,7 @@ pub mod card;
 pub mod dates;
 pub mod duplicates;
 pub mod file;
+pub mod focus;
 mod fuzzy;
 pub mod gedcom;
 pub mod history;
@@ -39,6 +40,7 @@ pub use file::{
     backup_path, load, load_backup, load_or_recover, recover_from_backup, save, write_atomic,
     BackupRecovery, FileError, LoadOutcome, BACKUP_SUFFIX, FILE_EXTENSION,
 };
+pub use focus::{prune_collapsed, BranchFocus, TreeView};
 pub use gedcom::{
     export_gedcom, export_gedcom_as, export_gedcom_report, import_gedcom, load_gedcom_file,
     save_gedcom_file, GedcomError, GedcomExport, GedcomImportResult, GedcomVersion, GedcomWarning,

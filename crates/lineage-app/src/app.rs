@@ -11,12 +11,12 @@ use eframe::egui::{
     Pos2, Rect, Sense, Stroke, StrokeKind,
 };
 use lineage_core::{
-    card, find_relationships, normalize_date, normalize_place, scan_duplicates_with, suggest_dates,
-    suggest_places, CardText, Confidence, DuplicateCandidate, DuplicateScan, ExportFormat,
-    GedcomImportResult, History, MarriageData, NamePart, PersonData, PersonId, PlaceSource,
-    RelationshipPath, RelationshipSummary, Restored, ScanOptions, TreeDocument, TreeError,
-    TreeLayout, TreeLayoutEngine, DEFAULT_CANDIDATE_LIMIT, FILE_EXTENSION, GEDCOM_EXTENSION,
-    MAX_PARENTS, MAX_RELATIONSHIP_PATHS,
+    card, find_relationships, normalize_date, normalize_place, prune_collapsed,
+    scan_duplicates_with, suggest_dates, suggest_places, BranchFocus, CardText, Confidence,
+    DuplicateCandidate, DuplicateScan, ExportFormat, GedcomImportResult, History, MarriageData,
+    NamePart, PersonData, PersonId, PlaceSource, RelationshipPath, RelationshipSummary, Restored,
+    ScanOptions, TreeDocument, TreeError, TreeLayout, TreeLayoutEngine, TreeView,
+    DEFAULT_CANDIDATE_LIMIT, FILE_EXTENSION, GEDCOM_EXTENSION, MAX_PARENTS, MAX_RELATIONSHIP_PATHS,
 };
 
 use crate::camera::Camera;
@@ -172,6 +172,8 @@ impl TextField {
 /// Storage key of the "Auto-format places and dates" setting (the key
 /// predates date formatting and is kept so the saved choice carries over).
 pub const AUTO_FORMAT_PLACES_KEY: &str = "lineage.auto_format_places";
+/// Storage key of the "show minimap" setting.
+pub const MINIMAP_KEY: &str = "lineage.show_minimap";
 
 /// Most suggestions shown below a place field.
 const PLACE_SUGGESTION_LIMIT: usize = 8;
@@ -209,6 +211,52 @@ enum RibbonItem {
     ExportImage,
     /// Menu of app preferences.
     Settings,
+    /// Show a branch of the tree around the selected person.
+    Focus(FocusMode),
+    /// Expand every collapsed branch.
+    ExpandAll,
+}
+
+/// A branch focus offered in the ribbon. All but `All` are built around
+/// the selected person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusMode {
+    All,
+    Ancestors,
+    Descendants,
+    Lineage,
+}
+
+impl FocusMode {
+    fn of(focus: BranchFocus) -> FocusMode {
+        match focus {
+            BranchFocus::All => FocusMode::All,
+            BranchFocus::Ancestors(_) => FocusMode::Ancestors,
+            BranchFocus::Descendants(_) => FocusMode::Descendants,
+            BranchFocus::Lineage(_) => FocusMode::Lineage,
+        }
+    }
+
+    /// The focus of this mode around `anchor`.
+    fn around(self, anchor: PersonId) -> BranchFocus {
+        match self {
+            FocusMode::All => BranchFocus::All,
+            FocusMode::Ancestors => BranchFocus::Ancestors(anchor),
+            FocusMode::Descendants => BranchFocus::Descendants(anchor),
+            FocusMode::Lineage => BranchFocus::Lineage(anchor),
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            FocusMode::All => "Show the whole tree",
+            FocusMode::Ancestors => "Show only the selected person and their ancestors",
+            FocusMode::Descendants => {
+                "Show only the selected person, their descendants and their partners"
+            }
+            FocusMode::Lineage => "Show the selected person's ancestors and descendants",
+        }
+    }
 }
 
 /// A labelled group of ribbon controls.
@@ -251,13 +299,26 @@ const HOME_GROUPS: &[RibbonGroup] = &[
     ),
 ];
 
-const EXPLORE_GROUPS: &[RibbonGroup] = &[group(
-    "Analyze",
-    &[
-        RibbonItem::Action(MenuAction::FindRelationship),
-        RibbonItem::Action(MenuAction::FindDuplicates),
-    ],
-)];
+const EXPLORE_GROUPS: &[RibbonGroup] = &[
+    group(
+        "Analyze",
+        &[
+            RibbonItem::Action(MenuAction::FindRelationship),
+            RibbonItem::Action(MenuAction::FindDuplicates),
+        ],
+    ),
+    group(
+        "Focus",
+        &[
+            RibbonItem::Focus(FocusMode::All),
+            RibbonItem::Focus(FocusMode::Ancestors),
+            RibbonItem::Focus(FocusMode::Descendants),
+            RibbonItem::Focus(FocusMode::Lineage),
+            RibbonItem::ExpandAll,
+        ],
+    ),
+    group("Overview", &[RibbonItem::Action(MenuAction::ToggleMinimap)]),
+];
 
 const DATA_GROUPS: &[RibbonGroup] = &[
     group(
@@ -359,6 +420,18 @@ struct RibbonScroll {
     viewport: Rect,
     content_width: f32,
     offset: f32,
+}
+
+/// Where the canvas drew its overlays in the last frame, for tests.
+#[cfg(test)]
+#[derive(Debug, Default, Clone)]
+struct CanvasLayout {
+    canvas: Option<Rect>,
+    minimap: Option<Rect>,
+    /// The part of the tree the canvas shows, drawn in the minimap.
+    minimap_view: Option<Rect>,
+    badges: Vec<(PersonId, Rect)>,
+    show_all: Option<Rect>,
 }
 
 /// Width of the ribbon search field: wide enough for its hint text.
@@ -474,6 +547,20 @@ pub struct LineageApp {
     ribbon: Ribbon,
     #[cfg(test)]
     ribbon_layout: RibbonLayout,
+    /// Branch of the tree the canvas shows. A view setting: never part of
+    /// the document or its undo history.
+    focus: BranchFocus,
+    /// People whose descendants are folded away on the canvas.
+    collapsed: BTreeSet<PersonId>,
+    /// Who the canvas shows for `focus` and `collapsed`; recomputed with
+    /// the layout.
+    view: TreeView,
+    /// Whether the overview map sits in the canvas corner.
+    show_minimap: bool,
+    /// World point the camera glides to (a minimap click).
+    pan_target: Option<Pos2>,
+    #[cfg(test)]
+    canvas_layout: CanvasLayout,
     #[cfg(target_os = "macos")]
     native_menu: Option<crate::menu::NativeMenu>,
 }
@@ -536,6 +623,13 @@ impl LineageApp {
             ribbon: Ribbon::default(),
             #[cfg(test)]
             ribbon_layout: RibbonLayout::default(),
+            focus: BranchFocus::All,
+            collapsed: BTreeSet::new(),
+            view: TreeView::default(),
+            show_minimap: true,
+            pan_target: None,
+            #[cfg(test)]
+            canvas_layout: CanvasLayout::default(),
             #[cfg(target_os = "macos")]
             native_menu: None,
         };
@@ -575,6 +669,9 @@ impl LineageApp {
         self.show_warnings = false;
         self.import_source = None;
         self.text_undo_epoch += 1;
+        self.focus = BranchFocus::All;
+        self.collapsed.clear();
+        self.pan_target = None;
         self.reset_duplicates();
         self.reset_relationship();
         self.refresh_search();
@@ -927,6 +1024,19 @@ impl LineageApp {
         self.auto_format_places = on;
     }
 
+    pub fn set_show_minimap(&mut self, on: bool) {
+        self.show_minimap = on;
+    }
+
+    fn toggle_minimap(&mut self) {
+        self.show_minimap = !self.show_minimap;
+        self.status = if self.show_minimap {
+            "Minimap shown".into()
+        } else {
+            "Minimap hidden".into()
+        };
+    }
+
     fn toggle_auto_format_places(&mut self) {
         self.auto_format_places = !self.auto_format_places;
         self.status = format!(
@@ -971,6 +1081,7 @@ impl LineageApp {
             if let Some(menu) = &mut self.native_menu {
                 menu.set_undo_redo(undo, redo);
                 menu.set_auto_format_places(self.auto_format_places);
+                menu.set_minimap(self.show_minimap);
             }
         }
     }
@@ -1027,8 +1138,121 @@ impl LineageApp {
             MenuAction::FitAll => self.fit_requested = true,
             MenuAction::ZoomIn => self.request_zoom(KEY_ZOOM_STEP),
             MenuAction::ZoomOut => self.request_zoom(1.0 / KEY_ZOOM_STEP),
+            MenuAction::ToggleMinimap => self.toggle_minimap(),
             MenuAction::ToggleTheme => self.toggle_theme(),
             MenuAction::ToggleAutoFormatPlaces => self.toggle_auto_format_places(),
+        }
+    }
+
+    // ----- branch focus and collapse ------------------------------------
+
+    /// Recomputes the view and its layout after a document, focus or
+    /// collapse change. Only reads the document.
+    fn refresh_view(&mut self) {
+        if !self.layout_dirty {
+            return;
+        }
+        prune_collapsed(&self.doc, &mut self.collapsed);
+        let view = TreeView::compute(&self.doc, self.focus, &self.collapsed);
+        if view.anchor_missing {
+            self.focus = BranchFocus::All;
+            self.status = "The focused person is gone; showing the whole tree".into();
+        }
+        self.layout = view.layout(&self.doc, &self.engine);
+        self.view = view;
+        self.layout_dirty = false;
+    }
+
+    /// Focuses the canvas on a branch around the selected person.
+    fn set_focus_mode(&mut self, mode: FocusMode) {
+        let anchor = self.selected.filter(|id| self.doc.contains(*id));
+        match (mode, anchor) {
+            (FocusMode::All, _) => self.set_focus(BranchFocus::All),
+            (mode, Some(a)) => self.set_focus(mode.around(a)),
+            (_, None) => self.status = "Select a person to focus on first".into(),
+        }
+    }
+
+    fn set_focus(&mut self, focus: BranchFocus) {
+        let focus = focus.resolve(&self.doc);
+        self.focus = focus;
+        self.layout_dirty = true;
+        self.fit_requested = true;
+        self.pan_target = None;
+        self.status = match focus.anchor() {
+            None => "Showing the whole tree".into(),
+            Some(a) => format!(
+                "Showing {} of {}",
+                focus.label().to_lowercase(),
+                self.name_of(a)
+            ),
+        };
+    }
+
+    /// Folds `id`'s descendants away on the canvas, or shows them again.
+    fn toggle_collapsed(&mut self, id: PersonId) {
+        if !self.doc.contains(id) {
+            return;
+        }
+        self.refresh_view();
+        if self.collapsed.remove(&id) {
+            self.status = format!("Expanded {}", self.name_of(id));
+        } else if self.view.collapsible.contains(&id) {
+            self.collapsed.insert(id);
+        } else {
+            return;
+        }
+        self.layout_dirty = true;
+        self.refresh_view();
+        if self.view.is_collapsed(id) {
+            let n = self.view.hidden_descendants_of(id);
+            let what = if n == 1 { "descendant" } else { "descendants" };
+            self.status = format!("Collapsed {} ({n} {what} hidden)", self.name_of(id));
+            // Keep a selection the canvas can show.
+            if self.selected.is_some_and(|s| !self.view.is_visible(s)) {
+                self.selected = Some(id);
+            }
+        }
+    }
+
+    fn expand_all(&mut self) {
+        if self.collapsed.is_empty() {
+            return;
+        }
+        self.collapsed.clear();
+        self.layout_dirty = true;
+        self.status = "Expanded every branch".into();
+    }
+
+    /// Focus on the whole tree with every branch expanded.
+    fn show_all(&mut self) {
+        self.collapsed.clear();
+        self.set_focus(BranchFocus::All);
+    }
+
+    /// Widens the view so `id` is on the canvas: first expands the
+    /// collapsed people above them, then everything, then drops the focus.
+    fn ensure_visible(&mut self, id: PersonId) {
+        if !self.doc.contains(id) {
+            return;
+        }
+        self.refresh_view();
+        if self.view.is_visible(id) {
+            return;
+        }
+        let ancestors = self.doc.ancestors(id);
+        let steps: [fn(&mut Self, &BTreeSet<PersonId>); 3] = [
+            |app, anc| app.collapsed.retain(|c| !anc.contains(c)),
+            |app, _| app.collapsed.clear(),
+            |app, _| app.focus = BranchFocus::All,
+        ];
+        for step in steps {
+            step(self, &ancestors);
+            self.layout_dirty = true;
+            self.refresh_view();
+            if self.view.is_visible(id) {
+                break;
+            }
         }
     }
 
@@ -1234,6 +1458,7 @@ impl LineageApp {
         self.center_requested = Some(id);
         self.focus_name = true;
         self.mark_structure_changed();
+        self.ensure_visible(id);
     }
 
     fn add_unconnected(&mut self) {
@@ -1615,6 +1840,7 @@ impl LineageApp {
     /// Selects `id` and centres the canvas on it.
     fn jump_to(&mut self, id: PersonId) {
         if self.doc.contains(id) {
+            self.ensure_visible(id);
             self.selected = Some(id);
             self.center_requested = Some(id);
         }
@@ -1800,6 +2026,7 @@ impl LineageApp {
         }
         self.search_index = (self.search_index as isize + step).rem_euclid(n as isize) as usize;
         let id = self.search_results[self.search_index];
+        self.ensure_visible(id);
         self.selected = Some(id);
         self.center_requested = Some(id);
     }
@@ -2193,14 +2420,22 @@ impl LineageApp {
         let enabled = match item {
             RibbonItem::Action(MenuAction::Undo) => self.history.can_undo(),
             RibbonItem::Action(MenuAction::Redo) => self.history.can_redo(),
+            RibbonItem::Focus(FocusMode::All) => true,
+            RibbonItem::Focus(_) => self.selected.is_some_and(|id| self.doc.contains(id)),
+            RibbonItem::ExpandAll => !self.collapsed.is_empty(),
             _ => true,
+        };
+        let active = match item {
+            RibbonItem::Action(MenuAction::ToggleMinimap) => self.show_minimap,
+            RibbonItem::Focus(mode) => FocusMode::of(self.focus.resolve(&self.doc)) == mode,
+            _ => false,
         };
         // Zoom in / out are icon-only in their segmented control.
         let text = match item {
             RibbonItem::Action(MenuAction::ZoomIn | MenuAction::ZoomOut) => None,
             _ => Some(label.as_str()),
         };
-        let resp = ribbon_button(ui, id, rect, size, icon, text, &label, enabled, pal);
+        let resp = ribbon_button(ui, id, rect, size, icon, text, &label, enabled, active, pal);
         #[cfg(test)]
         {
             self.ribbon_layout.items.push((label.clone(), resp.rect));
@@ -2216,6 +2451,20 @@ impl LineageApp {
             RibbonItem::AddPerson => {
                 if resp.on_hover_text("Add an unconnected person").clicked() {
                     self.add_unconnected();
+                }
+            }
+            RibbonItem::Focus(mode) => {
+                if resp.on_hover_text(mode.hint()).clicked() && !self.modal_open() {
+                    self.set_focus_mode(mode);
+                }
+            }
+            RibbonItem::ExpandAll => {
+                if resp
+                    .on_hover_text("Show every collapsed branch again")
+                    .clicked()
+                    && !self.modal_open()
+                {
+                    self.expand_all();
                 }
             }
             RibbonItem::ZoomLevel => {
@@ -2416,6 +2665,27 @@ impl LineageApp {
         {
             self.confirm_delete = Some(id);
         }
+        self.refresh_view();
+        if self.view.collapsible.contains(&id) {
+            let label = if self.view.is_collapsed(id) {
+                format!(
+                    "Expand descendants (+{})",
+                    self.view.hidden_descendants_of(id)
+                )
+            } else {
+                "Collapse descendants".into()
+            };
+            if ui
+                .button(label)
+                .on_hover_text(
+                    "Hide or show this person's descendants on the canvas; the tree \
+                     itself is not changed",
+                )
+                .clicked()
+            {
+                self.toggle_collapsed(id);
+            }
+        }
 
         ui.add_space(12.0);
         ui.separator();
@@ -2550,11 +2820,15 @@ impl LineageApp {
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui) {
-        if self.layout_dirty {
-            self.layout = self.engine.layout(&self.doc);
-            self.layout_dirty = false;
-        }
+        self.refresh_view();
         let canvas = ui.available_rect_before_wrap();
+        #[cfg(test)]
+        {
+            self.canvas_layout = CanvasLayout {
+                canvas: Some(canvas),
+                ..Default::default()
+            };
+        }
         let resp = ui.allocate_rect(canvas, Sense::click_and_drag());
         let painter = ui.painter_at(canvas);
         let pal = self.palette();
@@ -2589,9 +2863,11 @@ impl LineageApp {
         if let Some(factor) = self.zoom_requested.take() {
             self.camera.zoom_at(canvas, canvas.center(), factor);
         }
+        self.glide_camera(ui.ctx());
 
         // --- input: pan / zoom / select
         if resp.dragged() {
+            self.pan_target = None;
             self.camera.pan_screen(resp.drag_delta());
         }
         if resp.hovered() {
@@ -2615,8 +2891,12 @@ impl LineageApp {
         }
         if resp.clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
-                let w = self.camera.to_world(canvas, pos);
-                self.selected = self.layout.hit_test(w.x, w.y);
+                if let Some(id) = self.badge_at(canvas, pos) {
+                    self.toggle_collapsed(id);
+                } else {
+                    let w = self.camera.to_world(canvas, pos);
+                    self.selected = self.layout.hit_test(w.x, w.y);
+                }
             }
         }
         if resp.has_focus() && !self.modal_open() {
@@ -2770,7 +3050,7 @@ impl LineageApp {
                 Stroke::new(1.0, pal.card_border)
             };
             painter.rect(r, radius, fill, stroke, StrokeKind::Inside);
-            if z >= 0.25 {
+            if z >= CARD_TEXT_MIN_ZOOM {
                 let text_color = if selected {
                     pal.selected_text
                 } else {
@@ -2798,10 +3078,222 @@ impl LineageApp {
             }
         }
 
-        if hovered.is_some() {
+        // --- collapse badges: "−" on hover / selection, "+N" while collapsed
+        let hover_badge = resp.hover_pos().and_then(|p| self.badge_at(canvas, p));
+        if z >= CARD_TEXT_MIN_ZOOM {
+            for &id in &self.view.collapsible {
+                let collapsed = self.view.is_collapsed(id);
+                let shown = collapsed
+                    || self.selected == Some(id)
+                    || hovered == Some(id)
+                    || hover_badge == Some(id);
+                let Some(b) = self.badge_rect(canvas, id).filter(|_| shown) else {
+                    continue;
+                };
+                if !b.intersects(canvas) {
+                    continue;
+                }
+                let (fill, text, stroke) = badge_colors(pal, collapsed, hover_badge == Some(id));
+                painter.rect(
+                    b,
+                    CornerRadius::same((b.height() / 2.0) as u8),
+                    fill,
+                    stroke,
+                    StrokeKind::Inside,
+                );
+                painter.text(
+                    b.center(),
+                    Align2::CENTER_CENTER,
+                    self.badge_label(id),
+                    FontId::proportional(b.height() * 0.62),
+                    text,
+                );
+                #[cfg(test)]
+                self.canvas_layout.badges.push((id, b));
+            }
+        }
+
+        self.focus_banner(ui, canvas);
+        self.minimap(ui, canvas, highlight.as_ref());
+
+        if hovered.is_some() || hover_badge.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         } else if resp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+    }
+
+    /// Moves the camera part of the way to [`Self::pan_target`].
+    fn glide_camera(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.pan_target else {
+            return;
+        };
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
+        let step = target - self.camera.center;
+        if step.length() * self.camera.zoom < 0.5 {
+            self.camera.center = target;
+            self.pan_target = None;
+        } else {
+            self.camera.center += step * (1.0 - (-dt * MINIMAP_GLIDE_RATE).exp());
+            ctx.request_repaint();
+        }
+    }
+
+    /// Label of a collapse badge: how many people it hides, or "−".
+    fn badge_label(&self, id: PersonId) -> String {
+        if self.view.is_collapsed(id) {
+            format!("+{}", self.view.hidden_descendants_of(id))
+        } else {
+            "−".into()
+        }
+    }
+
+    /// Screen rect of `id`'s collapse badge, on the bottom edge of its card.
+    fn badge_rect(&self, canvas: Rect, id: PersonId) -> Option<Rect> {
+        let card = self.camera.rect_to_screen(canvas, self.layout.rect(id)?);
+        let chars = self.badge_label(id).chars().count();
+        Some(collapse_badge_rect(card, self.camera.zoom, chars))
+    }
+
+    /// The collapsible person whose badge is under `pos`, if badges show.
+    fn badge_at(&self, canvas: Rect, pos: Pos2) -> Option<PersonId> {
+        if self.camera.zoom < CARD_TEXT_MIN_ZOOM || !canvas.contains(pos) {
+            return None;
+        }
+        self.view
+            .collapsible
+            .iter()
+            .copied()
+            .find(|&id| self.badge_rect(canvas, id).is_some_and(|b| b.contains(pos)))
+    }
+
+    /// A strip in the canvas corner naming the focus, with "Show All".
+    fn focus_banner(&mut self, ui: &mut egui::Ui, canvas: Rect) {
+        if !self.view.is_filtered() {
+            return;
+        }
+        let pal = self.palette();
+        let shown = format!("{} of {} shown", self.view.visible.len(), self.view.total);
+        let text = match self.view.focus.anchor() {
+            Some(a) => format!(
+                "{} of {} · {shown}",
+                self.view.focus.label(),
+                self.name_of(a)
+            ),
+            None => format!("Branches collapsed · {shown}"),
+        };
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text, FontId::proportional(13.0), pal.text);
+        let (pad, button_w, h) = (8.0, 72.0, 28.0);
+        let width = (galley.size().x + 3.0 * pad + button_w).min(canvas.width() - 24.0);
+        let rect = Rect::from_min_size(canvas.min + vec2(12.0, 12.0), vec2(width, h));
+        let painter = ui.painter_at(canvas);
+        painter.rect(
+            rect,
+            CornerRadius::same(6),
+            pal.ribbon_body,
+            Stroke::new(1.0, pal.card_border),
+            StrokeKind::Inside,
+        );
+        let text_clip = Rect::from_min_max(
+            rect.min,
+            pos2(rect.right() - 2.0 * pad - button_w, rect.bottom()),
+        );
+        painter.with_clip_rect(text_clip.intersect(canvas)).galley(
+            pos2(rect.left() + pad, rect.center().y - galley.size().y / 2.0),
+            galley,
+            pal.text,
+        );
+        let button = Rect::from_min_size(
+            pos2(rect.right() - pad - button_w, rect.top() + 3.0),
+            vec2(button_w, h - 6.0),
+        );
+        if ui
+            .put(button, egui::Button::new("Show All"))
+            .on_hover_text("Show the whole tree with every branch expanded")
+            .clicked()
+        {
+            self.show_all();
+        }
+        #[cfg(test)]
+        {
+            self.canvas_layout.show_all = Some(button);
+        }
+    }
+
+    /// The overview map in the canvas corner: every visible card, the
+    /// relationship path and selection, and the part the canvas shows.
+    /// Clicking glides the view there; dragging moves it along.
+    fn minimap(&mut self, ui: &mut egui::Ui, canvas: Rect, highlight: Option<&PathHighlight>) {
+        if !self.show_minimap || self.layout.nodes.is_empty() {
+            return;
+        }
+        let Some(map) = minimap_rect(canvas) else {
+            return;
+        };
+        let xf = MinimapTransform::new(map, self.layout.bounds);
+        let resp = ui
+            .interact(
+                map,
+                egui::Id::unique("canvas_minimap"),
+                Sense::click_and_drag(),
+            )
+            .on_hover_text("Click or drag to move the view");
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "Tree minimap"));
+        if let Some(p) = resp.interact_pointer_pos() {
+            let world = xf.to_world(p);
+            if resp.dragged() || resp.drag_started() {
+                self.camera.center = world;
+                self.pan_target = None;
+            } else if resp.clicked() {
+                self.pan_target = Some(world);
+            }
+        }
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+
+        let pal = self.palette();
+        let painter = ui.painter_at(map);
+        painter.rect(
+            map,
+            CornerRadius::same(6),
+            pal.ribbon_body,
+            Stroke::new(1.0, pal.card_border),
+            StrokeKind::Inside,
+        );
+        for (&id, node) in &self.layout.nodes {
+            let mut r = xf.rect_to_map(node.rect);
+            r = Rect::from_center_size(r.center(), r.size().max(vec2(2.0, 1.5)));
+            let color = if self.selected == Some(id) {
+                pal.selection_stroke
+            } else if highlight.is_some_and(|h| h.people.contains(&id)) {
+                pal.path_highlight
+            } else {
+                pal.connector
+            };
+            painter.rect_filled(r, CornerRadius::ZERO, color);
+        }
+        let cam = self.camera;
+        let seen = Rect::from_min_max(
+            xf.to_map(cam.to_world(canvas, canvas.min)),
+            xf.to_map(cam.to_world(canvas, canvas.max)),
+        );
+        let seen = seen.intersect(map.shrink(1.0));
+        if seen.is_positive() {
+            painter.rect(
+                seen,
+                CornerRadius::same(2),
+                pal.ribbon_accent.gamma_multiply(0.12),
+                Stroke::new(1.5, pal.ribbon_accent),
+                StrokeKind::Inside,
+            );
+        }
+        #[cfg(test)]
+        {
+            self.canvas_layout.minimap = Some(map);
+            self.canvas_layout.minimap_view = Some(seen);
         }
     }
 
@@ -3595,6 +4087,7 @@ impl eframe::App for LineageApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(crate::theme::STORAGE_KEY, self.theme.key().to_owned());
         storage.set_string(AUTO_FORMAT_PLACES_KEY, self.auto_format_places.to_string());
+        storage.set_string(MINIMAP_KEY, self.show_minimap.to_string());
     }
 
     /// Only settings (and window geometry) persist, not egui widget state.
@@ -3712,6 +4205,8 @@ fn item_size(item: RibbonItem) -> ItemSize {
         RibbonItem::Action(MenuAction::ZoomOut | MenuAction::ZoomIn) | RibbonItem::ZoomLevel => {
             ItemSize::Compact
         }
+        RibbonItem::Focus(FocusMode::Ancestors | FocusMode::Descendants | FocusMode::Lineage)
+        | RibbonItem::ExpandAll => ItemSize::Small,
         _ => ItemSize::Large,
     }
 }
@@ -3733,6 +4228,7 @@ fn ribbon_item_icon(item: RibbonItem, theme: Theme) -> RibbonIcon {
             MenuAction::FindDuplicates => RibbonIcon::FindDuplicates,
             MenuAction::ImportGedcom => RibbonIcon::ImportGedcom,
             MenuAction::ExportGedcom => RibbonIcon::ExportGedcom,
+            MenuAction::ToggleMinimap => RibbonIcon::Minimap,
             MenuAction::ToggleTheme => match theme.toggled() {
                 Theme::Light => RibbonIcon::LightTheme,
                 Theme::Dark => RibbonIcon::DarkTheme,
@@ -3743,6 +4239,13 @@ fn ribbon_item_icon(item: RibbonItem, theme: Theme) -> RibbonIcon {
         RibbonItem::ZoomLevel => RibbonIcon::ZoomReset,
         RibbonItem::ExportImage => RibbonIcon::ExportImage,
         RibbonItem::Settings => RibbonIcon::Settings,
+        RibbonItem::Focus(mode) => match mode {
+            FocusMode::All => RibbonIcon::FocusAll,
+            FocusMode::Ancestors => RibbonIcon::FocusAncestors,
+            FocusMode::Descendants => RibbonIcon::FocusDescendants,
+            FocusMode::Lineage => RibbonIcon::FocusLineage,
+        },
+        RibbonItem::ExpandAll => RibbonIcon::ExpandAll,
     }
 }
 
@@ -3856,6 +4359,7 @@ fn ribbon_button(
     text: Option<&str>,
     name: &str,
     enabled: bool,
+    active: bool,
     pal: &Palette,
 ) -> egui::Response {
     let sense = if enabled {
@@ -3864,7 +4368,11 @@ fn ribbon_button(
         Sense::hover()
     };
     let resp = ui.interact(rect, id, sense);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+    resp.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Button, enabled, name);
+        info.selected = active.then_some(true);
+        info
+    });
     if !ui.is_rect_visible(rect) {
         return resp;
     }
@@ -3886,6 +4394,15 @@ fn ribbon_button(
             CornerRadius::same(4),
             widgets.hovered.weak_bg_fill,
             widgets.hovered.bg_stroke,
+            StrokeKind::Inside,
+        );
+    } else if active {
+        // A toggle that is on (minimap shown, the current focus).
+        painter.rect(
+            rect,
+            CornerRadius::same(4),
+            pal.card_selected,
+            Stroke::new(1.0, pal.selection_stroke),
             StrokeKind::Inside,
         );
     }
@@ -3995,6 +4512,7 @@ fn ribbon_item_label(item: RibbonItem, theme: Theme, zoom: f32) -> String {
             MenuAction::FindDuplicates => "Find Duplicates…".into(),
             MenuAction::ImportGedcom => "Import GEDCOM…".into(),
             MenuAction::ExportGedcom => "Export GEDCOM…".into(),
+            MenuAction::ToggleMinimap => "Minimap".into(),
             MenuAction::ToggleTheme => format!("{} Theme", theme.toggled().label()),
             other => format!("{other:?}"),
         },
@@ -4002,6 +4520,14 @@ fn ribbon_item_label(item: RibbonItem, theme: Theme, zoom: f32) -> String {
         RibbonItem::ZoomLevel => format!("{:.0}%", zoom * 100.0),
         RibbonItem::ExportImage => "Export Image / PDF…".into(),
         RibbonItem::Settings => "Settings…".into(),
+        RibbonItem::Focus(mode) => match mode {
+            FocusMode::All => "Whole Tree",
+            FocusMode::Ancestors => "Ancestors",
+            FocusMode::Descendants => "Descendants",
+            FocusMode::Lineage => "Lineage",
+        }
+        .into(),
+        RibbonItem::ExpandAll => "Expand All".into(),
     }
 }
 
@@ -4023,11 +4549,99 @@ fn ribbon_action_hint(action: MenuAction, theme: Theme) -> String {
         MenuAction::FindDuplicates => "List people who may have been entered twice".into(),
         MenuAction::ImportGedcom => "Replace this tree with a GEDCOM 5.5.1 / 7.0 file".into(),
         MenuAction::ExportGedcom => "Save a copy as GEDCOM 5.5.1 (.ged)".into(),
+        MenuAction::ToggleMinimap => {
+            "Show or hide the overview map in the canvas corner; click or drag it to move \
+             the view"
+                .into()
+        }
         MenuAction::ToggleTheme => format!(
             "Switch to the {} theme (Shift+Ctrl/Cmd+L)",
             theme.toggled().label().to_lowercase()
         ),
         _ => String::new(),
+    }
+}
+
+/// Cards show their text (and collapse badges) from this zoom up.
+const CARD_TEXT_MIN_ZOOM: f32 = 0.25;
+/// How fast a minimap click glides the camera (per second, exponential).
+const MINIMAP_GLIDE_RATE: f32 = 14.0;
+/// Largest size of the minimap.
+const MINIMAP_SIZE: egui::Vec2 = vec2(200.0, 130.0);
+/// Space between the minimap and the canvas edges.
+const MINIMAP_MARGIN: f32 = 12.0;
+/// Space between the minimap frame and the tree drawn in it.
+const MINIMAP_PAD: f32 = 6.0;
+
+/// Where the minimap goes: the canvas's bottom-right corner, or nowhere
+/// when the canvas is too small to share.
+fn minimap_rect(canvas: Rect) -> Option<Rect> {
+    let room = MINIMAP_SIZE + vec2(2.0 * MINIMAP_MARGIN, 2.0 * MINIMAP_MARGIN);
+    if canvas.width() < 1.6 * room.x || canvas.height() < 1.6 * room.y {
+        return None;
+    }
+    let max = canvas.max - vec2(MINIMAP_MARGIN, MINIMAP_MARGIN);
+    Some(Rect::from_min_max(max - MINIMAP_SIZE, max))
+}
+
+/// Maps layout (world) coordinates into the minimap and back, fitting the
+/// tree's bounds centred in the map.
+#[derive(Debug, Clone, Copy)]
+struct MinimapTransform {
+    origin: Pos2,
+    world_min: Pos2,
+    scale: f32,
+}
+
+impl MinimapTransform {
+    fn new(map: Rect, bounds: lineage_core::Rect) -> Self {
+        let inner = map.shrink(MINIMAP_PAD);
+        let (bw, bh) = (bounds.w.max(1.0), bounds.h.max(1.0));
+        let scale = (inner.width() / bw).min(inner.height() / bh);
+        Self {
+            origin: inner.center() - vec2(bw, bh) * scale / 2.0,
+            world_min: pos2(bounds.x, bounds.y),
+            scale,
+        }
+    }
+
+    fn to_map(self, world: Pos2) -> Pos2 {
+        self.origin + (world - self.world_min) * self.scale
+    }
+
+    fn to_world(self, map: Pos2) -> Pos2 {
+        self.world_min + (map - self.origin) / self.scale
+    }
+
+    fn rect_to_map(self, r: lineage_core::Rect) -> Rect {
+        Rect::from_min_size(self.to_map(pos2(r.x, r.y)), vec2(r.w, r.h) * self.scale)
+    }
+}
+
+/// A collapse badge on the bottom edge of `card` (screen space), wide
+/// enough for a label of `chars` characters.
+fn collapse_badge_rect(card: Rect, zoom: f32, chars: usize) -> Rect {
+    let h = (18.0 * zoom).clamp(14.0, 22.0);
+    let w = h.max(h * 0.5 + chars as f32 * h * 0.42);
+    Rect::from_center_size(card.center_bottom(), vec2(w, h))
+}
+
+/// Fill, text and outline of a collapse badge.
+fn badge_colors(pal: &Palette, collapsed: bool, hovered: bool) -> (Color32, Color32, Stroke) {
+    if collapsed {
+        let stroke = if hovered {
+            Stroke::new(1.5, pal.text)
+        } else {
+            Stroke::NONE
+        };
+        (pal.selection_stroke, pal.card_fill, stroke)
+    } else {
+        let fill = if hovered {
+            pal.card_selected
+        } else {
+            pal.card_fill
+        };
+        (fill, pal.text, Stroke::new(1.0, pal.selection_stroke))
     }
 }
 
@@ -7668,7 +8282,20 @@ mod tests {
             ),
             (
                 RibbonTab::Explore,
-                &[("Analyze", &["Find Relationship…", "Find Duplicates…"])],
+                &[
+                    ("Analyze", &["Find Relationship…", "Find Duplicates…"]),
+                    (
+                        "Focus",
+                        &[
+                            "Whole Tree",
+                            "Ancestors",
+                            "Descendants",
+                            "Lineage",
+                            "Expand All",
+                        ],
+                    ),
+                    ("Overview", &["Minimap"]),
+                ],
             ),
             (
                 RibbonTab::Data,
@@ -7742,10 +8369,19 @@ mod tests {
 
         click_tab(&mut app, &ctx, RibbonTab::Explore);
         assert_eq!(app.ribbon.tab, RibbonTab::Explore);
-        assert_eq!(group_labels(&app), ["Analyze"]);
+        assert_eq!(group_labels(&app), ["Analyze", "Focus", "Overview"]);
         assert_eq!(
             item_labels(&app),
-            ["Find Relationship…", "Find Duplicates…"]
+            [
+                "Find Relationship…",
+                "Find Duplicates…",
+                "Whole Tree",
+                "Ancestors",
+                "Descendants",
+                "Lineage",
+                "Expand All",
+                "Minimap"
+            ]
         );
 
         click_tab(&mut app, &ctx, RibbonTab::Data);
@@ -7817,7 +8453,7 @@ mod tests {
         click_collapse(&mut app, &ctx);
         click_tab(&mut app, &ctx, RibbonTab::Explore);
         assert!(app.ribbon.body_visible(), "another tab expands");
-        assert_eq!(group_labels(&app), ["Analyze"]);
+        assert_eq!(group_labels(&app), ["Analyze", "Focus", "Overview"]);
     }
 
     #[test]
@@ -8523,6 +9159,571 @@ mod tests {
             assert!(
                 contrast(p.ribbon_label, p.ribbon_body) >= 4.5,
                 "{name}: group captions"
+            );
+        }
+    }
+
+    // ----- branch focus, collapse and minimap -------------------------------
+
+    /// ```text
+    /// gpa ─ gma
+    ///    │
+    /// dad ─ mom
+    ///    │
+    /// me ─ spouse    sib
+    ///    │
+    ///   kid
+    /// ```
+    struct FamilyIds {
+        gpa: PersonId,
+        gma: PersonId,
+        dad: PersonId,
+        mom: PersonId,
+        me: PersonId,
+        spouse: PersonId,
+        sib: PersonId,
+        kid: PersonId,
+    }
+
+    fn family_app() -> (LineageApp, FamilyIds) {
+        let mut d = TreeDocument::new();
+        let mut add = |n: &str| d.add_person(PersonData::named(n)).unwrap();
+        let ids = FamilyIds {
+            gpa: add("Grandpa"),
+            gma: add("Grandma"),
+            dad: add("Dad"),
+            mom: add("Mom"),
+            me: add("Me"),
+            spouse: add("Spouse"),
+            sib: add("Sib"),
+            kid: add("Kid"),
+        };
+        d.link_partners(ids.gpa, ids.gma).unwrap();
+        d.link_parent(ids.gpa, ids.dad).unwrap();
+        d.link_parent(ids.gma, ids.dad).unwrap();
+        d.link_partners(ids.dad, ids.mom).unwrap();
+        for c in [ids.me, ids.sib] {
+            d.link_parent(ids.dad, c).unwrap();
+            d.link_parent(ids.mom, c).unwrap();
+        }
+        d.link_partners(ids.me, ids.spouse).unwrap();
+        d.link_parent(ids.me, ids.kid).unwrap();
+        d.link_parent(ids.spouse, ids.kid).unwrap();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        (app, ids)
+    }
+
+    fn shown(app: &LineageApp) -> BTreeSet<PersonId> {
+        app.layout.nodes.keys().copied().collect()
+    }
+
+    fn ids(list: &[PersonId]) -> BTreeSet<PersonId> {
+        list.iter().copied().collect()
+    }
+
+    fn click_item(app: &mut LineageApp, ctx: &egui::Context, label: &str) {
+        let at = item_rect(app, label)
+            .unwrap_or_else(|| panic!("{label} drawn"))
+            .center();
+        click_at(app, ctx, at);
+    }
+
+    fn badge_of(app: &LineageApp, id: PersonId) -> Option<Rect> {
+        app.canvas_layout
+            .badges
+            .iter()
+            .find(|(b, _)| *b == id)
+            .map(|(_, r)| *r)
+    }
+
+    #[test]
+    fn focus_buttons_filter_the_canvas_without_touching_the_tree() {
+        let (mut app, f) = family_app();
+        let ctx = egui::Context::default();
+        app.ribbon.tab = RibbonTab::Explore;
+        run_frame(&mut app, &ctx, vec![]);
+        let before = app.doc.clone();
+        let everyone: BTreeSet<PersonId> = app.doc.person_ids().collect();
+        assert_eq!(shown(&app), everyone);
+
+        // Without a selection only "Whole Tree" works.
+        click_item(&mut app, &ctx, "Ancestors");
+        assert_eq!(app.focus, BranchFocus::All, "disabled without a selection");
+
+        app.selected = Some(f.me);
+        run_frame(&mut app, &ctx, vec![]);
+        click_item(&mut app, &ctx, "Ancestors");
+        assert_eq!(app.focus, BranchFocus::Ancestors(f.me));
+        assert_eq!(shown(&app), ids(&[f.me, f.dad, f.mom, f.gpa, f.gma]));
+        assert_eq!(app.status, "Showing ancestors of Me");
+
+        click_item(&mut app, &ctx, "Descendants");
+        assert_eq!(shown(&app), ids(&[f.me, f.spouse, f.kid]));
+
+        click_item(&mut app, &ctx, "Lineage");
+        assert_eq!(
+            shown(&app),
+            ids(&[f.gpa, f.gma, f.dad, f.mom, f.me, f.spouse, f.kid])
+        );
+        assert!(!shown(&app).contains(&f.sib));
+
+        click_item(&mut app, &ctx, "Whole Tree");
+        assert_eq!(app.focus, BranchFocus::All);
+        assert_eq!(shown(&app), everyone);
+
+        assert_eq!(app.doc, before, "focus never edits the tree");
+        assert!(!app.history.can_undo(), "and records no undo step");
+        assert!(!app.is_modified());
+    }
+
+    #[test]
+    fn focus_banner_names_the_view_and_shows_all_again() {
+        let (mut app, f) = family_app();
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.canvas_layout.show_all.is_none(), "no banner unfiltered");
+        app.set_focus(BranchFocus::Descendants(f.me));
+        app.collapsed.insert(f.dad);
+        run_frame(&mut app, &ctx, vec![]);
+        let button = app.canvas_layout.show_all.expect("banner while focused");
+        click_at(&mut app, &ctx, button.center());
+        assert_eq!(app.focus, BranchFocus::All);
+        assert!(app.collapsed.is_empty());
+        assert_eq!(shown(&app).len(), app.doc.len());
+        assert!(app.canvas_layout.show_all.is_none());
+    }
+
+    #[test]
+    fn card_badge_collapses_and_expands_descendants() {
+        let (mut app, f) = family_app();
+        let ctx = egui::Context::default();
+        app.show_minimap = false;
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(
+            badge_of(&app, f.dad).is_none(),
+            "badge only on hover / selection"
+        );
+        app.selected = Some(f.dad);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(badge_of(&app, f.sib).is_none(), "no badge without children");
+        let before = app.doc.clone();
+
+        let badge = badge_of(&app, f.dad).expect("selected parent shows a badge");
+        let card = app.camera.rect_to_screen(
+            app.canvas_layout.canvas.unwrap(),
+            app.layout.rect(f.dad).unwrap(),
+        );
+        assert!(
+            (badge.center() - card.center_bottom()).length() < 0.5,
+            "on the card edge"
+        );
+        click_at(&mut app, &ctx, badge.center());
+        assert!(app.collapsed.contains(&f.dad));
+        assert_eq!(
+            app.selected,
+            Some(f.dad),
+            "a badge click is not a selection"
+        );
+        assert_eq!(shown(&app), ids(&[f.gpa, f.gma, f.dad, f.mom]));
+        assert_eq!(app.view.hidden_descendants_of(f.dad), 3, "me, sib, kid");
+        assert_eq!(app.badge_label(f.dad), "+3");
+        assert!(app
+            .status
+            .starts_with("Collapsed Dad (3 descendants hidden)"));
+
+        // The "+3" badge stays without selection, and expands again.
+        app.selected = None;
+        run_frame(&mut app, &ctx, vec![]);
+        let badge = badge_of(&app, f.dad).expect("collapsed badge always shows");
+        click_at(&mut app, &ctx, badge.center());
+        assert!(app.collapsed.is_empty());
+        assert_eq!(shown(&app).len(), app.doc.len());
+
+        assert_eq!(app.doc, before, "collapse never edits the tree");
+        assert!(!app.history.can_undo());
+        assert!(!app.is_modified());
+    }
+
+    #[test]
+    fn expand_all_and_inspector_toggle_share_the_collapsed_set() {
+        let (mut app, f) = family_app();
+        let ctx = egui::Context::default();
+        app.ribbon.tab = RibbonTab::Explore;
+        run_frame(&mut app, &ctx, vec![]);
+        // Expand All is disabled with nothing collapsed.
+        click_item(&mut app, &ctx, "Expand All");
+        assert!(app.status != "Expanded every branch");
+
+        app.toggle_collapsed(f.me);
+        app.toggle_collapsed(f.gpa);
+        app.toggle_collapsed(f.sib); // no children: ignored
+        assert_eq!(app.collapsed, ids(&[f.me, f.gpa]));
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(shown(&app), ids(&[f.gpa, f.gma]));
+        click_item(&mut app, &ctx, "Expand All");
+        assert!(app.collapsed.is_empty());
+        assert_eq!(app.status, "Expanded every branch");
+        assert_eq!(shown(&app).len(), app.doc.len());
+        assert!(!app.history.can_undo());
+    }
+
+    #[test]
+    fn deleting_the_focused_person_falls_back_to_the_whole_tree() {
+        let (mut app, f) = family_app();
+        let ctx = egui::Context::default();
+        app.set_focus(BranchFocus::Descendants(f.me));
+        app.collapsed.insert(f.kid);
+        app.collapsed.insert(f.me);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(shown(&app), ids(&[f.me, f.spouse]));
+
+        app.delete(f.me);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.focus, BranchFocus::All, "anchor gone");
+        assert!(!app.collapsed.contains(&f.me), "deleted ids pruned");
+        assert_eq!(
+            app.status,
+            "The focused person is gone; showing the whole tree"
+        );
+        assert_eq!(shown(&app).len(), app.doc.len());
+
+        // Undo brings the person back; the view stays usable.
+        app.undo();
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.doc.contains(f.me));
+        assert_eq!(app.focus, BranchFocus::All);
+        assert!(shown(&app).contains(&f.me));
+    }
+
+    #[test]
+    fn new_open_and_import_reset_focus_and_collapse() {
+        let (mut app, f) = family_app();
+        let ctx = egui::Context::default();
+        let reset = |app: &mut LineageApp| {
+            app.set_focus(BranchFocus::Lineage(f.me));
+            app.collapsed.insert(f.dad);
+            app.show_minimap = true;
+        };
+        reset(&mut app);
+        app.new_document();
+        assert_eq!(app.focus, BranchFocus::All);
+        assert!(app.collapsed.is_empty());
+
+        let (mut app, f) = family_app();
+        let path = temp_path("focus-open");
+        app.save_to(&path);
+        reset(&mut app);
+        app.open_path(&path);
+        assert_eq!(app.focus, BranchFocus::All);
+        assert!(app.collapsed.is_empty());
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(shown(&app).len(), app.doc.len());
+        let _ = std::fs::remove_file(&path);
+
+        reset(&mut app);
+        let ged = write_ged(
+            "focus-reset",
+            "0 HEAD\n1 GEDC\n2 VERS 5.5.1\n0 @I1@ INDI\n1 NAME Ann /Lee/\n0 TRLR\n",
+        );
+        app.import_path(&ged);
+        assert_eq!(app.doc.len(), 1);
+        assert_eq!(app.focus, BranchFocus::All);
+        assert!(app.collapsed.is_empty());
+        let _ = std::fs::remove_file(&ged);
+        let _ = f;
+    }
+
+    #[test]
+    fn search_and_new_people_reveal_hidden_branches() {
+        let (mut app, f) = family_app();
+        let ctx = egui::Context::default();
+        app.toggle_collapsed(f.dad);
+        app.toggle_collapsed(f.spouse);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(!shown(&app).contains(&f.kid));
+        app.search = "kid".into();
+        app.refresh_search();
+        app.goto_result(0);
+        assert_eq!(app.selected, Some(f.kid));
+        assert!(app.view.is_visible(f.kid), "search result revealed");
+        assert!(
+            app.collapsed.is_empty(),
+            "both collapsed ancestors expanded"
+        );
+
+        app.set_focus(BranchFocus::Ancestors(f.me));
+        app.jump_to(f.sib);
+        assert_eq!(app.focus, BranchFocus::All, "out-of-focus target");
+        assert!(app.view.is_visible(f.sib));
+
+        // A child added under a collapsed person shows up selected.
+        app.toggle_collapsed(f.me);
+        let r = app.mutate(|d| d.add_child(f.me, PersonData::named("New kid")));
+        app.apply_add(r);
+        let new = app.selected.unwrap();
+        assert!(app.view.is_visible(new));
+        assert!(!app.collapsed.contains(&f.me));
+    }
+
+    #[test]
+    fn minimap_toggles_and_hides_on_empty_trees() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.show_minimap, "on by default");
+        assert!(
+            app.canvas_layout.minimap.is_none(),
+            "hidden on an empty tree"
+        );
+
+        let (mut app, _) = family_app();
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        let map = app.canvas_layout.minimap.expect("minimap with a tree");
+        let canvas = app.canvas_layout.canvas.unwrap();
+        assert!(canvas.contains_rect(map));
+        assert!(
+            (canvas.right() - map.right() - MINIMAP_MARGIN).abs() < 0.5
+                && (canvas.bottom() - map.bottom() - MINIMAP_MARGIN).abs() < 0.5,
+            "bottom-right corner"
+        );
+        let view = app.canvas_layout.minimap_view.unwrap();
+        assert!(map.contains_rect(view), "viewport box inside the map");
+
+        dispatch_frame(&mut app, &ctx, MenuAction::ToggleMinimap);
+        assert!(!app.show_minimap);
+        assert!(app.canvas_layout.minimap.is_none());
+        app.ribbon.tab = RibbonTab::Explore;
+        run_frame(&mut app, &ctx, vec![]);
+        click_item(&mut app, &ctx, "Minimap");
+        assert!(app.show_minimap, "ribbon button toggles it back");
+        assert!(app.canvas_layout.minimap.is_some());
+
+        // Zooming in shrinks the viewport box.
+        let before = app.canvas_layout.minimap_view.unwrap();
+        app.request_zoom(3.0);
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        let after = app.canvas_layout.minimap_view.unwrap();
+        assert!(
+            after.width() < before.width() * 0.6,
+            "{before:?} → {after:?}"
+        );
+    }
+
+    #[test]
+    fn minimap_click_glides_the_camera_there() {
+        let (mut app, _) = family_app();
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        app.request_zoom(4.0);
+        run_frame(&mut app, &ctx, vec![]);
+        let map = app.canvas_layout.minimap.unwrap();
+        let target_at = map.left_top() + vec2(30.0, 40.0);
+        let want = MinimapTransform::new(map, app.layout.bounds).to_world(target_at);
+        let start = app.camera.center;
+        let zoom = app.camera.zoom;
+
+        click_at(&mut app, &ctx, target_at);
+        assert_eq!(app.selected, None, "the canvas under it is not clicked");
+        assert_eq!(app.camera.zoom, zoom, "panning keeps the zoom");
+        let moved = app.camera.center;
+        assert!(
+            app.pan_target.is_some() && moved != want,
+            "glides rather than jumping"
+        );
+        assert!(
+            (moved - want).length() < (start - want).length(),
+            "on its way"
+        );
+        for _ in 0..120 {
+            run_frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.pan_target.is_none(), "glide finishes");
+        assert!(
+            (app.camera.center - want).length() < 1e-3,
+            "{:?}",
+            app.camera.center
+        );
+    }
+
+    #[test]
+    fn minimap_drag_pans_the_camera_along() {
+        let (mut app, _) = family_app();
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        let map = app.canvas_layout.minimap.unwrap();
+        let xf = MinimapTransform::new(map, app.layout.bounds);
+        let from = map.center() - vec2(40.0, 10.0);
+        let to = map.center() + vec2(40.0, 10.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        run_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(from)]);
+        run_frame(&mut app, &ctx, vec![button(from, true)]);
+        let mut seen = Vec::new();
+        for i in 1..=8 {
+            let at = from + (to - from) * (i as f32 / 8.0);
+            run_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+            seen.push(app.camera.center);
+            if i > 2 {
+                assert!(
+                    (app.camera.center - xf.to_world(at)).length() < 1e-3,
+                    "follows the pointer at step {i}"
+                );
+            }
+        }
+        run_frame(&mut app, &ctx, vec![button(to, false)]);
+        run_frame(&mut app, &ctx, vec![egui::Event::PointerGone]);
+        assert!((app.camera.center - xf.to_world(to)).length() < 1e-3);
+        assert!(seen.windows(2).all(|w| w[1].x >= w[0].x), "moves steadily");
+        assert!(app.pan_target.is_none());
+    }
+
+    #[test]
+    fn minimap_geometry_round_trips_and_needs_room() {
+        let map = Rect::from_min_size(pos2(500.0, 400.0), MINIMAP_SIZE);
+        let bounds = lineage_core::Rect::new(-100.0, 50.0, 4000.0, 600.0);
+        let xf = MinimapTransform::new(map, bounds);
+        let inner = map.shrink(MINIMAP_PAD).expand(0.01);
+        let whole = xf.rect_to_map(bounds);
+        assert!(inner.contains_rect(whole), "{whole:?} fits");
+        assert!((whole.center() - inner.center()).length() < 0.01, "centred");
+        let w = pos2(1234.0, 321.0);
+        assert!((xf.to_world(xf.to_map(w)) - w).length() < 1e-2);
+        assert!(minimap_rect(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 600.0))).is_none());
+        assert!(minimap_rect(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))).is_some());
+    }
+
+    #[test]
+    fn explore_commands_are_reachable_at_the_minimum_width() {
+        let (mut app, f) = family_app();
+        let ctx = egui::Context::default();
+        app.selected = Some(f.me);
+        app.ribbon.tab = RibbonTab::Explore;
+        narrow_frame(&mut app, &ctx, vec![]);
+        narrow_frame(&mut app, &ctx, vec![]);
+        assert_eq!(group_labels(&app), ["Analyze", "Focus", "Overview"]);
+        let window = Rect::from_min_size(Pos2::ZERO, NARROW);
+        let labels: Vec<String> = EXPLORE_GROUPS
+            .iter()
+            .flat_map(|g| g.items.iter())
+            .map(|&i| ribbon_item_label(i, app.theme, app.camera.zoom))
+            .collect();
+        for label in labels.iter().rev().chain(labels.iter()) {
+            let r = scroll_ribbon_to(&mut app, &ctx, label);
+            assert!(window.contains_rect(r), "{label} reachable at 640px");
+        }
+        // Groups keep their order and labels sit below their buttons.
+        let groups = app.ribbon_layout.groups.clone();
+        for pair in groups.windows(2) {
+            assert!(pair[0].1.right() <= pair[1].1.left() + 0.5);
+        }
+        let r = scroll_ribbon_to(&mut app, &ctx, "Lineage");
+        narrow_click(&mut app, &ctx, r.center());
+        assert_eq!(
+            app.focus,
+            BranchFocus::Lineage(f.me),
+            "works once scrolled to"
+        );
+        let r = scroll_ribbon_to(&mut app, &ctx, "Minimap");
+        let on = app.show_minimap;
+        narrow_click(&mut app, &ctx, r.center());
+        assert_eq!(app.show_minimap, !on);
+    }
+
+    #[test]
+    fn explore_uses_office_style_sizes_for_focus_controls() {
+        assert_eq!(
+            item_size(RibbonItem::Focus(FocusMode::All)),
+            ItemSize::Large
+        );
+        for item in [
+            RibbonItem::Focus(FocusMode::Ancestors),
+            RibbonItem::Focus(FocusMode::Descendants),
+            RibbonItem::Focus(FocusMode::Lineage),
+            RibbonItem::ExpandAll,
+        ] {
+            assert_eq!(item_size(item), ItemSize::Small, "{item:?}");
+        }
+        assert_eq!(
+            item_size(RibbonItem::Action(MenuAction::ToggleMinimap)),
+            ItemSize::Large
+        );
+        assert_eq!(
+            FocusMode::of(BranchFocus::Lineage(PersonId(1))),
+            FocusMode::Lineage
+        );
+        for mode in [
+            FocusMode::All,
+            FocusMode::Ancestors,
+            FocusMode::Descendants,
+            FocusMode::Lineage,
+        ] {
+            assert_eq!(FocusMode::of(mode.around(PersonId(4))), mode);
+            assert!(!mode.hint().is_empty());
+        }
+    }
+
+    #[test]
+    fn focus_badges_and_minimap_are_readable_in_light_and_dark() {
+        use crate::theme::contrast;
+        for theme in [Theme::Light, Theme::Dark] {
+            let p = theme.palette();
+            let name = theme.label();
+            // An "on" ribbon toggle: label and icons on its fill.
+            let icons = ribbon_icon_colors(p);
+            assert!(
+                contrast(p.text, p.card_selected) >= 4.5,
+                "{name}: active label"
+            );
+            for (c, what) in [
+                (icons.ink, "ink"),
+                (icons.accent, "accent"),
+                (icons.accent2, "highlight"),
+            ] {
+                assert!(contrast(c, p.card_selected) >= 3.0, "{name}: active {what}");
+            }
+            assert!(
+                contrast(p.selection_stroke, p.ribbon_body) >= 3.0,
+                "{name}: active outline"
+            );
+            // Badges, collapsed and expanded, hovered or not.
+            for collapsed in [false, true] {
+                for hovered in [false, true] {
+                    let (fill, text, stroke) = badge_colors(p, collapsed, hovered);
+                    assert!(
+                        contrast(text, fill) >= 4.5,
+                        "{name}: badge text (collapsed {collapsed}, hovered {hovered})"
+                    );
+                    let edge = if stroke.is_empty() {
+                        fill
+                    } else {
+                        stroke.color
+                    };
+                    assert!(
+                        contrast(edge, p.card_fill) >= 3.0 || contrast(edge, p.canvas_bg) >= 3.0,
+                        "{name}: badge stands out"
+                    );
+                }
+            }
+            // Minimap cards, selection, path and viewport on its background.
+            for (c, what) in [
+                (p.connector, "cards"),
+                (p.selection_stroke, "selection"),
+                (p.path_highlight, "path"),
+                (p.ribbon_accent, "viewport"),
+            ] {
+                assert!(contrast(c, p.ribbon_body) >= 3.0, "{name}: minimap {what}");
+            }
+            assert!(
+                contrast(p.text, p.ribbon_body) >= 4.5,
+                "{name}: banner text"
             );
         }
     }

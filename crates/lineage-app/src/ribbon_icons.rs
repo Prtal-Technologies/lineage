@@ -35,12 +35,24 @@ pub enum RibbonIcon {
     /// Switch to the dark theme: a crescent moon.
     DarkTheme,
     Settings,
+    /// Focus: the whole tree.
+    FocusAll,
+    /// Focus: a person and their ancestors (the anchor at the bottom).
+    FocusAncestors,
+    /// Focus: a person and their descendants (the anchor at the top).
+    FocusDescendants,
+    /// Focus: ancestors and descendants (the anchor in the middle).
+    FocusLineage,
+    /// Expand every collapsed branch.
+    ExpandAll,
+    /// The canvas overview map.
+    Minimap,
 }
 
 impl RibbonIcon {
     /// Every icon, for tests and previews.
     #[cfg(test)]
-    pub const ALL: [RibbonIcon; 19] = [
+    pub const ALL: [RibbonIcon; 25] = [
         RibbonIcon::New,
         RibbonIcon::Open,
         RibbonIcon::Save,
@@ -60,6 +72,12 @@ impl RibbonIcon {
         RibbonIcon::LightTheme,
         RibbonIcon::DarkTheme,
         RibbonIcon::Settings,
+        RibbonIcon::FocusAll,
+        RibbonIcon::FocusAncestors,
+        RibbonIcon::FocusDescendants,
+        RibbonIcon::FocusLineage,
+        RibbonIcon::ExpandAll,
+        RibbonIcon::Minimap,
     ];
 }
 
@@ -341,6 +359,80 @@ pub fn paint(painter: &Painter, rect: Rect, icon: RibbonIcon, colors: IconColors
             }
             painter.add(Shape::closed_line(gear, ink));
             painter.circle(g.p(12.0, 12.0), g.len(3.0), soft(colors.accent), accent);
+        }
+        RibbonIcon::FocusAll => {
+            // A small three-generation tree, every node lit.
+            line(&[(12.0, 7.0), (12.0, 10.0)], ink);
+            line(&[(6.0, 13.5), (6.0, 10.0), (18.0, 10.0), (18.0, 13.5)], ink);
+            line(&[(6.0, 16.5), (6.0, 18.0)], ink);
+            line(&[(18.0, 16.5), (18.0, 18.0)], ink);
+            for (x, y) in [
+                (12.0, 5.0),
+                (6.0, 14.5),
+                (18.0, 14.5),
+                (6.0, 19.5),
+                (18.0, 19.5),
+            ] {
+                painter.circle_filled(g.p(x, y), g.len(2.25), colors.accent);
+            }
+        }
+        RibbonIcon::FocusAncestors | RibbonIcon::FocusDescendants => {
+            // The anchor (accent) with two relatives branching away.
+            let up = icon == RibbonIcon::FocusAncestors;
+            let fy = |y: f32| if up { 24.0 - y } else { y };
+            line(&[(12.0, fy(8.0)), (12.0, fy(12.0))], ink);
+            line(
+                &[
+                    (6.0, fy(15.5)),
+                    (6.0, fy(12.0)),
+                    (18.0, fy(12.0)),
+                    (18.0, fy(15.5)),
+                ],
+                ink,
+            );
+            painter.circle(g.p(12.0, fy(5.5)), g.len(2.75), colors.accent, accent);
+            for x in [6.0, 18.0] {
+                painter.circle(g.p(x, fy(18.0)), g.len(2.5), soft(colors.ink), ink);
+            }
+        }
+        RibbonIcon::FocusLineage => {
+            line(&[(12.0, 4.5), (12.0, 19.5)], accent2);
+            for y in [4.5, 19.5] {
+                painter.circle(g.p(12.0, y), g.len(2.5), soft(colors.ink), ink);
+            }
+            for x in [5.5, 18.5] {
+                painter.circle(g.p(x, 12.0), g.len(1.75), soft(colors.ink), ink);
+            }
+            painter.circle(g.p(12.0, 12.0), g.len(3.0), colors.accent, accent);
+        }
+        RibbonIcon::ExpandAll => {
+            let frame = g.rect(5.0, 5.0, 19.0, 19.0);
+            painter.rect_stroke(frame, g.len(2.0), ink, egui::StrokeKind::Middle);
+            line(&[(12.0, 8.5), (12.0, 15.5)], accent_bold);
+            line(&[(8.5, 12.0), (15.5, 12.0)], accent_bold);
+            for c in [
+                [(2.5, 6.0), (2.5, 2.5), (6.0, 2.5)],
+                [(18.0, 2.5), (21.5, 2.5), (21.5, 6.0)],
+                [(21.5, 18.0), (21.5, 21.5), (18.0, 21.5)],
+                [(6.0, 21.5), (2.5, 21.5), (2.5, 18.0)],
+            ] {
+                line(&c, ink);
+            }
+        }
+        RibbonIcon::Minimap => {
+            let frame = g.rect(2.5, 4.5, 21.5, 19.5);
+            painter.rect(
+                frame,
+                g.len(1.5),
+                soft(colors.ink).gamma_multiply(0.5),
+                ink,
+                egui::StrokeKind::Middle,
+            );
+            for (x0, y0) in [(5.0, 7.0), (11.0, 7.0), (8.0, 12.5), (14.0, 12.5)] {
+                painter.rect_filled(g.rect(x0, y0, x0 + 4.0, y0 + 2.5), 0.0, colors.ink);
+            }
+            let view = g.rect(10.0, 10.5, 19.5, 17.5);
+            painter.rect_stroke(view, g.len(1.0), accent, egui::StrokeKind::Middle);
         }
     }
 }

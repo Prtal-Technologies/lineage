@@ -25,6 +25,7 @@ pub enum MenuAction {
     FitAll,
     ZoomIn,
     ZoomOut,
+    ToggleMinimap,
     ToggleTheme,
     ToggleAutoFormatPlaces,
 }
@@ -33,7 +34,7 @@ pub enum MenuAction {
 // the toolbar calls the same actions directly.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl MenuAction {
-    pub const ALL: [MenuAction; 20] = [
+    pub const ALL: [MenuAction; 21] = [
         MenuAction::About,
         MenuAction::Quit,
         MenuAction::New,
@@ -52,6 +53,7 @@ impl MenuAction {
         MenuAction::FitAll,
         MenuAction::ZoomIn,
         MenuAction::ZoomOut,
+        MenuAction::ToggleMinimap,
         MenuAction::ToggleTheme,
         MenuAction::ToggleAutoFormatPlaces,
     ];
@@ -77,6 +79,7 @@ impl MenuAction {
             MenuAction::FitAll => "view.fit_all",
             MenuAction::ZoomIn => "view.zoom_in",
             MenuAction::ZoomOut => "view.zoom_out",
+            MenuAction::ToggleMinimap => "view.toggle_minimap",
             MenuAction::ToggleTheme => "view.toggle_theme",
             MenuAction::ToggleAutoFormatPlaces => "view.auto_format_places",
         }
@@ -107,6 +110,7 @@ impl MenuAction {
             MenuAction::FitAll => "Fit All",
             MenuAction::ZoomIn => "Zoom In",
             MenuAction::ZoomOut => "Zoom Out",
+            MenuAction::ToggleMinimap => "Show Minimap",
             MenuAction::ToggleTheme => "Toggle Light/Dark Theme",
             MenuAction::ToggleAutoFormatPlaces => "Auto-format Places and Dates",
         }
@@ -169,6 +173,7 @@ impl MenuAction {
                     Some(A::FitAll),
                     Some(A::ZoomIn),
                     Some(A::ZoomOut),
+                    Some(A::ToggleMinimap),
                     None,
                     Some(A::ToggleTheme),
                     Some(A::ToggleAutoFormatPlaces),
@@ -200,6 +205,7 @@ mod native {
         redo: MenuItem,
         enabled: Option<(bool, bool)>,
         auto_format: CheckMenuItem,
+        minimap: CheckMenuItem,
         rx: mpsc::Receiver<MenuAction>,
     }
 
@@ -211,6 +217,7 @@ mod native {
             let mut undo = None;
             let mut redo = None;
             let mut auto_format = None;
+            let mut minimap = None;
             for (title, entries) in MenuAction::layout() {
                 let sub = Submenu::new(title, true);
                 for entry in entries {
@@ -221,7 +228,10 @@ mod native {
                                 .map(|a| a.parse::<Accelerator>())
                                 .transpose()
                                 .map_err(muda::Error::AcceleratorParseError)?;
-                            if *action == MenuAction::ToggleAutoFormatPlaces {
+                            if matches!(
+                                action,
+                                MenuAction::ToggleAutoFormatPlaces | MenuAction::ToggleMinimap
+                            ) {
                                 let item = CheckMenuItem::with_id(
                                     action.id(),
                                     action.title(),
@@ -230,7 +240,11 @@ mod native {
                                     accel,
                                 );
                                 sub.append(&item)?;
-                                auto_format = Some(item);
+                                if *action == MenuAction::ToggleMinimap {
+                                    minimap = Some(item);
+                                } else {
+                                    auto_format = Some(item);
+                                }
                                 continue;
                             }
                             let item = MenuItem::with_id(action.id(), action.title(), true, accel);
@@ -283,6 +297,7 @@ mod native {
                 redo: redo.expect("Edit menu has Redo"),
                 enabled: None,
                 auto_format: auto_format.expect("View menu has Auto-format Places and Dates"),
+                minimap: minimap.expect("View menu has Show Minimap"),
                 rx,
             })
         }
@@ -298,6 +313,13 @@ mod native {
                 self.undo.set_enabled(undo);
                 self.redo.set_enabled(redo);
                 self.enabled = Some((undo, redo));
+            }
+        }
+
+        /// Shows whether the canvas minimap is on as a check mark.
+        pub fn set_minimap(&mut self, on: bool) {
+            if self.minimap.is_checked() != on {
+                self.minimap.set_checked(on);
             }
         }
 
@@ -385,6 +407,32 @@ mod tests {
             .find(|(t, _)| *t == "Edit")
             .unwrap();
         assert_eq!(edit.last(), Some(&Some(a)), "listed after Find Duplicates");
+    }
+
+    #[test]
+    fn toggle_minimap_is_in_the_view_menu() {
+        let a = MenuAction::ToggleMinimap;
+        assert!(MenuAction::ALL.contains(&a));
+        assert_eq!(a.id(), "view.toggle_minimap");
+        assert_eq!(MenuAction::from_id("view.toggle_minimap"), Some(a));
+        assert_eq!(a.title(), "Show Minimap");
+        assert_eq!(a.accelerator(), None);
+        let (_, view) = MenuAction::layout()
+            .into_iter()
+            .find(|(t, _)| *t == "View")
+            .unwrap();
+        assert_eq!(
+            view,
+            &[
+                Some(MenuAction::FitAll),
+                Some(MenuAction::ZoomIn),
+                Some(MenuAction::ZoomOut),
+                Some(MenuAction::ToggleMinimap),
+                None,
+                Some(MenuAction::ToggleTheme),
+                Some(MenuAction::ToggleAutoFormatPlaces),
+            ]
+        );
     }
 
     #[cfg(target_os = "macos")]

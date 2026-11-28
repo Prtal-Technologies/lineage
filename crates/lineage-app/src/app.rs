@@ -4381,12 +4381,7 @@ mod tests {
         let b = app
             .mutate(|d| d.add_partner(a, PersonData::named("B")))
             .unwrap();
-        type_marriage(
-            &mut app,
-            a,
-            TextField::MarriageDate(b),
-            "abotu Januray 1920",
-        );
+        type_marriage(&mut app, a, TextField::MarriageDate(b), "abt Januray 1920");
         app.end_text_edit_on_blur();
         assert_eq!(app.doc.marriage(a, b).unwrap().date, "Abt Jan 1920");
     }
@@ -4400,6 +4395,11 @@ mod tests {
             "Mai 1920",
             "junk 1920",
             "spring 1920",
+            // Suggested, never rewritten on blur.
+            "augusts 1920",
+            "formed 1920",
+            "abotu 1920",
+            "Ebruary 15, 1944",
         ] {
             let mut data = app.doc.person(a).unwrap().data.clone();
             data.birth.clear();
@@ -4429,6 +4429,20 @@ mod tests {
         typed_place(&mut app, &ctx, TextField::Birth, "Febuary 15, 1944");
         press(&mut app, &ctx, Key::Tab, Modifiers::NONE);
         assert_eq!(birth(&app, a), "15 Feb 1944");
+
+        // Looser typos are offered in the popup, accepted only on request.
+        for (raw, expected) in [
+            ("abotu Januray 1920", "Abt Jan 1920"),
+            ("Ebruary 15, 1944", "15 Feb 1944"),
+            ("augusts 1920", "Aug 1920"),
+        ] {
+            let (mut app, a) = app_with_person();
+            let ctx = egui::Context::default();
+            typed_place(&mut app, &ctx, TextField::Birth, raw);
+            assert!(popup_rect(&ctx, TextField::Birth).is_some(), "{raw:?}");
+            press(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+            assert_eq!(birth(&app, a), expected, "{raw:?}");
+        }
     }
 
     #[test]
@@ -4461,6 +4475,16 @@ mod tests {
             "Illinois, United States"
         );
         assert!(suggest_places("chix", &[], PLACE_SUGGESTION_LIMIT).is_empty());
+
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::BirthPlace, "hicgao");
+        press(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(
+            birth_place(&app, a),
+            "Chicago, Cook County, Illinois, United States",
+            "a mistyped first letter of a long word"
+        );
     }
 
     #[test]

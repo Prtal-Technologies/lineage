@@ -11,7 +11,7 @@
 //!
 //! Everything here is pure, allocation-light Rust with no I/O.
 
-use crate::fuzzy;
+use crate::fuzzy::{self, Tolerance};
 
 /// Standard English month abbreviations, as written in genealogy dates.
 const MONTHS: [&str; 12] = [
@@ -155,9 +155,11 @@ enum Keyword {
 }
 
 /// The keyword `word` (lower case, without a full stop) spells: exactly,
-/// or with a typo (`"abotu"`, `"circ"`, `"betwen"`) when one keyword is
-/// clearly closest. Words under four letters must be exact.
-fn keyword(word: &str) -> Option<Keyword> {
+/// or, only for suggestions, with a typo (`"abotu"`, `"circ"`,
+/// `"betwen"`) when one keyword is clearly closest. A mistyped keyword is
+/// never rewritten on its own: free-form words such as `"formed"` or
+/// `"around-ish"` must stay as typed.
+fn keyword(word: &str, tolerance: Tolerance) -> Option<Keyword> {
     let all = || {
         QUALIFIER_WORDS
             .iter()
@@ -167,7 +169,10 @@ fn keyword(word: &str) -> Option<Keyword> {
     all()
         .find(|(w, _)| *w == word)
         .map(|(_, k)| k)
-        .or_else(|| fuzzy::unique_best(word, all()))
+        .or_else(|| match tolerance {
+            Tolerance::Fix => None,
+            Tolerance::Suggest => fuzzy::unique_best(word, all(), tolerance),
+        })
 }
 
 /// A fully understood date phrase.
@@ -204,17 +209,19 @@ impl Phrase {
 ///   `Abt 1920`; likewise `Bef`, `Aft`, `Cal`, `Est`, `From`, `To`;
 /// * `between 1880 and 1890` (or `bet 1880-1890`) becomes
 ///   `Bet 1880 and 1890`, and `from 1880 to 1890` `From 1880 to 1890`;
-/// * a clear typo in a month or qualifier is corrected (`Febuary 15, 1944`
-///   → `15 Feb 1944`, `abotu 1920` → `Abt 1920`): the word must have at
-///   least four letters, start with the right letter, be within one edit
-///   (two from six letters) and be closest to exactly one month or
-///   qualifier.
+/// * an unmistakable typo in a month name is corrected (`Febuary 15,
+///   1944` → `15 Feb 1944`, `Septmeber 1977` → `Sep 1977`): a word of at
+///   least four letters, with the right first letter, that is one month
+///   name with a single letter dropped or two adjacent letters swapped,
+///   and no other month equally close ([`Tolerance::Fix`]). Extra or
+///   substituted letters (`augusts 1920`) and mistyped qualifiers
+///   (`abotu 1920`) are only offered by [`suggest_dates`].
 ///
 /// Anything ambiguous, invalid, free-form or non-Gregorian is returned
 /// unchanged, so normalising never alters what a date means.
 /// Normalising is idempotent.
 pub fn normalize_date(raw: &str) -> String {
-    parse_phrase(raw)
+    parse_phrase(raw, Tolerance::Fix)
         .and_then(Phrase::render)
         .unwrap_or_else(|| raw.to_owned())
 }
@@ -286,7 +293,7 @@ pub fn suggest_dates(query: &str, limit: usize) -> Vec<DateSuggestion> {
             out.push(DateSuggestion { text, hint });
         }
     };
-    match parse_phrase(&q) {
+    match parse_phrase(&q, Tolerance::Suggest) {
         Some(Phrase::Plain(Reading::Exact(d))) => {
             let d = d.render();
             push(d.clone(), DateHint::Standard);
@@ -322,7 +329,7 @@ pub fn suggest_dates(query: &str, limit: usize) -> Vec<DateSuggestion> {
             }
         }
         None => {
-            if let Some(d) = open_between(&q) {
+            if let Some(d) = open_between(&q, Tolerance::Suggest) {
                 push(format!("Bet {} and ", d.render()), DateHint::Between);
             } else {
                 for (template, hint) in qualifier_templates(&q) {
@@ -336,12 +343,12 @@ pub fn suggest_dates(query: &str, limit: usize) -> Vec<DateSuggestion> {
 }
 
 /// `bet 1880` / `between Feb 1880` (a range still being typed): its date.
-fn open_between(q: &str) -> Option<Date> {
+fn open_between(q: &str, tolerance: Tolerance) -> Option<Date> {
     let (word, rest) = split_word(q)?;
-    if keyword(&word)? != Keyword::Between {
+    if keyword(&word, tolerance)? != Keyword::Between {
         return None;
     }
-    match parse_reading(rest)? {
+    match parse_reading(rest, tolerance)? {
         Reading::Exact(d) => Some(d),
         Reading::Ambiguous { .. } => None,
     }
@@ -375,7 +382,7 @@ fn qualifier_templates(q: &str) -> Vec<(&'static str, DateHint)> {
     }
     // A mistyped keyword (`abotu`, `betwen`) offers its template.
     let template = |hint: DateHint| TEMPLATES.iter().find(|t| t.2 == hint).map(|t| (t.0, hint));
-    let hint = match keyword(&word) {
+    let hint = match keyword(&word, Tolerance::Suggest) {
         Some(Keyword::Between) => DateHint::Between,
         Some(Keyword::Qualifier(q)) => match q {
             Qualifier::Abt => DateHint::About,
@@ -412,12 +419,13 @@ fn split_word(s: &str) -> Option<(String, &str)> {
     Some((word, rest.trim_start()))
 }
 
-fn parse_phrase(raw: &str) -> Option<Phrase> {
+/// Parses a date phrase, correcting typos as far as `tolerance` allows.
+fn parse_phrase(raw: &str, tolerance: Tolerance) -> Option<Phrase> {
     let s = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if s.is_empty() {
         return None;
     }
-    if let Some(reading) = parse_reading(&s) {
+    if let Some(reading) = parse_reading(&s, tolerance) {
         return Some(Phrase::Plain(reading));
     }
     let (word, rest) = split_word(&s)?;
@@ -425,27 +433,33 @@ fn parse_phrase(raw: &str) -> Option<Phrase> {
         return None;
     }
     if word == "~" {
-        return Some(Phrase::Qualified(Qualifier::Abt, parse_reading(rest)?));
+        return Some(Phrase::Qualified(
+            Qualifier::Abt,
+            parse_reading(rest, tolerance)?,
+        ));
     }
-    let qualifier = match keyword(&word)? {
+    let qualifier = match keyword(&word, tolerance)? {
         Keyword::Between => {
-            let (a, b) = split_range(rest, &["and", "&"])?;
+            let (a, b) = split_range(rest, &["and", "&"], tolerance)?;
             return Some(Phrase::Between(a, b));
         }
         Keyword::Qualifier(q) => q,
     };
     if qualifier == Qualifier::From {
-        if let Some((a, b)) = split_range(rest, &["to", "until", "till"]) {
+        if let Some((a, b)) = split_range(rest, &["to", "until", "till"], tolerance) {
             return Some(Phrase::FromTo(a, b));
         }
     }
-    Some(Phrase::Qualified(qualifier, parse_reading(rest)?))
+    Some(Phrase::Qualified(
+        qualifier,
+        parse_reading(rest, tolerance)?,
+    ))
 }
 
 /// Splits `1880 and 1890` (any of `separators`, or `1880-1890` between two
 /// bare years) into two exact dates.
-fn split_range(s: &str, separators: &[&str]) -> Option<(Date, Date)> {
-    let exact = |s: &str| match parse_reading(s)? {
+fn split_range(s: &str, separators: &[&str], tolerance: Tolerance) -> Option<(Date, Date)> {
+    let exact = |s: &str| match parse_reading(s, tolerance)? {
         Reading::Exact(d) => Some(d),
         Reading::Ambiguous { .. } => None,
     };
@@ -469,13 +483,13 @@ fn split_range(s: &str, separators: &[&str]) -> Option<(Date, Date)> {
 }
 
 /// Parses a date without qualifiers.
-fn parse_reading(s: &str) -> Option<Reading> {
+fn parse_reading(s: &str, tolerance: Tolerance) -> Option<Reading> {
     let s = s.trim();
     if s.is_empty() {
         return None;
     }
     if s.chars().any(char::is_alphabetic) {
-        return parse_words(s).map(Reading::Exact);
+        return parse_words(s, tolerance).map(Reading::Exact);
     }
     parse_numeric(s)
 }
@@ -549,12 +563,12 @@ enum Token<'a> {
 }
 
 /// The month (1–12) a word names: an exact name or abbreviation
-/// (`February`, `feb`, `Sept`) always wins; otherwise a clear typo of a
-/// full name (`Febuary`, `Septmeber`, `Januray`) is accepted when it is
-/// at least four letters long, starts with the right letter, is within
-/// one edit (two from six letters) and is closest to exactly one month.
+/// (`February`, `feb`, `Sept`) always wins; otherwise a typo of a full
+/// name that `tolerance` accepts and that is closest to exactly one
+/// month ([`fuzzy::unique_best`]): `Febuary`, `Septmeber`, `Januray`
+/// always; `augusts`, `Sebtembr` or `Ebruary` only for suggestions.
 /// Short words (`Ma`, `Mai`) and ambiguous typos (`Juny`) match nothing.
-fn month_number(word: &str) -> Option<u32> {
+fn month_number(word: &str, tolerance: Tolerance) -> Option<u32> {
     let w = word.to_lowercase();
     let exact = MONTH_NAMES
         .iter()
@@ -562,14 +576,14 @@ fn month_number(word: &str) -> Option<u32> {
         .or_else(|| (w == "sept").then_some(8));
     let i = exact.or_else(|| {
         let names = MONTH_NAMES.iter().enumerate().map(|(i, n)| (*n, i));
-        fuzzy::unique_best(&w, names.chain([("sept", 8)]))
+        fuzzy::unique_best(&w, names.chain([("sept", 8)]), tolerance)
     })?;
     Some(i as u32 + 1)
 }
 
 /// `February 15, 1944`, `Feb. 15th 1944`, `15 February 1944`,
 /// `15-Feb-1944`, `FEB 1944`.
-fn parse_words(s: &str) -> Option<Date> {
+fn parse_words(s: &str, tolerance: Tolerance) -> Option<Date> {
     let mut tokens = Vec::new();
     for raw in s.split(|c: char| c.is_whitespace() || matches!(c, ',' | '-' | '/')) {
         if raw.is_empty() {
@@ -587,7 +601,7 @@ fn parse_words(s: &str) -> Option<Date> {
             }
             tokens.push(Token::Number(digits));
         } else {
-            tokens.push(Token::Month(month_number(word)?));
+            tokens.push(Token::Month(month_number(word, tolerance)?));
         }
     }
     match tokens.as_slice() {
@@ -977,9 +991,9 @@ mod tests {
         assert_eq!(normalize_date("june 1920"), "Jun 1920");
         assert_eq!(normalize_date("july 1920"), "Jul 1920");
         assert_eq!(normalize_date("Sept 1920"), "Sep 1920");
-        assert_eq!(month_number("may"), Some(5));
-        assert_eq!(month_number("june"), Some(6));
-        assert_eq!(month_number("july"), Some(7));
+        assert_eq!(month_number("may", Tolerance::Fix), Some(5));
+        assert_eq!(month_number("june", Tolerance::Fix), Some(6));
+        assert_eq!(month_number("july", Tolerance::Fix), Some(7));
     }
 
     #[test]
@@ -1009,9 +1023,9 @@ mod tests {
             "Monday 1920",
             "Octavia 1920",
             "Marion 1920",
-            // Wrong first letter.
-            "Ebruary 1920",
+            // Wrong first letter of a short word.
             "Uly 1920",
+            "Ugust 1920",
         ] {
             assert_eq!(normalize_date(raw), raw, "{raw:?}");
             assert!(
@@ -1023,7 +1037,33 @@ mod tests {
     }
 
     #[test]
-    fn misspelled_qualifiers_normalize_when_unambiguous() {
+    fn blur_only_fixes_dropped_or_swapped_month_letters() {
+        // Free-form words near a month or keyword are never rewritten...
+        for raw in [
+            "augusts 1920",
+            "Auguat 1920",
+            "Augusta 1920",
+            "Sebtembr 1920",
+            "Ebruary 15, 1944",
+            "formed 1920",
+            "forms 1920",
+            "abotu 1920",
+            "circ 1920",
+            "befroe 1890",
+            "betwen 1880 and 1890",
+            "form 1880 to 1890",
+            "abotu Febuary 15, 1944",
+            "around-ish 1920",
+        ] {
+            assert_eq!(normalize_date(raw), raw, "{raw:?}");
+        }
+        // ...but the month inside a correctly typed phrase still is.
+        assert_eq!(normalize_date("abt Febuary 15, 1944"), "Abt 15 Feb 1944");
+    }
+
+    #[test]
+    fn misspelled_qualifiers_are_suggested_not_rewritten() {
+        let first = |q: &str| suggest_dates(q, 1).first().map(|s| s.text.clone());
         for raw in [
             "abotu 1920",
             "abuot 1920",
@@ -1032,32 +1072,56 @@ mod tests {
             "cirac 1920",
             "arond 1920",
         ] {
-            assert_eq!(normalize_date(raw), "Abt 1920", "{raw:?}");
+            assert_eq!(first(raw).as_deref(), Some("Abt 1920"), "{raw:?}");
+            assert_eq!(normalize_date(raw), raw, "{raw:?}");
         }
-        assert_eq!(normalize_date("befroe 1890"), "Bef 1890");
-        assert_eq!(normalize_date("aftre 1910"), "Aft 1910");
-        assert_eq!(normalize_date("calcualted 1700"), "Cal 1700");
-        assert_eq!(normalize_date("estimtaed 1700"), "Est 1700");
-        assert_eq!(normalize_date("betwen 1880 and 1890"), "Bet 1880 and 1890");
-        assert_eq!(normalize_date("frmo 1880"), "From 1880");
-        assert_eq!(normalize_date("form 1880 to 1890"), "From 1880 to 1890");
+        assert_eq!(first("befroe 1890").as_deref(), Some("Bef 1890"));
+        assert_eq!(first("aftre 1910").as_deref(), Some("Aft 1910"));
+        assert_eq!(first("calcualted 1700").as_deref(), Some("Cal 1700"));
+        assert_eq!(first("estimtaed 1700").as_deref(), Some("Est 1700"));
         assert_eq!(
-            normalize_date("abotu Febuary 15, 1944"),
-            "Abt 15 Feb 1944",
+            first("betwen 1880 and 1890").as_deref(),
+            Some("Bet 1880 and 1890")
+        );
+        assert_eq!(first("frmo 1880").as_deref(), Some("From 1880"));
+        assert_eq!(
+            first("form 1880 to 1890").as_deref(),
+            Some("From 1880 to 1890")
+        );
+        assert_eq!(
+            first("abotu Febuary 15, 1944").as_deref(),
+            Some("Abt 15 Feb 1944"),
             "both corrected"
         );
-        // Short or unrelated words, or no date after them: untouched.
+        // Short or unrelated words, or no date after them: nothing.
         for raw in [
             "abo 1920",
             "ab 1920",
             "cr 1920",
             "abotu then",
-            "abotu",
             "INT 1920",
             "around about 1920",
             "until 1920",
             "after-ish 1920",
+            "formed 1920",
         ] {
+            assert!(suggest_dates(raw, 5).is_empty(), "{raw:?}");
+            assert_eq!(normalize_date(raw), raw, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn looser_month_typos_are_only_suggested() {
+        for (raw, expected) in [
+            ("augusts 1920", "Aug 1920"),
+            ("Auguat 1920", "Aug 1920"),
+            ("Sebtembr 1920", "Sep 1920"),
+            ("Ebruary 15, 1944", "15 Feb 1944"),
+            ("Xeptember 6, 1977", "6 Sep 1977"),
+        ] {
+            let s = suggest_dates(raw, 1);
+            assert_eq!(texts(&s), [expected], "{raw:?}");
+            assert_eq!(s[0].hint, DateHint::Standard);
             assert_eq!(normalize_date(raw), raw, "{raw:?}");
         }
     }

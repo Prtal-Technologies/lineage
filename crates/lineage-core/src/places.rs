@@ -196,6 +196,12 @@ fn match_key(s: &str) -> String {
 }
 
 fn match_kind(candidate: &str, query: &str) -> Option<MatchKind> {
+    // Every kind of match needs the query to be no longer than the
+    // candidate (abbreviations are shorter than what they stand for);
+    // checking first keeps long pasted queries cheap.
+    if query.len() > candidate.len() {
+        return None;
+    }
     if candidate.starts_with(query) {
         return Some(MatchKind::Prefix);
     }
@@ -341,67 +347,119 @@ type FuzzyRank = (usize, FuzzyHit);
 /// Illinois.
 ///
 /// A query part matches exactly as in a part-by-part match (prefix or
-/// abbreviation), or fuzzily against the candidate part or one of its
-/// words; from six letters also against their starts (so a typo still
-/// matches while the rest is being typed). Fuzzy parts need at least
-/// four letters, the right first letter, and at most one typo (two from
-/// six letters); see [`fuzzy::max_typos`].
+/// abbreviation), or fuzzily as [`part_typos`] allows. Of all in-order
+/// assignments of query parts to candidate parts the one with the fewest
+/// typos (then the best [`FuzzyHit`]) counts, so an early fuzzy part never
+/// shadows an exact later one (`"springfiel, illnois"` against
+/// `"springfeld, springfield, illinois"` uses `springfield`).
 fn fuzzy_match(candidate: &str, query: &str) -> Option<FuzzyRank> {
-    let mut parts = candidate.split(", ").enumerate();
-    let mut total = 0;
-    let mut hit = None;
-    for q in query.split(", ") {
-        let full = expand_abbreviation(q);
-        let q_chars: Vec<char> = q.chars().collect();
-        let budget = fuzzy::max_typos(q_chars.len());
-        let (index, typos, how) = parts.find_map(|(i, c)| {
-            if c.starts_with(q) || full == Some(c) {
-                Some((i, 0, FuzzyHit::Name))
-            } else if budget > 0 {
-                part_typos(c, &q_chars)
-                    .filter(|&(d, _)| d <= budget)
-                    .map(|(d, how)| (i, d, how))
-            } else {
-                None
-            }
-        })?;
-        hit.get_or_insert(if index == 0 {
-            how
-        } else {
-            FuzzyHit::Jurisdiction
-        });
-        total += typos;
+    let parts: Vec<&str> = candidate.split(", ").collect();
+    let queries: Vec<&str> = query.split(", ").collect();
+    let (n, m) = (queries.len(), parts.len());
+    if n > m {
+        return None;
     }
-    (total > 0).then_some((total, hit?))
+    // cost[i][j]: how query part i matches candidate part j, if at all.
+    let cost: Vec<Vec<Option<(usize, FuzzyHit)>>> = queries
+        .iter()
+        .map(|q| {
+            let full = expand_abbreviation(q);
+            let q_chars: Vec<char> = q.chars().collect();
+            let budget = fuzzy::max_typos(q_chars.len());
+            parts
+                .iter()
+                .map(|c| {
+                    if c.starts_with(q) || full == Some(*c) {
+                        Some((0, FuzzyHit::Name))
+                    } else if budget > 0 {
+                        part_typos(c, &q_chars, budget)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    // rest[i][j]: fewest typos matching query parts i.. to candidate
+    // parts j.., in order.
+    let mut rest = vec![vec![None::<usize>; m + 1]; n + 1];
+    rest[n].fill(Some(0));
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            let take = cost[i][j].and_then(|(d, _)| Some(d + rest[i + 1][j + 1]?));
+            let skip = rest[i][j + 1];
+            rest[i][j] = match (take, skip) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+    }
+    let best = (0..m)
+        .filter_map(|j| {
+            let (d, how) = cost[0][j]?;
+            let total = d + rest[1][j + 1]?;
+            let hit = if j == 0 { how } else { FuzzyHit::Jurisdiction };
+            Some((total, hit))
+        })
+        .min()?;
+    (best.0 > 0).then_some(best)
 }
 
-/// The fewest typos between `query` and the candidate part `part` or one
-/// of its words (from six query letters, also their starts about as long
-/// as the query), with how it matched. Only words of at least four
-/// letters starting with the query's first character are compared.
-fn part_typos(part: &str, query: &[char]) -> Option<(usize, FuzzyHit)> {
+/// Most comma-separated parts a query may have for fuzzy matching; no
+/// gazetteer place has more.
+const MAX_FUZZY_PARTS: usize = 8;
+
+/// True when `query` (a match key) is small enough to match fuzzily: at
+/// most [`MAX_FUZZY_PARTS`] parts of at most [`fuzzy::MAX_FUZZY_LEN`]
+/// letters. Longer (pasted) text skips the fuzzy pass entirely, so its
+/// cost stays bounded however large the input.
+fn fuzzy_query_ok(query: &str) -> bool {
+    query.len() <= MAX_FUZZY_PARTS * (fuzzy::MAX_FUZZY_LEN * 4 + 2)
+        && query.split(", ").count() <= MAX_FUZZY_PARTS
+        && query
+            .split(", ")
+            .all(|q| q.chars().count() <= fuzzy::MAX_FUZZY_LEN)
+}
+
+/// The fewest typos (at most `budget`) between `query` and the candidate
+/// part `part` or one of its words, with how it matched. From six query
+/// letters the start of the part or a word, about as long as the query,
+/// also counts (so a typo still matches while the rest is being typed),
+/// and the first letter may itself be mistyped (`"hicgao"`); shorter
+/// queries must start with the right letter. Words under four letters
+/// and queries over [`fuzzy::MAX_FUZZY_LEN`] letters never match.
+fn part_typos(part: &str, query: &[char], budget: usize) -> Option<(usize, FuzzyHit)> {
     let first = *query.first()?;
+    if query.len() > fuzzy::MAX_FUZZY_LEN {
+        return None;
+    }
+    let long = query.len() >= fuzzy::FIRST_LETTER_TYPO_LEN;
     let words = std::iter::once((part, FuzzyHit::Name)).chain(
         part.split([' ', '-'])
             .filter(|w| *w != part)
             .map(|w| (w, FuzzyHit::NameWord)),
     );
     let mut best: Option<(usize, FuzzyHit)> = None;
-    let mut consider = |d: usize, how: FuzzyHit| {
-        if best.is_none_or(|b| (d, how) < b) {
-            best = Some((d, how));
+    let mut consider = |d: Option<usize>, how: FuzzyHit| {
+        if let Some(d) = d {
+            if best.is_none_or(|b| (d, how) < b) {
+                best = Some((d, how));
+            }
         }
     };
     for (word, how) in words {
         let chars: Vec<char> = word.chars().collect();
-        if chars.len() < fuzzy::MIN_FUZZY_LEN || chars.first() != Some(&first) {
+        if chars.len() < fuzzy::MIN_FUZZY_LEN || (!long && chars.first() != Some(&first)) {
             continue;
         }
-        consider(fuzzy::distance(query, &chars), how);
-        if query.len() >= 6 {
+        consider(fuzzy::distance_within(query, &chars, budget), how);
+        if long {
             for len in query.len()..=query.len() + 1 {
                 if len < chars.len() {
-                    consider(fuzzy::distance(query, &chars[..len]), FuzzyHit::NamePrefix);
+                    consider(
+                        fuzzy::distance_within(query, &chars[..len], budget),
+                        FuzzyHit::NamePrefix,
+                    );
                 }
             }
         }
@@ -424,8 +482,8 @@ fn part_typos(part: &str, query: &[char]) -> Option<(usize, FuzzyHit)> {
 /// place is dropped. An entry equal to the query itself is left out. An
 /// empty query suggests nothing.
 ///
-/// When those matches number fewer than `limit`, places that match with a
-/// few typos ([`fuzzy_match`]: `"chicgao"`, `"springfeild, il"`,
+/// When those matches number fewer than `limit` (and the query is not
+/// oversized), places that match with a few typos ([`fuzzy_match`]: `"chicgao"`, `"springfeild, il"`,
 /// `"illnois"`) fill the remaining slots, after every other match: tree
 /// places first, each group ranked by fewest typos, then by a hit on the
 /// place's own name over a word of it, its start, or a broader part, then
@@ -491,7 +549,7 @@ pub fn suggest_places(
     // curation index, text), like the exact groups above.
     let mut fuzzy_tree: Vec<(FuzzyRank, usize, &str)> = Vec::new();
     let mut fuzzy_gazetteer: Vec<(FuzzyRank, usize, &str, usize, &str)> = Vec::new();
-    if tree.len() + gazetteer.len() < limit {
+    if tree.len() + gazetteer.len() < limit && fuzzy_query_ok(&query) {
         for (key, &(total, _, place)) in &grouped {
             if seen.contains(key.as_str()) {
                 continue;
@@ -1137,7 +1195,7 @@ mod tests {
 
     #[test]
     fn fuzzy_place_matching_stays_conservative() {
-        for q in ["chix", "zzqx", "xhicago", "chcgo", "abc", "lnd"] {
+        for q in ["chix", "xhic", "zzqx", "chcgo", "abc", "lnd", "hicgo"] {
             assert!(
                 suggest_places(q, &[], 5).is_empty(),
                 "{q:?}: {:?}",
@@ -1175,5 +1233,83 @@ mod tests {
             fuzzy_match("cook county, illinois", "illnois"),
             Some((1, FuzzyHit::Jurisdiction))
         );
+    }
+
+    #[test]
+    fn long_fuzzy_queries_may_mistype_the_first_letter() {
+        let first = |q: &str| suggest_places(q, &[], 1)[0].text.clone();
+        assert_eq!(
+            first("hicgao"),
+            "Chicago, Cook County, Illinois, United States"
+        );
+        assert_eq!(
+            first("xhicago"),
+            "Chicago, Cook County, Illinois, United States"
+        );
+        assert_eq!(first("llinois"), "Illinois, United States");
+        assert_eq!(
+            first("pringfield, il"),
+            "Springfield, Sangamon County, Illinois, United States"
+        );
+        // Under six letters the first letter must be right.
+        assert!(suggest_places("hicgo", &[], 5).is_empty());
+    }
+
+    #[test]
+    fn fuzzy_parts_align_at_the_lowest_total_cost() {
+        // A greedy match would spend two typos on "springfeld" and miss
+        // the exact "springfield" part right after it.
+        assert_eq!(
+            fuzzy_match("springfeld, springfield, illinois", "springfiel, illnois"),
+            Some((1, FuzzyHit::Jurisdiction))
+        );
+        assert_eq!(
+            fuzzy_match("springfelt, illinois", "springfiel, illnois"),
+            Some((3, FuzzyHit::Name))
+        );
+        // Repeated and similar jurisdictions: the cheaper alignment ranks
+        // first even though the other place is used more often.
+        let tree = vec![
+            ("Springfelt, Illinois".to_owned(), 9),
+            ("Springfeld, Springfield, Illinois".to_owned(), 1),
+        ];
+        let s = suggest_places("springfiel, illnois", &tree, 2);
+        assert_eq!(
+            texts(&s),
+            ["Springfeld, Springfield, Illinois", "Springfelt, Illinois"]
+        );
+        // Same name at two levels: each query part takes its own level.
+        assert_eq!(
+            fuzzy_match("new york, new york, united states", "nwe york, new yrok"),
+            Some((2, FuzzyHit::Name))
+        );
+        assert_eq!(
+            fuzzy_match("new york, united states", "nwe york, new yrok"),
+            None,
+            "one level cannot serve two parts"
+        );
+        // More query parts than candidate parts never match.
+        assert_eq!(fuzzy_match("chicago", "chicgao, il"), None);
+    }
+
+    #[test]
+    fn oversized_queries_skip_fuzzy_matching() {
+        assert!(fuzzy_query_ok("chicgao, cook county, il"));
+        let at_most = ["chicgao"; MAX_FUZZY_PARTS].join(", ");
+        assert!(fuzzy_query_ok(&at_most));
+        let too_many = ["chicgao"; MAX_FUZZY_PARTS + 1].join(", ");
+        assert!(!fuzzy_query_ok(&too_many));
+        let too_long = "chicgao".repeat(10);
+        assert!(!fuzzy_query_ok(&too_long));
+        assert!(suggest_places(&too_long, &[], 5).is_empty());
+        assert_eq!(
+            part_typos("chicago", &too_long.chars().collect::<Vec<_>>(), 2),
+            None
+        );
+        // Huge pasted text returns quickly and suggests nothing.
+        let pasted = "chicago illinois ".repeat(20_000);
+        assert!(suggest_places(&pasted, &[], 8).is_empty());
+        let pasted = "chicgao, ".repeat(20_000);
+        assert!(suggest_places(&pasted, &[], 8).is_empty());
     }
 }

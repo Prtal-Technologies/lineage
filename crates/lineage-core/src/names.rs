@@ -475,7 +475,7 @@ pub fn complete_gedcom_parts(value: &str, supplied: &NameParts) -> NameParts {
         [all] => {
             // Roles as parse_name gives them for the whole value.
             let parsed = parse_name(&all.join(" "));
-            let mut words: Vec<(NamePart, String)> = NamePart::ALL
+            let words: Vec<(NamePart, String)> = NamePart::ALL
                 .into_iter()
                 .flat_map(|p| {
                     parsed
@@ -484,20 +484,45 @@ pub fn complete_gedcom_parts(value: &str, supplied: &NameParts) -> NameParts {
                         .map(move |w| (p, w.to_owned()))
                 })
                 .collect();
+            let keys: Vec<String> = words.iter().map(|(_, w)| token_key(w)).collect();
+            let mut used = vec![false; words.len()];
+            // A supplied piece covers a run of unused words, first within
+            // its own parsed role; only a piece that matches nothing there
+            // (e.g. a GIVN "Isaac Newton" parsed as given + surname) may
+            // then cover words of other roles, in a second pass so it never
+            // takes words another piece matches in its own role.
+            let mut claim = |needle: &[String], role: Option<NamePart>| {
+                let n = needle.len();
+                if n == 0 || n > words.len() {
+                    return true;
+                }
+                let found = (0..=words.len() - n).find(|&i| {
+                    (i..i + n).all(|j| !used[j] && role.is_none_or(|r| words[j].0 == r))
+                        && keys[i..i + n] == *needle
+                });
+                if let Some(i) = found {
+                    used[i..i + n].iter_mut().for_each(|u| *u = true);
+                }
+                found.is_some()
+            };
+            let mut unmatched = Vec::new();
             for part in NamePart::ALL {
                 let needle = piece_keys(out.get(part));
-                let plain: Vec<String> = words.iter().map(|(_, w)| w.clone()).collect();
-                if let Some(i) = find_run(&plain, &needle) {
-                    words.drain(i..i + needle.len());
+                if !claim(&needle, Some(part)) {
+                    unmatched.push(needle);
                 }
             }
-            // Words left in a supplied part's role are what it replaced.
+            for needle in unmatched {
+                claim(&needle, None);
+            }
+            // Unused words in a supplied part's role are what it replaced.
             for part in NamePart::ALL {
                 if out.get(part).is_empty() {
                     let mine: Vec<&str> = words
                         .iter()
-                        .filter(|(p, _)| *p == part)
-                        .map(|(_, w)| w.as_str())
+                        .zip(&used)
+                        .filter(|((p, _), used)| *p == part && !**used)
+                        .map(|((_, w), _)| w.as_str())
                         .collect();
                     *out.get_mut(part) = mine.join(" ");
                 }

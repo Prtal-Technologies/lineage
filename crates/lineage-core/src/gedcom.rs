@@ -2229,6 +2229,53 @@ mod tests {
     }
 
     #[test]
+    fn slashless_repeated_name_words_match_their_own_role_551_and_70() {
+        for (head, version) in [(HEAD551, GedcomVersion::V551), (HEAD70, GedcomVersion::V70)] {
+            check_name_cycle(
+                version,
+                &format!("{head}0 @I1@ INDI\n1 NAME John John\n2 SURN John\n0 TRLR\n"),
+                "John John",
+                np("", "John", "", "John", ""),
+                "1 NAME John /John/\n2 GIVN John\n2 SURN John\n0 ",
+                (
+                    NamePart::Given,
+                    "Johann",
+                    "Johann John",
+                    "1 NAME Johann /John/\n2 GIVN Johann\n2 SURN John\n0 ",
+                ),
+            );
+            check_name_cycle(
+                version,
+                &format!("{head}0 @I1@ INDI\n1 NAME John John\n2 GIVN John\n0 TRLR\n"),
+                "John John",
+                np("", "John", "", "John", ""),
+                "1 NAME John /John/\n2 GIVN John\n2 SURN John\n0 ",
+                (
+                    NamePart::Suffix,
+                    "Sr.",
+                    "John John Sr.",
+                    "1 NAME John /John/ Sr.\n2 GIVN John\n2 SURN John\n2 NSFX Sr.\n0 ",
+                ),
+            );
+            check_name_cycle(
+                version,
+                &format!(
+                    "{head}0 @I1@ INDI\n1 NAME John John Jr.\n2 SURN John\n2 NSFX Jr.\n0 TRLR\n"
+                ),
+                "John John Jr.",
+                np("", "John", "", "John", "Jr."),
+                "1 NAME John /John/ Jr.\n2 GIVN John\n2 SURN John\n2 NSFX Jr.\n0 ",
+                (
+                    NamePart::Surname,
+                    "Johnson",
+                    "John Johnson Jr.",
+                    "1 NAME John /Johnson/ Jr.\n2 GIVN John\n2 SURN Johnson\n2 NSFX Jr.\n0 ",
+                ),
+            );
+        }
+    }
+
+    #[test]
     fn conflicting_name_pieces_replace_rather_than_reclassify_551_and_70() {
         for (head, version) in [(HEAD551, GedcomVersion::V551), (HEAD70, GedcomVersion::V70)] {
             let text = check_name_cycle(

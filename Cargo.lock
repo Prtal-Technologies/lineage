@@ -1842,17 +1842,18 @@ dependencies = [
 
 [[package]]
 name = "lineage-app"
-version = "0.3.0-alpha"
+version = "0.3.4-alpha"
 dependencies = [
  "eframe",
  "lineage-core",
  "muda",
  "rfd",
+ "tempfile",
 ]
 
 [[package]]
 name = "lineage-core"
-version = "0.3.0-alpha"
+version = "0.3.4-alpha"
 dependencies = [
  "epaint_default_fonts",
  "resvg",

@@ -28,6 +28,18 @@ enum PendingAction {
     Quit,
 }
 
+/// A `.lineage` file that failed to open but has a valid backup, waiting
+/// for the user to choose whether to open the backup instead.
+#[derive(Debug)]
+struct PendingRecovery {
+    /// The damaged primary file; a recovered tree is saved back here.
+    path: PathBuf,
+    backup: PathBuf,
+    document: TreeDocument,
+    /// Why the primary file could not be opened.
+    error: String,
+}
+
 /// Zoom step for the canvas +/- keys.
 const KEY_ZOOM_STEP: f32 = 1.25;
 
@@ -228,6 +240,8 @@ pub struct LineageApp {
     error: Option<String>,
     confirm_delete: Option<PersonId>,
     confirm_discard: Option<PendingAction>,
+    /// Offer to open the backup of a damaged `.lineage` file.
+    confirm_recover: Option<PendingRecovery>,
     allow_close: bool,
 
     link_kind: LinkKind,
@@ -288,6 +302,7 @@ impl LineageApp {
             error: None,
             confirm_delete: None,
             confirm_discard: None,
+            confirm_recover: None,
             allow_close: false,
             link_kind: LinkKind::Parent,
             link_query: String::new(),
@@ -376,7 +391,42 @@ impl LineageApp {
                 self.replace_document(doc, Some(path.to_path_buf()));
                 self.status = format!("Opened {} ({n} people)", display_file(path));
             }
-            Err(e) => self.error = Some(format!("Could not open {}:\n{e}", path.display())),
+            Err(e) => match lineage_core::recover_from_backup(path, &e) {
+                // A damaged file with a good backup: ask before opening it.
+                Some(r) => {
+                    self.confirm_recover = Some(PendingRecovery {
+                        path: path.to_path_buf(),
+                        backup: r.backup_path,
+                        document: r.document,
+                        error: e.to_string(),
+                    });
+                }
+                None => self.error = Some(format!("Could not open {}:\n{e}", path.display())),
+            },
+        }
+    }
+
+    /// Opens the pending backup in place of its damaged file. The tree keeps
+    /// the damaged file's path, so saving repairs it, and counts as unsaved
+    /// until then. Nothing on disk changes here.
+    fn recover_from_backup(&mut self) {
+        let Some(r) = self.confirm_recover.take() else {
+            return;
+        };
+        let n = r.document.len();
+        self.replace_document(r.document, Some(r.path.clone()));
+        self.history.mark_unsaved();
+        self.status = format!(
+            "Recovered {} from backup {} ({n} people). Save to repair the damaged file.",
+            display_file(&r.path),
+            display_file(&r.backup)
+        );
+    }
+
+    /// Declines the pending backup: the damaged file stays closed.
+    fn decline_recovery(&mut self) {
+        if let Some(r) = self.confirm_recover.take() {
+            self.status = format!("Did not open {}", display_file(&r.path));
         }
     }
 
@@ -1999,6 +2049,7 @@ impl LineageApp {
     fn modal_open(&self) -> bool {
         self.confirm_delete.is_some()
             || self.confirm_discard.is_some()
+            || self.confirm_recover.is_some()
             || self.error.is_some()
             || self.add_choice.is_some()
             || self.show_warnings
@@ -2112,7 +2163,7 @@ impl LineageApp {
             ui.vertical_centered(|ui| {
                 ui.add(egui::Image::new(&icon).fit_to_exact_size(vec2(96.0, 96.0)));
                 ui.heading("Lineage");
-                ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                ui.label(format!("Version {}", lineage_core::APP_VERSION));
                 ui.label("A local-first desktop genealogy application.");
                 ui.weak("© Prtal Technologies");
                 ui.add_space(6.0);
@@ -2197,6 +2248,36 @@ impl LineageApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 }
+            }
+        }
+
+        if let Some(r) = &self.confirm_recover {
+            let mut decision = None;
+            let modal = egui::Modal::new(egui::Id::unique("confirm_recover")).show(ctx, |ui| {
+                ui.heading("Recover from backup?");
+                ui.label(format!("Could not open {}:\n{}", r.path.display(), r.error));
+                ui.label(format!(
+                    "A backup from before the last save is available ({}, {} people). \
+                     Open it instead? Nothing is changed on disk until you save.",
+                    display_file(&r.backup),
+                    r.document.len()
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("Open Backup").clicked() {
+                        decision = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        decision = Some(false);
+                    }
+                });
+            });
+            if modal.should_close() && decision.is_none() {
+                decision = Some(false);
+            }
+            match decision {
+                Some(true) => self.recover_from_backup(),
+                Some(false) => self.decline_recovery(),
+                None => {}
             }
         }
 
@@ -4833,6 +4914,120 @@ mod tests {
             "Chicago, Cook County, Illinois, United States",
             "a mistyped first letter of a long word"
         );
+    }
+
+    // ----- backup recovery ----------------------------------------------
+
+    /// A temp dir holding `family.lineage` saved twice by the app (so its
+    /// backup holds `older`), then overwritten with garbage.
+    fn damaged_tree_with_backup() -> (tempfile::TempDir, PathBuf, TreeDocument) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("family.lineage");
+        let (mut app, _) = app_with_person();
+        assert!(app.save_to(&path));
+        assert!(!lineage_core::backup_path(&path).exists(), "first save");
+        let older = app.doc.clone();
+        app.add_unconnected();
+        assert!(app.save_to(&path));
+        assert_eq!(lineage_core::load_backup(&path).unwrap(), older);
+        std::fs::write(&path, "{ \"format\": \"lineage\", trunc").unwrap();
+        (dir, path, older)
+    }
+
+    #[test]
+    fn opening_a_damaged_tree_offers_its_backup_and_recovers_it() {
+        let (_dir, path, older) = damaged_tree_with_backup();
+        let mut app = LineageApp::new(None);
+        app.open_path(&path);
+        assert!(app.error.is_none(), "recovery is offered, not an error");
+        let pending = app.confirm_recover.as_ref().expect("recovery offered");
+        assert_eq!(pending.backup, lineage_core::backup_path(&path));
+        assert!(pending.error.contains("invalid JSON"), "{}", pending.error);
+        assert!(app.modal_open());
+        assert_eq!(app.doc.len(), 0, "nothing opened yet");
+
+        // Show the dialog for a frame, then accept it.
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.confirm_recover.is_some(), "dialog waits for a choice");
+        app.recover_from_backup();
+        assert!(app.confirm_recover.is_none());
+        assert_eq!(app.doc, older);
+        assert_eq!(app.path.as_deref(), Some(path.as_path()));
+        assert!(app.is_modified(), "recovered tree must be saved");
+        assert!(
+            app.status
+                .starts_with("Recovered family.lineage from backup family.lineage.bak"),
+            "{}",
+            app.status
+        );
+        assert!(
+            std::fs::read_to_string(&path).unwrap().contains("trunc"),
+            "recovery alone does not touch the file"
+        );
+
+        // Saving repairs the primary and keeps the good backup.
+        assert!(app.save());
+        assert_eq!(lineage_core::load(&path).unwrap(), older);
+        assert_eq!(lineage_core::load_backup(&path).unwrap(), older);
+        assert!(!app.is_modified());
+    }
+
+    #[test]
+    fn declining_recovery_leaves_the_current_tree_open() {
+        let (_dir, path, _) = damaged_tree_with_backup();
+        let (mut app, id) = app_with_person();
+        app.open_path(&path);
+        assert!(app.confirm_recover.is_some());
+        app.decline_recovery();
+        assert!(app.confirm_recover.is_none());
+        assert!(app.doc.person(id).is_some(), "previous tree kept");
+        assert_eq!(app.path, None);
+        assert_eq!(app.status, "Did not open family.lineage");
+    }
+
+    #[test]
+    fn escape_cancels_the_recovery_dialog() {
+        let (_dir, path, _) = damaged_tree_with_backup();
+        let mut app = LineageApp::new(Some(path.clone()));
+        assert!(
+            app.confirm_recover.is_some(),
+            "startup path offers recovery"
+        );
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        press(&mut app, &ctx, Key::Escape, Modifiers::NONE);
+        assert!(app.confirm_recover.is_none());
+        assert_eq!(app.doc.len(), 0);
+    }
+
+    #[test]
+    fn damaged_tree_without_backup_reports_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.lineage");
+        std::fs::write(&path, "garbage").unwrap();
+        let mut app = LineageApp::new(None);
+        app.open_path(&path);
+        assert!(app.confirm_recover.is_none());
+        let msg = app.error.as_deref().unwrap();
+        assert!(msg.starts_with("Could not open"), "{msg}");
+    }
+
+    #[test]
+    fn about_dialog_shows_the_release_version() {
+        // The About dialog and GEDCOM HEAD.SOUR.VERS show APP_VERSION: the
+        // tag version in tagged release builds, else the crate version.
+        match option_env!("LINEAGE_RELEASE_VERSION").filter(|v| !v.is_empty()) {
+            Some(release) => assert_eq!(lineage_core::APP_VERSION, release),
+            None => {
+                assert_eq!(lineage_core::APP_VERSION, env!("CARGO_PKG_VERSION"));
+                assert_eq!(lineage_core::APP_VERSION, "0.3.4-alpha");
+            }
+        }
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        dispatch_frame(&mut app, &ctx, MenuAction::About);
+        assert!(app.show_about);
     }
 
     #[test]

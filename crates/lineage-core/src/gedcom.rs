@@ -1390,7 +1390,7 @@ pub fn export_gedcom_report(doc: &TreeDocument, version: GedcomVersion) -> Gedco
     }
     w.line(1, None, "SOUR", "LINEAGE");
     w.line(2, None, "NAME", "Lineage");
-    w.line(2, None, "VERS", env!("CARGO_PKG_VERSION"));
+    w.line(2, None, "VERS", crate::APP_VERSION);
     if version == GedcomVersion::V551 {
         w.line(1, None, "SUBM", "@U1@");
     }

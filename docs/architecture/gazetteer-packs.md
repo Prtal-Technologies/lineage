@@ -58,13 +58,13 @@ reported as having no data.
 | `dataset` | Optional `{ name, version, source?, published? }`: the upstream dataset and its version / vintage. Kept for display with the manifest's `attribution` and `license`. |
 | `entries[].name` | Required: the place's current name. Must not contain commas. |
 | `admin2`, `admin1`, `country` | Optional administrative levels (county or equivalent; state, province or constituent country; country). Must not contain commas. |
-| `display` | Optional canonical text that overrides the generated one. May contain commas. |
+| `display` | Optional canonical text that overrides the generated one. May contain commas, but every comma-separated part must be non-blank (`,,`, `A,,B` and `A, B,` are refused). |
 | `kind` | Optional free text (`city`, `town`, `county`, `state`, `country`, …), shown next to the suggestion. |
-| `aliases` | Optional, at most 32. Historical names and other spellings. An alias **without** a comma replaces the name, so `Leningrad` for `Saint Petersburg, Russia` matches as `Leningrad, Russia`. An alias **with** commas is a complete alternative place (`Bytown, Canada West`). |
+| `aliases` | Optional, at most 32. Historical names and other spellings. An alias **without** a comma replaces the name, so `Leningrad` for `Saint Petersburg, Russia` matches as `Leningrad, Russia`. An alias **with** commas is a complete alternative place (`Bytown, Canada West`), and every part must be non-blank (`Town,, Country` is refused). |
 | `lat`, `lon` | Optional decimal degrees (WGS 84). Both or neither; −90..90 and −180..180, finite. |
 | `note` | Optional free text, such as when the place was renamed. |
 
-Unknown fields are refused. Text fields are non-blank, at most 300 characters and free of
+Unknown fields are refused. `kind` and `note` are free text and may contain commas. Text fields are non-blank, at most 300 characters and free of
 control characters. A pack holds at most 500,000 places across all its files.
 
 The **canonical text** of a place is `display` or `name, admin2, admin1, country` with empty
@@ -125,11 +125,16 @@ the same details for a place text.
   packs still load. With no usable pack, the index is the shared base index and nothing is
   rebuilt.
 - `GazetteerCache` makes loading lazy. Nothing is read until the first `get`. The cache key is
-  the pack folder plus each active gazetteer pack's id, version, file paths and SHA-256s, taken
-  from the manager's already-verified manifests without disk access. Enabling, disabling,
+  the pack folder plus each active gazetteer pack's id and complete verified manifest (version,
+  name, author, license, attribution, description, and every file's path and SHA-256), taken
+  from the manager's in-memory manifests without disk access. Changing only metadata, such as a
+  new name or license at the same version, therefore reloads the pack too. Enabling, disabling,
   installing, updating or removing a gazetteer pack, or switching the folder, changes the key,
   and the next `get` reloads. With no active gazetteer pack, `get` returns the base gazetteer
-  without reading anything. `invalidate()` forces a reload.
+  without reading anything. `invalidate()` forces a reload. Call it after every re-scan
+  (`PackManager::refresh`), as `LineageApp::refresh_packs` does: a pack whose read failed and
+  whose file was then restored has an unchanged manifest, so only the re-scan plus `invalidate()`
+  retries it.
 - A pack whose files are damaged after installation fails its checksum on the next load and
   falls back. The next re-scan (`PackManager::refresh`) marks it `IntegrityFailed`, and the
   manager deactivates it.

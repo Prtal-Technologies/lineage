@@ -625,3 +625,130 @@ fn a_large_pack_is_indexed_and_queried_quickly() {
         start.elapsed()
     );
 }
+
+#[test]
+fn places_written_in_jurisdictions_need_every_part() {
+    let one = |entry: Value| {
+        GazetteerPackData::from_json(
+            "p.json",
+            &serde_json::to_vec(&json!({"gazetteer_format": 1, "entries": [entry]})).unwrap(),
+        )
+    };
+    for entry in [
+        json!({"name": "A", "display": ",,"}),
+        json!({"name": "A", "display": " , "}),
+        json!({"name": "A", "display": "A,,B"}),
+        json!({"name": "A", "display": "A, B,"}),
+        json!({"name": "A", "display": ",A"}),
+        json!({"name": "A", "aliases": ["Town,, Country"]}),
+        json!({"name": "A", "aliases": ["Town, "]}),
+        json!({"name": "A", "aliases": [", Country"]}),
+        json!({"name": "A", "aliases": [","]}),
+    ] {
+        let err = one(entry.clone()).unwrap_err();
+        assert!(
+            matches!(&err, GazetteerError::InvalidEntry { reason, .. } if reason.contains("empty part")),
+            "{entry}: {err}"
+        );
+    }
+    // Complete places, and commas in free text, are fine.
+    for entry in [
+        json!({"name": "A", "display": "A, B, C"}),
+        json!({"name": "A", "aliases": ["Town, Country", "Old A"]}),
+        json!({"name": "A", "note": "Renamed, 1930", "kind": "city, former"}),
+    ] {
+        assert!(one(entry.clone()).is_ok(), "{entry}");
+    }
+
+    // Such a pack is left out; the base gazetteer stays.
+    let mut e = env();
+    let src = write_pack(
+        &e.src,
+        "empty-parts",
+        "1.0.0",
+        &json!({"gazetteer_format": 1, "entries": [
+            {"name": "Okplace", "country": "Testland"},
+            {"name": "Badplace", "display": ",,"}
+        ]}),
+    );
+    e.manager.install_from_dir(&src).unwrap();
+    e.manager.enable("empty-parts").unwrap();
+    let mut cache = GazetteerCache::new();
+    let load = cache.get(&e.manager);
+    assert!(matches!(
+        load.error("empty-parts"),
+        Some(GazetteerError::InvalidEntry { index: 2, .. })
+    ));
+    assert_eq!(load.index.pack_len(), 0, "the whole pack is left out");
+    assert!(suggest(&mut cache, &e.manager, "okplace").is_empty());
+    assert_eq!(
+        texts(&suggest(&mut cache, &e.manager, "chicago, il"))[0],
+        "Chicago, Cook County, Illinois, United States"
+    );
+}
+
+#[test]
+fn a_repaired_pack_loads_again_after_refresh_and_invalidate() {
+    let mut e = enabled(&[HISTORICAL]);
+    let mut cache = GazetteerCache::new();
+    let file = e
+        .manager
+        .store()
+        .pack_dir(HISTORICAL)
+        .unwrap()
+        .join("places.json");
+    let good = fs::read(&file).unwrap();
+    // Damaged before the first load: the read fails its checksum.
+    fs::write(&file, b"{}").unwrap();
+    let load = cache.get(&e.manager);
+    assert!(matches!(
+        load.error(HISTORICAL),
+        Some(GazetteerError::Pack(_))
+    ));
+    assert!(!texts(&suggest(&mut cache, &e.manager, "reval")).contains(&"Tallinn, Estonia"));
+
+    // Repaired: the manifest is unchanged, so the signature is too; the
+    // re-scan plus invalidate retries the read.
+    fs::write(&file, &good).unwrap();
+    e.manager.refresh().unwrap();
+    assert!(e.manager.is_active(HISTORICAL));
+    cache.invalidate();
+    let load = cache.get(&e.manager);
+    assert!(load.errors.is_empty(), "{:?}", load.errors);
+    assert_eq!(
+        texts(&suggest(&mut cache, &e.manager, "reval"))[0],
+        "Tallinn, Estonia"
+    );
+}
+
+#[test]
+fn metadata_only_updates_reload_the_pack() {
+    let mut e = enabled(&[US]);
+    let mut cache = GazetteerCache::new();
+    let before = cache.get(&e.manager);
+    assert_eq!(before.info(US).unwrap().license, "CC0-1.0");
+    let loads = cache.load_count();
+
+    // Same version and data files; only name, attribution and license change.
+    let src = copy_fixture(&e.src.join("meta"), US);
+    let path = src.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["name"] = json!("US Places (renamed)");
+    manifest["attribution"] = json!("New credit line");
+    manifest["license"] = json!("CC-BY-4.0");
+    fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+    let report = e.manager.install_from_dir(&src).unwrap();
+    assert_eq!(report.replaced_version.as_deref(), Some("1.0.0"));
+
+    let after = cache.get(&e.manager);
+    assert_eq!(cache.load_count(), loads + 1, "metadata change reloads");
+    let info = after.info(US).unwrap();
+    assert_eq!(info.name, "US Places (renamed)");
+    assert_eq!(info.attribution.as_deref(), Some("New credit line"));
+    assert_eq!(info.license, "CC-BY-4.0");
+    let s = suggest(&mut cache, &e.manager, "ottumwa");
+    assert_eq!(
+        &*s[0].pack.as_ref().unwrap().pack_name,
+        "US Places (renamed)"
+    );
+}

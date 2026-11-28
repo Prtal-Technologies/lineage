@@ -1479,6 +1479,9 @@ impl LineageApp {
             .store()
             .recover()
             .and_then(|_| self.packs.refresh());
+        // Re-read gazetteer packs on next use: files may have been repaired
+        // without any manifest change.
+        self.gazetteer.invalidate();
         if let Err(e) = result {
             self.pack_message = Some(format!("Could not read the data packs folder: {e}"));
         }
@@ -12592,5 +12595,32 @@ mod tests {
             place_texts(&mut app, "chicago, il")[0],
             "Chicago, Cook County, Illinois, United States"
         );
+    }
+
+    #[test]
+    fn refreshing_packs_retries_a_gazetteer_pack_that_failed_to_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let mut app = LineageApp::new(None);
+        app.set_default_pack_dir(Some(store.clone()));
+        let id = "regional-historical-sample";
+        app.install_pack_from(&gazetteer_fixture(tmp.path(), id));
+        app.set_pack_enabled(id, true);
+        let file = store.join(id).join("places.json");
+        let good = std::fs::read(&file).unwrap();
+
+        // Damaged after the scan, before the first place lookup.
+        std::fs::write(&file, b"{}").unwrap();
+        let tallinn = "Tallinn, Estonia".to_owned();
+        assert!(!place_texts(&mut app, "reval").contains(&tallinn));
+        assert!(app.status.contains("could not be used"), "{}", app.status);
+
+        // Repaired with the original bytes: same manifest, same signature,
+        // but the re-scan (as the dialog's Refresh does) reads it again.
+        std::fs::write(&file, &good).unwrap();
+        app.refresh_packs();
+        assert!(app.packs.is_active(id));
+        assert_eq!(place_texts(&mut app, "reval")[0], tallinn);
+        assert!(app.place_gazetteer().errors.is_empty());
     }
 }

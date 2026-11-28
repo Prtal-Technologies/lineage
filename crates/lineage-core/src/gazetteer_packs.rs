@@ -127,7 +127,7 @@ impl GazetteerEntry {
     }
 
     fn validate(&self) -> Result<(), String> {
-        let text = |field: &str, s: &str, commas: bool| -> Result<(), String> {
+        let text = |field: &str, s: &str, commas: Commas| -> Result<(), String> {
             if s.trim().is_empty() {
                 return Err(format!("{field} is blank"));
             }
@@ -139,35 +139,40 @@ impl GazetteerEntry {
             if s.chars().any(char::is_control) {
                 return Err(format!("{field} contains control characters"));
             }
-            if !commas && s.contains(',') {
-                return Err(format!("{field} “{s}” contains a comma"));
+            match commas {
+                Commas::Refused if s.contains(',') => {
+                    Err(format!("{field} “{s}” contains a comma"))
+                }
+                // A place written in jurisdictions needs every part.
+                Commas::Jurisdictions if s.split(',').any(|part| part.trim().is_empty()) => {
+                    Err(format!("{field} “{s}” has an empty part between commas"))
+                }
+                _ => Ok(()),
             }
-            Ok(())
         };
-        text("name", &self.name, false)?;
+        text("name", &self.name, Commas::Refused)?;
         for (field, value) in [
             ("admin2", &self.admin2),
             ("admin1", &self.admin1),
             ("country", &self.country),
         ] {
             if let Some(v) = value {
-                text(field, v, false)?;
+                text(field, v, Commas::Refused)?;
             }
         }
-        for (field, value) in [
-            ("display", &self.display),
-            ("kind", &self.kind),
-            ("note", &self.note),
-        ] {
+        if let Some(v) = &self.display {
+            text("display", v, Commas::Jurisdictions)?;
+        }
+        for (field, value) in [("kind", &self.kind), ("note", &self.note)] {
             if let Some(v) = value {
-                text(field, v, true)?;
+                text(field, v, Commas::Free)?;
             }
         }
         if self.aliases.len() > MAX_ALIASES {
             return Err(format!("more than {MAX_ALIASES} aliases"));
         }
         for a in &self.aliases {
-            text("alias", a, true)?;
+            text("alias", a, Commas::Jurisdictions)?;
         }
         match (self.lat, self.lon) {
             (None, None) => {}
@@ -183,6 +188,17 @@ impl GazetteerEntry {
         }
         Ok(())
     }
+}
+
+/// How a validated text field may use commas.
+#[derive(Clone, Copy)]
+enum Commas {
+    /// One jurisdiction level: no commas.
+    Refused,
+    /// A place in jurisdictions: commas separate non-blank parts.
+    Jurisdictions,
+    /// Free text.
+    Free,
 }
 
 fn clean(s: &str) -> String {
@@ -437,26 +453,18 @@ pub fn load_gazetteer_packs(manager: &PackManager) -> GazetteerLoad {
 }
 
 /// What identifies the loaded gazetteer: the pack folder and each active
-/// gazetteer pack's id, version and file checksums, in load order.
+/// gazetteer pack's id and complete verified manifest (version, name,
+/// author, license, attribution, … and every file's checksum), in load
+/// order. Any change to a pack's metadata therefore reloads it too.
 fn signature(manager: &PackManager) -> Vec<String> {
     std::iter::once(manager.store().root().display().to_string())
         .chain(
             manager
                 .active_in(PackCategory::Gazetteer)
                 .into_iter()
-                .map(|p| {
-                    let mut s = p.id.clone();
-                    if let Some(m) = &p.manifest {
-                        s.push('@');
-                        s.push_str(&m.version);
-                        for f in &m.files {
-                            s.push(' ');
-                            s.push_str(&f.path);
-                            s.push(':');
-                            s.push_str(&f.sha256);
-                        }
-                    }
-                    s
+                .map(|p| match &p.manifest {
+                    Some(m) => format!("{}\n{}", p.id, m.to_json()),
+                    None => p.id.clone(),
                 }),
         )
         .collect()
@@ -507,8 +515,10 @@ impl GazetteerCache {
             .flatten()
     }
 
-    /// Forgets the cached load (the next [`Self::get`] reloads, e.g. after
-    /// the pack folder was re-scanned).
+    /// Forgets the cached load, so the next [`Self::get`] reads the packs
+    /// again. Call it after re-scanning the pack folder
+    /// ([`PackManager::refresh`]): a pack whose read failed (e.g. a file was
+    /// briefly damaged) keeps the same manifest, so only this retries it.
     pub fn invalidate(&mut self) {
         self.signature = None;
         self.loaded = None;

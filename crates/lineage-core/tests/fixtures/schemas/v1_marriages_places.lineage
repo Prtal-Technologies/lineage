@@ -1,0 +1,61 @@
+{
+  "format": "lineage",
+  "version": 1,
+  "next_id": 5,
+  "people": [
+    {
+      "id": 1,
+      "name": "Thomas Hardwick",
+      "birth": "12 MAR 1841",
+      "birth_place": "Dorchester, Dorset, England",
+      "death": "1910",
+      "death_place": "Bath, Somerset, England",
+      "notes": "Stonemason.\nMoved to Bath c. 1880."
+    },
+    {
+      "id": 2,
+      "name": "Mary Ann Coombe",
+      "birth": "ABT 1845",
+      "birth_place": "Weymouth, Dorset, England",
+      "death": "",
+      "notes": ""
+    },
+    {
+      "id": 3,
+      "name": "William Hardwick",
+      "birth": "1868",
+      "death": "1931",
+      "notes": ""
+    },
+    {
+      "id": 5,
+      "name": "Élise Fournier",
+      "birth": "1870",
+      "birth_place": "Rouen, Normandie, France",
+      "death": "",
+      "notes": "Née Fournier — “Lise”"
+    }
+  ],
+  "parent_child": [
+    {
+      "parent": 1,
+      "child": 3
+    },
+    {
+      "parent": 2,
+      "child": 3
+    }
+  ],
+  "partners": [
+    {
+      "a": 1,
+      "b": 2,
+      "marriage_date": "4 JUN 1866",
+      "marriage_place": "St Peter's, Dorchester"
+    },
+    {
+      "a": 3,
+      "b": 5
+    }
+  ]
+}

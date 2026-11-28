@@ -1,5 +1,24 @@
 //! `.lineage` file format: versioned, human-readable JSON.
 //!
+//! # Schema versions
+//!
+//! Every file carries a `version` field: the version of the **file
+//! schema** ([`FORMAT_VERSION`]), which is unrelated to Lineage's release
+//! version ([`crate::APP_VERSION`]). Files from any schema version between
+//! [`MIN_SUPPORTED_VERSION`] and [`FORMAT_VERSION`] load: older ones go
+//! through a deterministic, step-by-step migration pipeline (one step per
+//! version, applied to the raw JSON before it is parsed) and
+//! [`from_json_with_report`] / [`load_with_report`] say what was done.
+//! Files from a newer schema are refused with
+//! [`FileError::UnsupportedVersion`]; they are never recovered from an older
+//! backup and [`save`] never overwrites (downgrades) them.
+//!
+//! Fields this build does not understand, at the document, person and link
+//! level, are preserved through load → save. The policy is documented in
+//! `docs/architecture/schema-versioning.md`.
+//!
+//! # Safe saving
+//!
 //! Saving is atomic: the document is written to a temporary file in the
 //! destination directory, flushed to disk, then renamed over the target, so
 //! a crash mid-save never leaves a truncated file behind.
@@ -8,7 +27,10 @@
 //! (with the same atomic write) to a sibling backup, `<name>.lineage.bak`,
 //! so one bad save or a later corruption of the primary file can be undone
 //! with [`load_or_recover`] / [`recover_from_backup`]. A damaged primary is
-//! never copied over a good backup.
+//! never copied over a good backup. When the file being overwritten uses an
+//! older schema, its original bytes are additionally kept once at
+//! `<name>.lineage.v<N>.bak` ([`pre_migration_backup_path`]), which later
+//! saves never replace.
 
 use std::ffi::OsString;
 use std::fs;
@@ -16,16 +38,23 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use thiserror::Error;
 
-use crate::model::{MarriageData, Person, PersonId, TreeDocument};
+use crate::model::{
+    DocumentExtensions, Extensions, MarriageData, PartnerLinkExtensions, Person, PersonId,
+    TreeDocument,
+};
 
 /// File extension (without the dot).
 pub const FILE_EXTENSION: &str = "lineage";
 /// Value of the `format` field identifying a Lineage file.
 pub const FORMAT_TAG: &str = "lineage";
-/// Current on-disk schema version.
-pub const FORMAT_VERSION: u32 = 1;
+/// Current on-disk schema version: the version every save writes. This is
+/// the `.lineage` schema version, not the application release version.
+pub const FORMAT_VERSION: u32 = 2;
+/// Oldest schema version this build still reads (and migrates).
+pub const MIN_SUPPORTED_VERSION: u32 = 1;
 
 #[derive(Debug, Error)]
 pub enum FileError {
@@ -35,10 +64,31 @@ pub enum FileError {
     Json(#[from] serde_json::Error),
     #[error("not a Lineage file")]
     NotLineage,
-    #[error("unsupported file version {0} (this build supports up to {FORMAT_VERSION})")]
+    #[error("{}", unsupported_version_message(*.0))]
     UnsupportedVersion(u32),
+    #[error(
+        "the existing file was written by a newer version of Lineage (file format \
+         version {0}; this build writes version {FORMAT_VERSION}). It was left unchanged \
+         so it is not downgraded; save under a different name instead."
+    )]
+    WouldDowngrade(u32),
     #[error("corrupt tree: {0}")]
     Invalid(String),
+}
+
+fn unsupported_version_message(version: u32) -> String {
+    if version > FORMAT_VERSION {
+        format!(
+            "this file was written by a newer version of Lineage (file format version \
+             {version}; this build reads versions {MIN_SUPPORTED_VERSION} to {FORMAT_VERSION}). \
+             Update Lineage to open it."
+        )
+    } else {
+        format!(
+            "unsupported file format version {version} (this build reads versions \
+             {MIN_SUPPORTED_VERSION} to {FORMAT_VERSION})"
+        )
+    }
 }
 
 impl FileError {
@@ -52,6 +102,7 @@ impl FileError {
             // Only a version above ours is a newer Lineage; anything else
             // (from_json never produces it) would be damage.
             FileError::UnsupportedVersion(v) => *v <= FORMAT_VERSION,
+            FileError::WouldDowngrade(_) => false,
         }
     }
 }
@@ -62,18 +113,132 @@ pub const BACKUP_SUFFIX: &str = ".bak";
 /// Path of the backup kept for `path`: the same file name with
 /// [`BACKUP_SUFFIX`] appended, e.g. `family.lineage.bak`.
 pub fn backup_path(path: &Path) -> PathBuf {
+    with_suffix(path, BACKUP_SUFFIX)
+}
+
+/// Path of the pre-migration copy kept when a file of schema `version` is
+/// first overwritten by a newer schema, e.g. `family.lineage.v1.bak`.
+pub fn pre_migration_backup_path(path: &Path, version: u32) -> PathBuf {
+    with_suffix(path, &format!(".v{version}{BACKUP_SUFFIX}"))
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path
         .file_name()
         .map(OsString::from)
         .unwrap_or_else(|| OsString::from(format!("untitled.{FILE_EXTENSION}")));
-    name.push(BACKUP_SUFFIX);
+    name.push(suffix);
     path.with_file_name(name)
 }
+
+// ----- migration pipeline ------------------------------------------------
+
+/// One applied migration step, `from` → `from + 1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationStep {
+    pub from: u32,
+    pub to: u32,
+    /// Human-readable description of what the step changes.
+    pub summary: String,
+}
+
+/// What loading a file did to bring it to [`FORMAT_VERSION`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationReport {
+    /// Schema version found in the file.
+    pub source_version: u32,
+    /// Schema version of the loaded document (always [`FORMAT_VERSION`]).
+    pub target_version: u32,
+    /// Steps applied, in order; empty when the file was already current.
+    pub steps: Vec<MigrationStep>,
+    /// Number of unknown fields (document, person and link level) kept
+    /// for the next save.
+    pub preserved_unknown_fields: usize,
+}
+
+impl MigrationReport {
+    /// Whether the file used an older schema and was migrated in memory.
+    /// Saving it writes the current schema (after keeping a pre-migration
+    /// copy, see [`pre_migration_backup_path`]).
+    pub fn migrated(&self) -> bool {
+        self.source_version < self.target_version
+    }
+}
+
+/// A step that upgrades a raw JSON document from schema `from` to
+/// `from + 1`. The pipeline stamps the new version afterwards.
+struct Migration {
+    from: u32,
+    summary: &'static str,
+    apply: fn(&mut Map<String, Value>),
+}
+
+/// Every migration step, one per supported old version, in order.
+const MIGRATIONS: &[Migration] = &[Migration {
+    from: 1,
+    summary: "schema 2 guarantees that unknown fields are preserved; \
+              version 1 content carries over unchanged",
+    apply: migrate_v1_to_v2,
+}];
+
+/// Version 2 has the same records as version 1; what changed is the
+/// contract: readers must preserve fields they do not understand instead of
+/// dropping them (Lineage 0.4.0 and earlier, which wrote version 1, dropped
+/// them). Nothing in a version 1 document needs rewriting, and any extra
+/// fields it happens to hold are kept like any other unknown field.
+fn migrate_v1_to_v2(_doc: &mut Map<String, Value>) {}
+
+/// Runs every step from `source` up to [`FORMAT_VERSION`] on `doc`.
+fn migrate(doc: &mut Map<String, Value>, source: u32) -> Vec<MigrationStep> {
+    let mut steps = Vec::new();
+    let mut version = source;
+    while version < FORMAT_VERSION {
+        let m = MIGRATIONS
+            .iter()
+            .find(|m| m.from == version)
+            .expect("a migration step exists for every supported version");
+        (m.apply)(doc);
+        version += 1;
+        doc.insert("version".into(), Value::from(version));
+        steps.push(MigrationStep {
+            from: m.from,
+            to: version,
+            summary: m.summary.to_owned(),
+        });
+    }
+    steps
+}
+
+/// Reads and checks the `version` field before anything else is parsed,
+/// so a newer file is recognised even if its records changed shape.
+fn read_version(doc: &Map<String, Value>) -> Result<u32, FileError> {
+    let Some(raw) = doc.get("version") else {
+        return Err(FileError::Invalid("missing format version".into()));
+    };
+    match raw.as_u64() {
+        // Versions start at 1, so 0 can only be damage, never a newer Lineage.
+        Some(0) => Err(FileError::Invalid("format version 0 is not valid".into())),
+        Some(v) if v > u64::from(FORMAT_VERSION) => Err(FileError::UnsupportedVersion(
+            u32::try_from(v).unwrap_or(u32::MAX),
+        )),
+        Some(v) if v < u64::from(MIN_SUPPORTED_VERSION) => {
+            Err(FileError::UnsupportedVersion(v as u32))
+        }
+        Some(v) => Ok(v as u32),
+        None => Err(FileError::Invalid(format!(
+            "format version must be a positive integer, found {raw}"
+        ))),
+    }
+}
+
+// ----- on-disk representation --------------------------------------------
 
 #[derive(Serialize, Deserialize)]
 struct ParentLink {
     parent: PersonId,
     child: PersonId,
+    #[serde(flatten)]
+    extensions: Extensions,
 }
 
 /// Marriage fields are omitted when empty, so files without marriage
@@ -86,8 +251,12 @@ struct PartnerLink {
     marriage_date: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     marriage_place: String,
+    #[serde(flatten)]
+    extensions: Extensions,
 }
 
+/// Unknown keys at each level land in the `extensions` maps (which must
+/// stay the last field) and are written back after the known ones.
 #[derive(Serialize, Deserialize)]
 struct FileRepr {
     format: String,
@@ -100,9 +269,67 @@ struct FileRepr {
     parent_child: Vec<ParentLink>,
     #[serde(default)]
     partners: Vec<PartnerLink>,
+    #[serde(flatten)]
+    extensions: Extensions,
 }
 
-/// Serialises a document to pretty JSON. Output is deterministic.
+impl FileRepr {
+    fn unknown_field_count(&self) -> usize {
+        self.extensions.len()
+            + self
+                .people
+                .iter()
+                .map(|p| p.extensions().len())
+                .sum::<usize>()
+            + self
+                .parent_child
+                .iter()
+                .map(|l| l.extensions.len())
+                .sum::<usize>()
+            + self
+                .partners
+                .iter()
+                .map(|l| l.extensions.len())
+                .sum::<usize>()
+    }
+
+    fn into_document(self) -> Result<TreeDocument, FileError> {
+        let mut ext = DocumentExtensions {
+            document: self.extensions,
+            ..DocumentExtensions::default()
+        };
+        let mut parent_child = Vec::with_capacity(self.parent_child.len());
+        for l in self.parent_child {
+            ext.parent_links.insert((l.parent, l.child), l.extensions);
+            parent_child.push((l.parent, l.child));
+        }
+        let mut partners = Vec::with_capacity(self.partners.len());
+        for l in self.partners {
+            let key = if l.a <= l.b { (l.a, l.b) } else { (l.b, l.a) };
+            ext.partner_links.insert(
+                key,
+                PartnerLinkExtensions {
+                    a: l.a,
+                    b: l.b,
+                    fields: l.extensions,
+                },
+            );
+            let marriage = MarriageData {
+                date: l.marriage_date,
+                place: l.marriage_place,
+            };
+            partners.push((l.a, l.b, marriage));
+        }
+        let mut doc = TreeDocument::from_parts(self.next_id, self.people, parent_child, partners)
+            .map_err(FileError::Invalid)?;
+        doc.set_extensions(ext);
+        Ok(doc)
+    }
+}
+
+/// Serialises a document to pretty JSON in the current schema
+/// ([`FORMAT_VERSION`]), including any preserved unknown fields. Output is
+/// deterministic.
 pub fn to_json(doc: &TreeDocument) -> String {
     let repr = FileRepr {
         format: FORMAT_TAG.to_owned(),
@@ -111,98 +338,169 @@ pub fn to_json(doc: &TreeDocument) -> String {
         people: doc.people().cloned().collect(),
         parent_child: doc
             .parent_child_links()
-            .map(|(parent, child)| ParentLink { parent, child })
+            .map(|(parent, child)| ParentLink {
+                parent,
+                child,
+                extensions: doc
+                    .parent_link_extensions(parent, child)
+                    .cloned()
+                    .unwrap_or_default(),
+            })
             .collect(),
         partners: doc
             .partner_links()
-            .map(|(a, b)| {
-                let m = doc.marriage(a, b).cloned().unwrap_or_default();
+            .map(|(lo, hi)| {
+                let m = doc.marriage(lo, hi).cloned().unwrap_or_default();
+                // Keep the file's endpoint order for links with unknown
+                // fields, which may refer to `a` / `b` by position.
+                let (a, b) = doc.partner_link_endpoints(lo, hi).unwrap_or((lo, hi));
                 PartnerLink {
                     a,
                     b,
                     marriage_date: m.date,
                     marriage_place: m.place,
+                    extensions: doc
+                        .partner_link_extensions(a, b)
+                        .cloned()
+                        .unwrap_or_default(),
                 }
             })
             .collect(),
+        extensions: doc.extensions().clone(),
     };
     serde_json::to_string_pretty(&repr).expect("document serialisation cannot fail")
 }
 
-/// Parses and validates a document from JSON.
+/// Parses and validates a document from JSON of any supported schema
+/// version, migrating older ones in memory.
 pub fn from_json(json: &str) -> Result<TreeDocument, FileError> {
-    let value: serde_json::Value = serde_json::from_str(json)?;
-    if value.get("format").and_then(|f| f.as_str()) != Some(FORMAT_TAG) {
+    from_json_with_report(json).map(|(doc, _)| doc)
+}
+
+/// Like [`from_json`], also reporting which schema the JSON used and the
+/// migration steps applied to it.
+pub fn from_json_with_report(json: &str) -> Result<(TreeDocument, MigrationReport), FileError> {
+    let value: Value = serde_json::from_str(json)?;
+    let Value::Object(mut map) = value else {
+        return Err(FileError::NotLineage);
+    };
+    if map.get("format").and_then(Value::as_str) != Some(FORMAT_TAG) {
         return Err(FileError::NotLineage);
     }
-    let repr: FileRepr = serde_json::from_value(value)?;
-    // Versions start at 1, so 0 can only be damage, never a newer Lineage.
-    if repr.version == 0 {
-        return Err(FileError::Invalid("format version 0 is not valid".into()));
-    }
-    if repr.version > FORMAT_VERSION {
-        return Err(FileError::UnsupportedVersion(repr.version));
-    }
-    TreeDocument::from_parts(
-        repr.next_id,
-        repr.people,
-        repr.parent_child
-            .into_iter()
-            .map(|l| (l.parent, l.child))
-            .collect(),
-        repr.partners
-            .into_iter()
-            .map(|l| {
-                let marriage = MarriageData {
-                    date: l.marriage_date,
-                    place: l.marriage_place,
-                };
-                (l.a, l.b, marriage)
-            })
-            .collect(),
-    )
-    .map_err(FileError::Invalid)
+    let source_version = read_version(&map)?;
+    let steps = migrate(&mut map, source_version);
+    let repr: FileRepr = serde_json::from_value(Value::Object(map))?;
+    debug_assert_eq!(repr.version, FORMAT_VERSION);
+    let report = MigrationReport {
+        source_version,
+        target_version: FORMAT_VERSION,
+        steps,
+        preserved_unknown_fields: repr.unknown_field_count(),
+    };
+    Ok((repr.into_document()?, report))
+}
+
+// ----- saving --------------------------------------------------------------
+
+/// What [`save_with_report`] preserved before overwriting a file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SaveReport {
+    /// The standard backup written from the previous contents, if a tree
+    /// was overwritten.
+    pub backup: Option<PathBuf>,
+    /// Schema version of the overwritten file, when it was older than
+    /// [`FORMAT_VERSION`] (the save upgraded it).
+    pub upgraded_from: Option<u32>,
+    /// Where the pre-upgrade original is kept, when the save upgraded it.
+    pub pre_migration_backup: Option<PathBuf>,
+    /// Whether this save wrote [`SaveReport::pre_migration_backup`]; false
+    /// when an earlier copy already existed and was left untouched.
+    pub pre_migration_backup_created: bool,
 }
 
 /// Atomically writes `doc` to `path`.
 ///
 /// If `path` already holds a Lineage tree, its previous contents are first
-/// preserved atomically at [`backup_path`]; if that fails, nothing is
-/// written. A first save (no existing file) creates no backup, and an
-/// existing file that is not a readable tree leaves any earlier backup
-/// untouched, so saving over a corrupt file cannot destroy the last good
-/// copy.
+/// preserved atomically at [`backup_path`] and, if it used an older schema,
+/// also at [`pre_migration_backup_path`] (only if no such copy exists yet);
+/// if either fails, nothing is written. A first save (no existing file)
+/// creates no backup, and an existing file that is not a readable tree
+/// leaves any earlier backup untouched, so saving over a corrupt file
+/// cannot destroy the last good copy. A file from a newer schema is never
+/// overwritten: the save fails with [`FileError::WouldDowngrade`].
 pub fn save(doc: &TreeDocument, path: &Path) -> Result<(), FileError> {
+    save_with_report(doc, path).map(|_| ())
+}
+
+/// Like [`save`], also reporting which backups were written.
+pub fn save_with_report(doc: &TreeDocument, path: &Path) -> Result<SaveReport, FileError> {
     let mut json = to_json(doc);
     json.push('\n');
-    preserve_backup(path)?;
+    let report = preserve_backups(path)?;
     write_atomic(path, json.as_bytes())?;
-    Ok(())
+    Ok(report)
 }
 
-/// Copies the current contents of `path` to its backup when they are a
-/// readable Lineage tree, or one from a newer Lineage (not damage).
-/// Returns whether a backup was written.
-fn preserve_backup(path: &Path) -> io::Result<bool> {
+/// Upgrades the file at `path` to [`FORMAT_VERSION`] in place, keeping the
+/// original at [`pre_migration_backup_path`] (and the usual backup). A file
+/// already at the current version is left untouched, so running this twice
+/// is harmless.
+pub fn migrate_file(path: &Path) -> Result<MigrationReport, FileError> {
+    let (doc, report) = load_with_report(path)?;
+    if report.migrated() {
+        save(&doc, path)?;
+    }
+    Ok(report)
+}
+
+/// How the file about to be overwritten is treated.
+enum Existing {
+    /// A readable tree of this schema version.
+    Tree(u32),
+    /// A tree from a newer schema: must not be overwritten.
+    Newer(u32),
+    /// Unreadable: not worth backing up over a good backup.
+    Damaged,
+}
+
+fn classify(bytes: &[u8]) -> Existing {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Existing::Damaged;
+    };
+    match from_json_with_report(text) {
+        Ok((_, report)) => Existing::Tree(report.source_version),
+        Err(FileError::UnsupportedVersion(v)) if v > FORMAT_VERSION => Existing::Newer(v),
+        Err(_) => Existing::Damaged,
+    }
+}
+
+/// Copies the current contents of `path` to its backup(s) when they are a
+/// readable Lineage tree, and refuses to go on when they are a newer one.
+fn preserve_backups(path: &Path) -> Result<SaveReport, FileError> {
     let previous = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(SaveReport::default()),
+        Err(e) => return Err(e.into()),
     };
-    let is_tree = std::str::from_utf8(&previous).is_ok_and(|text| match from_json(text) {
-        Ok(_) => true,
-        Err(e) => !e.is_recoverable(),
-    });
-    if !is_tree {
-        return Ok(false);
+    let version = match classify(&previous) {
+        Existing::Damaged => return Ok(SaveReport::default()),
+        Existing::Newer(v) => return Err(FileError::WouldDowngrade(v)),
+        Existing::Tree(v) => v,
+    };
+    let mut report = SaveReport::default();
+    if version < FORMAT_VERSION {
+        let original = pre_migration_backup_path(path, version);
+        report.pre_migration_backup_created = write_atomic_new(&original, &previous)?;
+        report.upgraded_from = Some(version);
+        report.pre_migration_backup = Some(original);
     }
-    write_atomic(&backup_path(path), &previous)?;
-    Ok(true)
+    let backup = backup_path(path);
+    write_atomic(&backup, &previous)?;
+    report.backup = Some(backup);
+    Ok(report)
 }
 
-/// Writes `bytes` to a temporary file next to `path`, syncs it, then
-/// renames it over `path`, so readers never see a partial file.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn temp_file_beside(path: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -213,14 +511,44 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .tempfile_in(dir)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(tmp)
+}
+
+/// Writes `bytes` to a temporary file next to `path`, syncs it, then
+/// renames it over `path`, so readers never see a partial file.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    temp_file_beside(path, bytes)?
+        .persist(path)
+        .map_err(|e| e.error)?;
     Ok(())
 }
 
-/// Reads and validates a document from `path`.
+/// Like [`write_atomic`], but never replaces an existing `path`. Returns
+/// whether the file was written (false: something already exists there).
+fn write_atomic_new(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+    if path.exists() {
+        return Ok(false);
+    }
+    match temp_file_beside(path, bytes)?.persist_noclobber(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e.error),
+    }
+}
+
+// ----- loading ---------------------------------------------------------------
+
+/// Reads and validates a document from `path`, migrating an older schema
+/// in memory (the file itself is not changed).
 pub fn load(path: &Path) -> Result<TreeDocument, FileError> {
+    load_with_report(path).map(|(doc, _)| doc)
+}
+
+/// Like [`load`], also reporting the file's schema version and the
+/// migration steps applied.
+pub fn load_with_report(path: &Path) -> Result<(TreeDocument, MigrationReport), FileError> {
     let text = fs::read_to_string(path)?;
-    from_json(&text)
+    from_json_with_report(&text)
 }
 
 /// Reads and validates the backup kept for the tree at `path`.
@@ -467,13 +795,180 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_format_file_is_still_backed_up_before_overwrite() {
+    fn a_newer_format_file_is_never_overwritten() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("future.lineage");
         let future = r#"{"format":"lineage","version":99}"#;
         fs::write(&path, future).unwrap();
-        save(&sample(), &path).unwrap();
-        assert_eq!(fs::read_to_string(backup_path(&path)).unwrap(), future);
+        let err = save(&sample(), &path).unwrap_err();
+        assert!(matches!(err, FileError::WouldDowngrade(99)), "{err:?}");
+        assert!(!err.is_recoverable());
+        assert!(
+            err.to_string().contains("newer version of Lineage"),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), future, "untouched");
+        assert_eq!(dir_names(dir.path()), vec!["future.lineage".to_string()]);
+    }
+
+    #[test]
+    fn saving_over_a_v1_file_keeps_the_original_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.lineage");
+        let v1 = r#"{"format":"lineage","version":1,"people":[{"id":1,"name":"A"}]}"#;
+        fs::write(&path, v1).unwrap();
+        let doc = load(&path).unwrap();
+
+        let report = save_with_report(&doc, &path).unwrap();
+        let original = pre_migration_backup_path(&path, 1);
+        assert_eq!(original, dir.path().join("old.lineage.v1.bak"));
+        assert_eq!(
+            report,
+            SaveReport {
+                backup: Some(backup_path(&path)),
+                upgraded_from: Some(1),
+                pre_migration_backup: Some(original.clone()),
+                pre_migration_backup_created: true,
+            }
+        );
+        assert_eq!(fs::read_to_string(&original).unwrap(), v1);
+        assert_eq!(fs::read_to_string(backup_path(&path)).unwrap(), v1);
+        let (_, r) = load_with_report(&path).unwrap();
+        assert_eq!(r.source_version, FORMAT_VERSION);
+
+        // Later saves are ordinary: no new pre-migration copy.
+        let report = save_with_report(&doc, &path).unwrap();
+        assert_eq!(report.upgraded_from, None);
+        assert_eq!(report.pre_migration_backup, None);
+        assert_eq!(fs::read_to_string(&original).unwrap(), v1);
+
+        // An existing pre-migration copy is never clobbered.
+        fs::write(&path, v1.replace("\"A\"", "\"B\"")).unwrap();
+        let report = save_with_report(&doc, &path).unwrap();
+        assert_eq!(report.upgraded_from, Some(1));
+        assert_eq!(report.pre_migration_backup.as_ref(), Some(&original));
+        assert!(!report.pre_migration_backup_created);
+        assert_eq!(fs::read_to_string(&original).unwrap(), v1);
+    }
+
+    #[test]
+    fn migration_pipeline_covers_every_supported_version() {
+        for v in MIN_SUPPORTED_VERSION..FORMAT_VERSION {
+            assert_eq!(
+                MIGRATIONS.iter().filter(|m| m.from == v).count(),
+                1,
+                "exactly one step from version {v}"
+            );
+        }
+        assert!(MIGRATIONS
+            .iter()
+            .all(|m| (MIN_SUPPORTED_VERSION..FORMAT_VERSION).contains(&m.from)));
+        let mut doc = Map::new();
+        let steps = migrate(&mut doc, MIN_SUPPORTED_VERSION);
+        assert_eq!(steps.len() as u32, FORMAT_VERSION - MIN_SUPPORTED_VERSION);
+        assert_eq!(doc["version"], Value::from(FORMAT_VERSION));
+        assert!(migrate(&mut doc, FORMAT_VERSION).is_empty());
+    }
+
+    #[test]
+    fn version_is_checked_before_the_records_are_parsed() {
+        // A future file whose records no longer fit today's shape is still
+        // reported as newer (not as damage that a backup could replace).
+        let err =
+            from_json(r#"{"format":"lineage","version":3,"people":{"new":"shape"}}"#).unwrap_err();
+        assert!(matches!(err, FileError::UnsupportedVersion(3)), "{err:?}");
+        assert!(!err.is_recoverable());
+        assert!(err.to_string().contains("Update Lineage"), "{err}");
+        for bad in [
+            r#"{"format":"lineage"}"#,
+            r#"{"format":"lineage","version":"2"}"#,
+            r#"{"format":"lineage","version":-1}"#,
+            r#"{"format":"lineage","version":1.5}"#,
+        ] {
+            let err = from_json(bad).unwrap_err();
+            assert!(matches!(err, FileError::Invalid(_)), "{bad}: {err:?}");
+            assert!(err.is_recoverable());
+        }
+        assert!(matches!(
+            from_json(r#"{"format":"lineage","version":99999999999}"#),
+            Err(FileError::UnsupportedVersion(u32::MAX))
+        ));
+        assert!(matches!(from_json("[1]"), Err(FileError::NotLineage)));
+    }
+
+    #[test]
+    fn report_says_whether_the_file_was_migrated() {
+        let (_, r) = from_json_with_report(r#"{"format":"lineage","version":1}"#).unwrap();
+        assert!(r.migrated());
+        assert_eq!((r.source_version, r.target_version), (1, FORMAT_VERSION));
+        assert_eq!(r.steps.len(), 1);
+        assert_eq!((r.steps[0].from, r.steps[0].to), (1, 2));
+        assert_eq!(r.preserved_unknown_fields, 0);
+        let (_, r) = from_json_with_report(&to_json(&sample())).unwrap();
+        assert!(!r.migrated());
+        assert!(r.steps.is_empty());
+    }
+
+    #[test]
+    fn unknown_fields_survive_load_and_save_at_every_level() {
+        let json = r#"{"format":"lineage","version":2,"next_id":2,
+            "people":[{"id":1,"name":"A","dna":{"haplogroup":"R1b"}},{"id":2,"name":"B"}],
+            "parent_child":[{"parent":1,"child":2,"kind":"adopted"}],
+            "partners":[],
+            "sources":[{"id":"S1","title":"Parish register"}]}"#;
+        let (d, r) = from_json_with_report(json).unwrap();
+        assert_eq!(r.preserved_unknown_fields, 3);
+        assert_eq!(d.extensions()["sources"][0]["id"], "S1");
+        assert_eq!(
+            d.person(PersonId(1)).unwrap().extensions()["dna"]["haplogroup"],
+            "R1b"
+        );
+        assert_eq!(
+            d.parent_link_extensions(PersonId(1), PersonId(2)).unwrap()["kind"],
+            "adopted"
+        );
+        let out = to_json(&d);
+        let back = from_json(&out).unwrap();
+        assert_eq!(back, d);
+        assert_eq!(to_json(&back), out);
+
+        // Editing keeps them; removing the link drops the link's fields only.
+        let mut e = back.clone();
+        e.person_data_mut(PersonId(1)).unwrap().notes = "edited".into();
+        assert_eq!(e.person(PersonId(1)).unwrap().extensions().len(), 1);
+        assert!(e.unlink_parent(PersonId(1), PersonId(2)));
+        assert!(e.parent_link_extensions(PersonId(1), PersonId(2)).is_none());
+        e.link_parent(PersonId(1), PersonId(2)).unwrap();
+        assert!(e.parent_link_extensions(PersonId(1), PersonId(2)).is_none());
+        assert!(!to_json(&e).contains("adopted"));
+        assert!(to_json(&e).contains("Parish register"));
+    }
+
+    #[test]
+    fn partner_link_unknown_fields_keep_the_file_endpoint_order() {
+        let json = r#"{"format":"lineage","version":2,
+            "people":[{"id":1,"name":"A"},{"id":2,"name":"B"},{"id":3,"name":"C"}],
+            "partners":[{"a":2,"b":1,"marriage_date":"1900","witnesses":["X"]}]}"#;
+        let mut d = from_json(json).unwrap();
+        assert_eq!(
+            d.partner_link_extensions(PersonId(1), PersonId(2)).unwrap()["witnesses"][0],
+            "X"
+        );
+        assert_eq!(
+            d.partner_link_extensions(PersonId(2), PersonId(1)),
+            d.partner_link_extensions(PersonId(1), PersonId(2))
+        );
+        let out = to_json(&d);
+        assert!(out.contains("\"witnesses\""), "{out}");
+        assert_eq!(
+            d.partner_link_endpoints(PersonId(1), PersonId(2)),
+            Some((PersonId(2), PersonId(1))),
+            "file order kept for a link with unknown fields"
+        );
+        assert!(out.contains("\"a\": 2,\n      \"b\": 1,"), "{out}");
+        assert_eq!(from_json(&out).unwrap(), d);
+        d.delete_person(PersonId(2)).unwrap();
+        assert!(!to_json(&d).contains("witnesses"));
     }
 
     #[test]
@@ -719,7 +1214,15 @@ mod tests {
             d.marriage(PersonId(1), PersonId(2)),
             Some(&MarriageData::default())
         );
-        assert_eq!(to_json(&d), old, "no new keys appear when unused");
+        // Saved in the current schema; nothing else changes.
+        assert_eq!(
+            to_json(&d),
+            old.replace(
+                "\"version\": 1,",
+                &format!("\"version\": {FORMAT_VERSION},")
+            ),
+            "no new keys appear when unused"
+        );
     }
 
     #[test]

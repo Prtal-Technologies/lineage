@@ -752,11 +752,33 @@ impl LineageApp {
     }
 
     fn open_path(&mut self, path: &Path) {
-        match lineage_core::load(path) {
-            Ok(doc) => {
+        match lineage_core::load_with_report(path) {
+            Ok((doc, report)) => {
                 let n = doc.len();
                 self.replace_document(doc, Some(path.to_path_buf()));
                 self.status = format!("Opened {} ({n} people)", display_file(path));
+                if report.migrated() {
+                    // The file is only upgraded on disk when it is saved,
+                    // and the original is kept beside it then: in the
+                    // versioned copy, unless an earlier one already exists
+                    // (never replaced), in which case only `.bak` holds it.
+                    let versioned =
+                        lineage_core::pre_migration_backup_path(path, report.source_version);
+                    let kept = if versioned.exists() {
+                        format!(
+                            "{} (the existing {} is left unchanged)",
+                            display_file(&lineage_core::backup_path(path)),
+                            display_file(&versioned)
+                        )
+                    } else {
+                        display_file(&versioned)
+                    };
+                    self.status.push_str(&format!(
+                        ". Older file format (version {}): saving upgrades it to version {} \
+                         and keeps the original as {kept}",
+                        report.source_version, report.target_version,
+                    ));
+                }
             }
             Err(e) => match lineage_core::recover_from_backup(path, &e) {
                 // A damaged file with a good backup: ask before opening it.
@@ -1021,11 +1043,34 @@ impl LineageApp {
         // show and later keystrokes start a new step that marks the
         // document modified again.
         self.end_text_edit_on_blur();
-        match lineage_core::save(&self.doc, path) {
-            Ok(()) => {
+        match lineage_core::save_with_report(&self.doc, path) {
+            Ok(report) => {
                 self.path = Some(path.to_path_buf());
                 self.history.mark_saved();
                 self.status = format!("Saved {}", display_file(path));
+                if let Some(from) = report.upgraded_from {
+                    // Name the file that really holds the overwritten
+                    // original: the versioned copy only if this save wrote
+                    // it; an older one is never replaced, so then only the
+                    // ordinary backup has it.
+                    let kept = match (&report.pre_migration_backup, &report.backup) {
+                        (Some(versioned), _) if report.pre_migration_backup_created => {
+                            display_file(versioned)
+                        }
+                        (Some(versioned), Some(bak)) => format!(
+                            "{} (the existing {} was left unchanged)",
+                            display_file(bak),
+                            display_file(versioned)
+                        ),
+                        (_, Some(bak)) => display_file(bak),
+                        (_, None) => display_file(&lineage_core::backup_path(path)),
+                    };
+                    self.status.push_str(&format!(
+                        ", upgraded from file format version {from} to {}; the original is \
+                         kept as {kept}",
+                        lineage_core::FORMAT_VERSION,
+                    ));
+                }
                 true
             }
             Err(e) => {
@@ -8198,6 +8243,109 @@ mod tests {
     }
 
     #[test]
+    fn opening_and_saving_a_v1_tree_upgrades_it_and_keeps_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.lineage");
+        let v1 = r#"{"format":"lineage","version":1,"people":[{"id":1,"name":"A"}]}"#;
+        std::fs::write(&path, v1).unwrap();
+        let mut app = LineageApp::new(None);
+        app.open_path(&path);
+        assert!(app.error.is_none());
+        assert!(app.confirm_recover.is_none());
+        assert_eq!(app.doc.len(), 1);
+        assert!(!app.is_modified(), "opening alone changes nothing");
+        assert!(app.status.starts_with("Opened old.lineage (1 people)"));
+        assert!(
+            app.status.contains("version 1") && app.status.contains("old.lineage.v1.bak"),
+            "{}",
+            app.status
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), v1);
+
+        assert!(app.save());
+        assert!(
+            app.status
+                .starts_with("Saved old.lineage, upgraded from file format version 1"),
+            "{}",
+            app.status
+        );
+        assert!(
+            app.status
+                .ends_with("the original is kept as old.lineage.v1.bak"),
+            "{}",
+            app.status
+        );
+        let original = lineage_core::pre_migration_backup_path(&path, 1);
+        assert_eq!(std::fs::read_to_string(original).unwrap(), v1);
+        let (_, report) = lineage_core::load_with_report(&path).unwrap();
+        assert!(!report.migrated());
+
+        // Reopening the upgraded file is an ordinary open.
+        app.open_path(&path);
+        assert_eq!(app.status, "Opened old.lineage (1 people)");
+        assert!(app.save());
+        assert_eq!(app.status, "Saved old.lineage");
+    }
+
+    #[test]
+    fn upgrade_messages_name_the_real_original_when_a_versioned_backup_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.lineage");
+        let v1 = r#"{"format":"lineage","version":1,"people":[{"id":1,"name":"A"}]}"#;
+        std::fs::write(&path, v1).unwrap();
+        let versioned = lineage_core::pre_migration_backup_path(&path, 1);
+        std::fs::write(&versioned, "an earlier original").unwrap();
+
+        let mut app = LineageApp::new(None);
+        app.open_path(&path);
+        assert!(
+            app.status.ends_with(
+                "keeps the original as old.lineage.bak \
+                 (the existing old.lineage.v1.bak is left unchanged)"
+            ),
+            "{}",
+            app.status
+        );
+
+        assert!(app.save());
+        assert_eq!(
+            app.status,
+            "Saved old.lineage, upgraded from file format version 1 to 2; the original is \
+             kept as old.lineage.bak (the existing old.lineage.v1.bak was left unchanged)"
+        );
+        // The message is true: .bak holds this file's original, .v1.bak is untouched.
+        let bak = lineage_core::backup_path(&path);
+        assert_eq!(std::fs::read_to_string(bak).unwrap(), v1);
+        assert_eq!(
+            std::fs::read_to_string(&versioned).unwrap(),
+            "an earlier original"
+        );
+    }
+
+    #[test]
+    fn a_newer_tree_is_refused_without_offering_an_older_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("future.lineage");
+        let future = r#"{"format":"lineage","version":99}"#;
+        std::fs::write(&path, future).unwrap();
+        lineage_core::save(&TreeDocument::new(), &lineage_core::backup_path(&path)).unwrap();
+        let (mut app, _) = app_with_person();
+        app.open_path(&path);
+        assert!(app.confirm_recover.is_none(), "no downgrade via the backup");
+        let msg = app.error.take().unwrap();
+        assert!(msg.contains("newer version of Lineage"), "{msg}");
+        assert!(msg.contains("Update Lineage"), "{msg}");
+
+        // Save As onto it is refused and leaves the file alone.
+        assert!(!app.save_to(&path));
+        let msg = app.error.take().unwrap();
+        assert!(msg.starts_with("Could not save"), "{msg}");
+        assert!(msg.contains("not downgraded"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
+        assert!(app.is_modified(), "the unsaved tree stays unsaved");
+    }
+
+    #[test]
     fn damaged_tree_without_backup_reports_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("broken.lineage");
@@ -10526,7 +10674,7 @@ mod tests {
     fn view_settings_keep_legacy_files_byte_identical() {
         let old = r#"{
   "format": "lineage",
-  "version": 1,
+  "version": 2,
   "next_id": 1,
   "people": [
     {

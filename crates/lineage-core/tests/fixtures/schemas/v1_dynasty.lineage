@@ -1,0 +1,64 @@
+{
+  "format": "lineage",
+  "version": 1,
+  "next_id": 4,
+  "people": [
+    {
+      "id": 1,
+      "name": "Æthelred Wessex",
+      "name_parts": {
+        "given": "Æthelred",
+        "surname": "of Wessex"
+      },
+      "birth": "966",
+      "death": "1016",
+      "notes": "",
+      "house": "House of Wessex",
+      "title": "King of the English",
+      "is_ruler": true
+    },
+    {
+      "id": 2,
+      "name": "Emma of Normandy",
+      "birth": "985",
+      "death": "1052",
+      "notes": "",
+      "house": "House of Normandy",
+      "title": "Queen consort"
+    },
+    {
+      "id": 3,
+      "name": "Edward the Confessor",
+      "birth": "1003",
+      "death": "1066",
+      "notes": "",
+      "house": "House of Wessex",
+      "title": "the Confessor",
+      "is_ruler": true
+    },
+    {
+      "id": 4,
+      "name": "Godwin",
+      "birth": "",
+      "death": "",
+      "notes": ""
+    }
+  ],
+  "parent_child": [
+    {
+      "parent": 1,
+      "child": 3
+    },
+    {
+      "parent": 2,
+      "child": 3
+    }
+  ],
+  "partners": [
+    {
+      "a": 1,
+      "b": 2,
+      "marriage_date": "1002"
+    }
+  ]
+}

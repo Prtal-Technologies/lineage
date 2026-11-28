@@ -1,0 +1,14 @@
+{
+  "format": "lineage",
+  "version": 99,
+  "schema_note": "Records below use a shape this build does not know.",
+  "people": {
+    "p1": {
+      "names": [
+        {
+          "full": "Ada Lovelace"
+        }
+      ]
+    }
+  }
+}

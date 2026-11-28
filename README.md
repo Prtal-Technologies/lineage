@@ -34,12 +34,26 @@ CI runs on Forgejo Actions (`.forgejo/workflows/`). `ci.yml` runs `cargo test --
 
 ```sh
 tar -xzf lineage-<version>-linux-x64.tar.gz && ./lineage           # Linux (x86_64)
-tar -xzf lineage-<version>-macos-arm64.tar.gz && ./lineage         # macOS Apple Silicon
-tar -xzf lineage-<version>-macos-x64.tar.gz && ./lineage           # macOS Intel
-xattr -d com.apple.quarantine lineage                               # macOS, if Gatekeeper blocks the unsigned binary
+tar -xzf lineage-<version>-macos-arm64.tar.gz && open Lineage.app  # macOS Apple Silicon
+tar -xzf lineage-<version>-macos-x64.tar.gz && open Lineage.app    # macOS Intel
+xattr -dr com.apple.quarantine Lineage.app                          # macOS, if Gatekeeper blocks the unsigned app
 ```
 
+macOS archives contain a `Lineage.app` bundle (`packaging/macos/Info.plist`, bundle id
+`com.prtaltechnologies.lineage`, icon `packaging/icons/lineage.icns`; no document types are declared
+until Finder open-document events are handled, so open files from inside the app). Linux archives add `lineage.desktop` and `lineage.png`; copy them to
+`~/.local/share/applications/` and `~/.local/share/icons/hicolor/512x512/apps/` with
+`lineage` on your `PATH`. Icons are generated from `packaging/icons/lineage.svg` by
+`packaging/icons/build-icons.sh`.
+
 On Windows, extract `lineage-<version>-windows-x64.zip` and run `lineage.exe` (SmartScreen may warn because the binary is unsigned).
+
+Theme: the toolbar's Light/Dark Theme button, View → Toggle Light/Dark Theme or
+Shift+Ctrl/Cmd+L switches the window and canvas palette; Light is the default and the choice
+is remembered. On macOS a native menu bar (Lineage, File, Edit, View, Window) offers About,
+Quit (Cmd+Q, asks about unsaved changes), New/Open/Save/Save As, Import/Export GEDCOM,
+Export PNG/SVG/PDF, Undo/Redo (text undo while a text field is focused), Fit All (Cmd+0),
+Zoom In/Out (Cmd+= / Cmd+-) and the theme toggle.
 
 Canvas: drag to pan, Ctrl/Cmd+scroll or pinch to zoom, click to select.
 Shortcuts: Ctrl/Cmd+N new, +O open, +S save, Shift+Ctrl/Cmd+S save as, +0 fit all,

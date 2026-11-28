@@ -7,6 +7,11 @@ on:
       - main
   pull_request:
 
+# A newer push to the same ref supersedes any run still in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -64,6 +69,25 @@ jobs:
           rustc --version
           cargo --version
           cargo clippy --version
+
+      - name: Use persistent cargo target directory
+        run: |
+          set -euo pipefail
+          # Self-hosted runners keep $HOME between jobs, so a target directory there
+          # lets incremental builds reuse compiled dependencies. Cargo's lock on the
+          # directory serialises concurrent jobs on the same host.
+          # Every failure (unset/unwritable HOME, mkdir or write-probe failure) falls
+          # back to the workspace target directory instead of failing under set -e.
+          CACHE_TARGET="${HOME:-}/.cache/lineage-ci-target"
+          if [ -n "${HOME:-}" ] && [ -d "$HOME" ] \
+            && mkdir -p "$CACHE_TARGET" 2>/dev/null \
+            && PROBE="$(mktemp "$CACHE_TARGET/.write-probe.XXXXXX" 2>/dev/null)" \
+            && rm -f "$PROBE"; then
+            echo "CARGO_TARGET_DIR=$CACHE_TARGET" >> "$GITHUB_ENV"
+            echo "Using CARGO_TARGET_DIR=$CACHE_TARGET"
+          else
+            echo "$CACHE_TARGET is not writable; using the workspace target directory."
+          fi
 
       - name: Test
         run: cargo test --locked --workspace

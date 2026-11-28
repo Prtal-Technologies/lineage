@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Lineage app icon: a minimal family tree (one parent, three children)
+       on a rounded green tile that follows the macOS icon grid. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3C9A6E"/>
+      <stop offset="1" stop-color="#1D5A43"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" ry="186" fill="url(#bg)"/>
+  <g fill="none" stroke="#F6EFD9" stroke-width="40" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M512 400 V520 M300 520 H724 M300 520 V610 M512 520 V610 M724 520 V610"/>
+  </g>
+  <g fill="#F6EFD9">
+    <circle cx="512" cy="322" r="84"/>
+    <circle cx="300" cy="680" r="70"/>
+    <circle cx="512" cy="680" r="70"/>
+    <circle cx="724" cy="680" r="70"/>
+  </g>
+</svg>

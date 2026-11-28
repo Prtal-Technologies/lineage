@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Lineage
+GenericName=Family Tree Editor
+Comment=Local-first desktop genealogy application
+Exec=lineage %f
+Icon=lineage
+Terminal=false
+Categories=Office;Education;
+Keywords=genealogy;family;tree;GEDCOM;ancestry;
+MimeType=application/x-lineage;application/x-gedcom;text/vnd.familysearch.gedcom;
+StartupWMClass=lineage

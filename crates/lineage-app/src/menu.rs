@@ -28,13 +28,15 @@ pub enum MenuAction {
     ToggleMinimap,
     ToggleTheme,
     ToggleAutoFormatPlaces,
+    /// Open the Modules… dialog of optional features.
+    Modules,
 }
 
 // Only the native macOS menu (and tests) read the menu metadata; elsewhere
 // the toolbar calls the same actions directly.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl MenuAction {
-    pub const ALL: [MenuAction; 21] = [
+    pub const ALL: [MenuAction; 22] = [
         MenuAction::About,
         MenuAction::Quit,
         MenuAction::New,
@@ -56,6 +58,7 @@ impl MenuAction {
         MenuAction::ToggleMinimap,
         MenuAction::ToggleTheme,
         MenuAction::ToggleAutoFormatPlaces,
+        MenuAction::Modules,
     ];
 
     /// Stable menu item id.
@@ -82,6 +85,7 @@ impl MenuAction {
             MenuAction::ToggleMinimap => "view.toggle_minimap",
             MenuAction::ToggleTheme => "view.toggle_theme",
             MenuAction::ToggleAutoFormatPlaces => "view.auto_format_places",
+            MenuAction::Modules => "view.modules",
         }
     }
 
@@ -113,6 +117,7 @@ impl MenuAction {
             MenuAction::ToggleMinimap => "Show Minimap",
             MenuAction::ToggleTheme => "Toggle Light/Dark Theme",
             MenuAction::ToggleAutoFormatPlaces => "Auto-format Places and Dates",
+            MenuAction::Modules => "Modules…",
         }
     }
 
@@ -177,6 +182,8 @@ impl MenuAction {
                     None,
                     Some(A::ToggleTheme),
                     Some(A::ToggleAutoFormatPlaces),
+                    None,
+                    Some(A::Modules),
                 ],
             ),
         ]
@@ -431,8 +438,19 @@ mod tests {
                 None,
                 Some(MenuAction::ToggleTheme),
                 Some(MenuAction::ToggleAutoFormatPlaces),
+                None,
+                Some(MenuAction::Modules),
             ]
         );
+    }
+
+    #[test]
+    fn modules_is_in_the_view_menu() {
+        let a = MenuAction::Modules;
+        assert!(MenuAction::ALL.contains(&a));
+        assert_eq!(MenuAction::from_id("view.modules"), Some(a));
+        assert_eq!(a.title(), "Modules…");
+        assert_eq!(a.accelerator(), None);
     }
 
     #[cfg(target_os = "macos")]

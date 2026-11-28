@@ -26,6 +26,7 @@ use resvg::tiny_skia;
 use resvg::usvg;
 use thiserror::Error;
 
+use crate::card::CardFeatures;
 use crate::card::{
     crown_parts, CardText, CROWN_LIGHT, DATE_SIZE, HOUSE_ACCENTS_LIGHT, HOUSE_BAR_WIDTH, NAME_SIZE,
     SUBTITLE_SIZE,
@@ -109,6 +110,14 @@ pub enum ExportError {
     UnsupportedFormat,
 }
 
+/// What an image export draws beyond the core card content.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExportOptions {
+    /// Card decorations; the app passes the ones its enabled modules
+    /// provide so exports match the canvas.
+    pub card: CardFeatures,
+}
+
 /// Maps layout coordinates onto the output page.
 #[derive(Debug, Clone, Copy)]
 struct Frame {
@@ -138,6 +147,10 @@ fn layout_of(doc: &TreeDocument) -> TreeLayout {
 
 /// Renders the complete tree as a standalone SVG document.
 pub fn export_tree_svg(doc: &TreeDocument) -> String {
+    svg_with(doc, ExportOptions::default())
+}
+
+fn svg_with(doc: &TreeDocument, opts: ExportOptions) -> String {
     let layout = layout_of(doc);
     let frame = if layout.nodes.is_empty() {
         empty_frame()
@@ -149,19 +162,24 @@ pub fn export_tree_svg(doc: &TreeDocument) -> String {
         &layout,
         frame,
         &format!("font-family=\"{FONT_STACK}\""),
+        opts,
     )
 }
 
 /// Renders the complete tree as PNG bytes, at [`PNG_SCALE`] pixels per
 /// layout unit or less if needed to respect the size caps.
 pub fn export_tree_png(doc: &TreeDocument) -> Result<Vec<u8>, ExportError> {
+    png_with(doc, ExportOptions::default())
+}
+
+fn png_with(doc: &TreeDocument, opts: ExportOptions) -> Result<Vec<u8>, ExportError> {
     let layout = layout_of(doc);
     let frame = if layout.nodes.is_empty() {
         empty_frame()
     } else {
         Frame::padded(layout.bounds, PADDING)
     };
-    let tree = parse_svg(&build_svg(doc, &layout, frame, &fonts().attrs))?;
+    let tree = parse_svg(&build_svg(doc, &layout, frame, &fonts().attrs, opts))?;
     let (w, h, scale) = png_size(frame.page_w, frame.page_h);
     let mut pixmap = tiny_skia::Pixmap::new(w, h).ok_or(ExportError::Raster(w, h))?;
     resvg::render(
@@ -178,13 +196,17 @@ pub fn export_tree_png(doc: &TreeDocument) -> Result<Vec<u8>, ExportError> {
 /// the tree plus a [`PDF_MARGIN_PT`] margin (scaled down if the page would
 /// exceed [`PDF_MAX_PAGE_PT`]).
 pub fn export_tree_pdf(doc: &TreeDocument) -> Result<Vec<u8>, ExportError> {
+    pdf_with(doc, ExportOptions::default())
+}
+
+fn pdf_with(doc: &TreeDocument, opts: ExportOptions) -> Result<Vec<u8>, ExportError> {
     let layout = layout_of(doc);
     let frame = if layout.nodes.is_empty() {
         empty_frame()
     } else {
         pdf_frame(layout.bounds)
     };
-    let tree = parse_svg(&build_svg(doc, &layout, frame, &fonts().attrs))?;
+    let tree = parse_svg(&build_svg(doc, &layout, frame, &fonts().attrs, opts))?;
     svg2pdf::to_pdf(
         &tree,
         svg2pdf::ConversionOptions::default(),
@@ -195,10 +217,19 @@ pub fn export_tree_pdf(doc: &TreeDocument) -> Result<Vec<u8>, ExportError> {
 
 /// Renders `doc` in `format`.
 pub fn export_tree(doc: &TreeDocument, format: ExportFormat) -> Result<Vec<u8>, ExportError> {
+    export_tree_with(doc, format, ExportOptions::default())
+}
+
+/// Renders `doc` in `format` with `opts`.
+pub fn export_tree_with(
+    doc: &TreeDocument,
+    format: ExportFormat,
+    opts: ExportOptions,
+) -> Result<Vec<u8>, ExportError> {
     match format {
-        ExportFormat::Svg => Ok(export_tree_svg(doc).into_bytes()),
-        ExportFormat::Png => export_tree_png(doc),
-        ExportFormat::Pdf => export_tree_pdf(doc),
+        ExportFormat::Svg => Ok(svg_with(doc, opts).into_bytes()),
+        ExportFormat::Png => png_with(doc, opts),
+        ExportFormat::Pdf => pdf_with(doc, opts),
     }
 }
 
@@ -206,8 +237,17 @@ pub fn export_tree(doc: &TreeDocument, format: ExportFormat) -> Result<Vec<u8>, 
 /// atomically (temporary file + rename), so a failed export never leaves
 /// a truncated file behind. Returns the format written.
 pub fn save_tree_export(doc: &TreeDocument, path: &Path) -> Result<ExportFormat, ExportError> {
+    save_tree_export_with(doc, path, ExportOptions::default())
+}
+
+/// [`save_tree_export`] with `opts`.
+pub fn save_tree_export_with(
+    doc: &TreeDocument,
+    path: &Path,
+    opts: ExportOptions,
+) -> Result<ExportFormat, ExportError> {
     let format = ExportFormat::from_path(path).ok_or(ExportError::UnsupportedFormat)?;
-    let bytes = export_tree(doc, format)?;
+    let bytes = export_tree_with(doc, format, opts)?;
     write_atomic(path, &bytes)?;
     Ok(format)
 }
@@ -352,9 +392,15 @@ fn parse_svg(svg: &str) -> Result<usvg::Tree, ExportError> {
 /// or installed) can draw, ascending. PNG and PDF exports show these as
 /// empty boxes; the SVG leaves them to the viewer's fonts.
 pub fn missing_glyphs(doc: &TreeDocument) -> Vec<char> {
+    missing_glyphs_with(doc, ExportOptions::default())
+}
+
+/// [`missing_glyphs`] for an export with `opts` (hidden lines do not
+/// count).
+pub fn missing_glyphs_with(doc: &TreeDocument, opts: ExportOptions) -> Vec<char> {
     let db = &fonts().options.fontdb;
     let mut chars = std::collections::BTreeSet::new();
-    for text in card_texts(doc) {
+    for text in card_texts(doc, opts.card) {
         chars.extend(
             text.name
                 .chars()
@@ -420,11 +466,11 @@ fn is_placeholder_family(name: &str) -> bool {
 }
 
 /// The name and date lines of every card.
-fn card_texts(doc: &TreeDocument) -> impl Iterator<Item = CardText> + '_ {
+fn card_texts(doc: &TreeDocument, features: CardFeatures) -> impl Iterator<Item = CardText> + '_ {
     let w = TreeLayoutEngine::default().config.node_width;
     let mut m = GlyphMeasure::default();
     doc.people()
-        .map(move |p| CardText::new(p, w, &mut |t, size| m.width(t, size)))
+        .map(move |p| CardText::with_features(p, w, &mut |t, size| m.width(t, size), features))
 }
 
 /// Number formatting for SVG geometry: at most two decimals, no `-0`.
@@ -483,7 +529,14 @@ fn line(out: &mut String, (x1, y1): (f32, f32), (x2, y2): (f32, f32)) {
 }
 
 /// `font` is the attribute text selecting the typeface for all text.
-fn build_svg(doc: &TreeDocument, layout: &TreeLayout, frame: Frame, font: &str) -> String {
+fn build_svg(
+    doc: &TreeDocument,
+    layout: &TreeLayout,
+    frame: Frame,
+    font: &str,
+    opts: ExportOptions,
+) -> String {
+    let dynasty = opts.card.dynasty;
     let (pw, ph) = (num(frame.page_w), num(frame.page_h));
     let mut s = String::new();
     s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -602,7 +655,7 @@ fn build_svg(doc: &TreeDocument, layout: &TreeLayout, frame: Frame, font: &str) 
              <clipPath id=\"card-clip-{id}\"><rect {card}/></clipPath>\n\
              <g clip-path=\"url(#card-clip-{id})\">\n"
         ));
-        if let Some(i) = house_color_index(&person.data.house) {
+        if let Some(i) = house_color_index(&person.data.house).filter(|_| dynasty) {
             s.push_str(&format!(
                 "<rect class=\"house-bar\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"#{:06x}\"/>\n",
                 num(r.x + 0.5),
@@ -612,7 +665,7 @@ fn build_svg(doc: &TreeDocument, layout: &TreeLayout, frame: Frame, font: &str) 
                 HOUSE_ACCENTS_LIGHT[i]
             ));
         }
-        if person.data.is_ruler {
+        if dynasty && person.data.is_ruler {
             s.push_str(&format!(
                 "<g class=\"ruler-crown\" fill=\"#{CROWN_LIGHT:06x}\">\n"
             ));
@@ -625,7 +678,12 @@ fn build_svg(doc: &TreeDocument, layout: &TreeLayout, frame: Frame, font: &str) 
             }
             s.push_str("</g>\n");
         }
-        let text = CardText::new(person, r.w, &mut |t, size| measure.width(t, size));
+        let text = CardText::with_features(
+            person,
+            r.w,
+            &mut |t, size| measure.width(t, size),
+            opts.card,
+        );
         // Baselines placed so each line's x-height is centred on its slot.
         s.push_str(&format!(
             "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"{NAME_COLOR}\">{}</text>\n",
@@ -1018,7 +1076,7 @@ mod tests {
     fn pdf_svg_geometry(d: &TreeDocument) -> ((f32, f32), usvg::Rect) {
         let layout = layout_of(d);
         let frame = pdf_frame(layout.bounds);
-        let svg = build_svg(d, &layout, frame, &fonts().attrs);
+        let svg = build_svg(d, &layout, frame, &fonts().attrs, ExportOptions::default());
         let tree = parse_svg(&svg).unwrap();
         let people = tree.node_by_id("people").expect("people group");
         let b = people.abs_bounding_box();
@@ -1050,7 +1108,13 @@ mod tests {
         let layout = layout_of(&doc_of(20_000));
         let frame = pdf_frame(layout.bounds);
         assert!(frame.scale < 0.005, "{}", frame.scale);
-        let svg = build_svg(&doc_of(20_000), &layout, frame, &fonts().attrs);
+        let svg = build_svg(
+            &doc_of(20_000),
+            &layout,
+            frame,
+            &fonts().attrs,
+            ExportOptions::default(),
+        );
         assert!(svg.contains(&format!("matrix({} 0 0", num_exact(frame.scale))));
         assert_eq!(num_exact(frame.scale).parse::<f32>().unwrap(), frame.scale);
         assert_ne!(num_exact(frame.scale), "0");
@@ -1083,7 +1147,14 @@ mod tests {
 
         let frame = pdf_frame(layout.bounds);
         assert!(frame.scale < 0.005);
-        let tree = parse_svg(&build_svg(&d, &layout, frame, &fonts().attrs)).unwrap();
+        let tree = parse_svg(&build_svg(
+            &d,
+            &layout,
+            frame,
+            &fonts().attrs,
+            ExportOptions::default(),
+        ))
+        .unwrap();
         let (pw, ph) = (tree.size().width(), tree.size().height());
         assert!(pw <= PDF_MAX_PAGE_PT + 0.01 && ph <= PDF_MAX_PAGE_PT + 0.01);
         let b = tree.node_by_id("people").unwrap().abs_bounding_box();
@@ -1195,6 +1266,7 @@ mod tests {
                 &layout,
                 Frame::padded(layout.bounds, PADDING),
                 &fonts().attrs,
+                ExportOptions::default(),
             );
             let (real, notdef) = glyph_counts(&parse_svg(&svg).unwrap());
             if gaps.is_empty() {
@@ -1255,7 +1327,14 @@ mod tests {
         }
         let layout = layout_of(d);
         let frame = Frame::padded(layout.bounds, PADDING);
-        let tree = parse_svg(&build_svg(d, &layout, frame, &fonts().attrs)).unwrap();
+        let tree = parse_svg(&build_svg(
+            d,
+            &layout,
+            frame,
+            &fonts().attrs,
+            ExportOptions::default(),
+        ))
+        .unwrap();
         let Some(usvg::Node::Group(people)) = tree.node_by_id("people") else {
             panic!("people group")
         };
@@ -1414,6 +1493,7 @@ mod tests {
             &layout,
             Frame::padded(layout.bounds, PADDING),
             &fonts().attrs,
+            ExportOptions::default(),
         );
         assert_eq!(glyph_counts(&parse_svg(&svg).unwrap()).1, 1);
         assert!(missing_glyphs(&family()).is_empty());
@@ -1497,6 +1577,31 @@ mod tests {
         // PNG and PDF render with the same content.
         assert_pdf(&export_tree_pdf(&d).unwrap());
         assert!(!export_tree_png(&d).unwrap().is_empty());
+    }
+
+    #[test]
+    fn exports_without_dynasty_visuals_omit_bars_crowns_and_titles() {
+        let d = royal_doc();
+        let opts = ExportOptions {
+            card: CardFeatures::PLAIN,
+        };
+        let svg =
+            String::from_utf8(export_tree_with(&d, ExportFormat::Svg, opts).unwrap()).unwrap();
+        parses(&svg);
+        assert!(!svg.contains("house-bar"));
+        assert!(!svg.contains("ruler-crown"));
+        let texts = svg_texts(&svg);
+        assert!(!texts.iter().any(|t| t == "House of Windsor"));
+        assert!(!texts.iter().any(|t| t == "Queen Consort"));
+        // The document is only read: every dynasty field is still there.
+        assert!(d.people().any(|p| p.data.is_ruler));
+        assert!(d.people().any(|p| p.data.house == "House of Windsor"));
+        let full = export_tree_svg(&d);
+        assert!(full.contains("house-bar") && full.contains("ruler-crown"));
+        assert!(!export_tree_with(&d, ExportFormat::Png, opts)
+            .unwrap()
+            .is_empty());
+        assert!(missing_glyphs_with(&d, opts).len() <= missing_glyphs(&d).len());
     }
 
     #[test]

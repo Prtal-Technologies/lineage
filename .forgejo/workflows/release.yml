@@ -242,6 +242,7 @@ jobs:
           ' "$APP/Info.plist" "${GITHUB_REF_NAME#v}"
                   fi
                   plutil -lint "$APP/Info.plist"
+                  codesign --force --deep --sign - "$STAGE/Lineage.app"
                   ;;
                 *-linux-*)
                   # Binary plus a freedesktop launcher and icon (install into

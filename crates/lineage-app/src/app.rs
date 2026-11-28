@@ -4364,26 +4364,33 @@ mod tests {
     // ----- typo tolerance ------------------------------------------------
 
     #[test]
-    fn blur_fixes_unambiguous_month_typos_in_one_step() {
+    fn blur_keeps_misspelled_months_as_typed() {
         let (mut app, a) = app_with_person();
-        let start = app.history.undo_len();
-        type_into(&mut app, a, TextField::Birth, "Febuary 15, 1944");
-        app.end_text_edit_on_blur();
-        assert_eq!(birth(&app, a), "15 Feb 1944");
-        assert_eq!(app.history.undo_len(), start + 1, "typing + fix = one step");
-        app.undo();
-        assert_eq!(birth(&app, a), "", "one undo reverts typing and fix");
-
-        type_into(&mut app, a, TextField::Death, "Septmeber 6, 1977");
-        app.end_text_edit_on_blur();
-        assert_eq!(app.doc.person(a).unwrap().data.death, "6 Sep 1977");
+        for raw in [
+            "Febuary 15, 1944",
+            "Septmeber 6, 1977",
+            "aril 1920",
+            "Marc 1920",
+            "abt Januray 1920",
+        ] {
+            let mut data = app.doc.person(a).unwrap().data.clone();
+            data.birth.clear();
+            app.mutate(|d| d.update_person(a, data)).unwrap();
+            type_into(&mut app, a, TextField::Birth, raw);
+            app.end_text_edit_on_blur();
+            assert_eq!(birth(&app, a), raw, "never rewritten without a pick");
+        }
 
         let b = app
             .mutate(|d| d.add_partner(a, PersonData::named("B")))
             .unwrap();
-        type_marriage(&mut app, a, TextField::MarriageDate(b), "abt Januray 1920");
+        type_marriage(&mut app, a, TextField::MarriageDate(b), "Febuary 1900");
         app.end_text_edit_on_blur();
-        assert_eq!(app.doc.marriage(a, b).unwrap().date, "Abt Jan 1920");
+        assert_eq!(app.doc.marriage(a, b).unwrap().date, "Febuary 1900");
+        // Exact month names are still formatted on blur.
+        type_into(&mut app, a, TextField::Death, "abt February 15, 1944");
+        app.end_text_edit_on_blur();
+        assert_eq!(app.doc.person(a).unwrap().data.death, "Abt 15 Feb 1944");
     }
 
     #[test]
@@ -4426,12 +4433,29 @@ mod tests {
 
         let (mut app, a) = app_with_person();
         let ctx = egui::Context::default();
+        let start = app.history.undo_len();
         typed_place(&mut app, &ctx, TextField::Birth, "Febuary 15, 1944");
-        press(&mut app, &ctx, Key::Tab, Modifiers::NONE);
-        assert_eq!(birth(&app, a), "15 Feb 1944");
+        assert!(popup_rect(&ctx, TextField::Birth).is_some(), "popup shown");
+        press(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(birth(&app, a), "15 Feb 1944", "accepted from the popup");
+        assert_eq!(
+            app.history.undo_len(),
+            start + 1,
+            "typing + accept = one step"
+        );
+        app.undo();
+        assert_eq!(birth(&app, a), "");
 
-        // Looser typos are offered in the popup, accepted only on request.
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::Birth, "Septmeber 6, 1977");
+        press(&mut app, &ctx, Key::Tab, Modifiers::NONE);
+        assert_eq!(birth(&app, a), "6 Sep 1977");
+
+        // Every month or qualifier typo is offered, accepted only on request.
         for (raw, expected) in [
+            ("aril 1920", "Apr 1920"),
+            ("Marc 1920", "Mar 1920"),
             ("abotu Januray 1920", "Abt Jan 1920"),
             ("Ebruary 15, 1944", "15 Feb 1944"),
             ("augusts 1920", "Aug 1920"),

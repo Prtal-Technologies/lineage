@@ -33,11 +33,10 @@ pub(crate) fn max_typos(len: usize) -> usize {
 /// How much a typo may be corrected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tolerance {
-    /// Rewriting text without asking (auto-format on blur): only one
-    /// dropped letter or one swap of adjacent letters, with the first
-    /// letter right (`"febuary"`, `"septmeber"`), never an extra or
-    /// substituted letter (`"augusts"`, `"junk"`).
-    Fix,
+    /// Rewriting text without asking (auto-format on blur): no typo is
+    /// ever corrected, however likely (`"febuary"`, `"aril"`, `"marc"`);
+    /// only exact words count.
+    Exact,
     /// Offering a suggestion the user may ignore: up to [`max_typos`]
     /// edits; from [`FIRST_LETTER_TYPO_LEN`] letters any edits, or a
     /// mistyped first letter as the only typo (`"ebruary"`); below that
@@ -92,13 +91,13 @@ pub(crate) fn distance_within(a: &[char], b: &[char], max: usize) -> Option<usiz
 /// The edits between `word` and `candidate` if `tolerance` accepts them.
 pub(crate) fn typos(word: &[char], candidate: &[char], tolerance: Tolerance) -> Option<usize> {
     let budget = match tolerance {
-        Tolerance::Fix => max_typos(word.len()).min(1),
+        Tolerance::Exact => return None,
         Tolerance::Suggest => max_typos(word.len()),
     };
     if budget == 0 || candidate.len() < MIN_FUZZY_LEN {
         return None;
     }
-    let loose = tolerance == Tolerance::Suggest && word.len() >= FIRST_LETTER_TYPO_LEN;
+    let loose = word.len() >= FIRST_LETTER_TYPO_LEN;
     if !loose && word.first() != candidate.first() {
         return None;
     }
@@ -226,53 +225,61 @@ mod tests {
 
     #[test]
     fn unique_best_requires_one_clear_winner() {
-        use Tolerance::{Fix, Suggest};
+        use Tolerance::Suggest;
         let words = [("june", 6), ("july", 7), ("jun", 6), ("march", 3)];
-        for t in [Fix, Suggest] {
-            assert_eq!(unique_best("juen", words, t), Some(6), "swap");
-            assert_eq!(unique_best("mrch", words, t), Some(3), "dropped letter");
-            assert_eq!(unique_best("marhc", words, t), Some(3));
-            assert_eq!(unique_best("juny", words, t), None, "june and july tie");
-            assert_eq!(unique_best("jun", words, t), None, "too short");
-            assert_eq!(unique_best("narch", words, t), None, "first letter");
-            assert_eq!(unique_best("mxyzh", words, t), None, "too far");
-            // Short words: no substitutions or extra letters.
-            assert_eq!(unique_best("junk", words, t), None);
-            assert_eq!(unique_best("jury", words, t), None);
-            assert_eq!(unique_best("match", words, t), None);
-            assert_eq!(unique_best("junee", words, t), None);
-        }
+        let t = Suggest;
+        assert_eq!(unique_best("juen", words, t), Some(6), "swap");
+        assert_eq!(unique_best("mrch", words, t), Some(3), "dropped letter");
+        assert_eq!(unique_best("marhc", words, t), Some(3));
+        assert_eq!(unique_best("juny", words, t), None, "june and july tie");
+        assert_eq!(unique_best("jun", words, t), None, "too short");
+        assert_eq!(unique_best("narch", words, t), None, "first letter");
+        assert_eq!(unique_best("mxyzh", words, t), None, "too far");
+        // Short words: no substitutions or extra letters.
+        assert_eq!(unique_best("junk", words, t), None);
+        assert_eq!(unique_best("jury", words, t), None);
+        assert_eq!(unique_best("match", words, t), None);
+        assert_eq!(unique_best("junee", words, t), None);
         // Ties between candidates with the same value are not ambiguous.
         assert_eq!(
-            unique_best("abdc", [("abcd", 1), ("abcde", 1)], Fix),
+            unique_best("abdc", [("abcd", 1), ("abcde", 1)], Suggest),
             Some(1)
         );
     }
 
     #[test]
-    fn fixing_is_stricter_than_suggesting() {
-        use Tolerance::{Fix, Suggest};
-        let long = [("august", 8), ("september", 9), ("november", 11)];
-        for (word, fix, suggest) in [
-            ("septmeber", Some(9), Some(9)),
-            ("setpember", Some(9), Some(9)),
-            ("novmber", Some(11), Some(11)),
-            // An extra or substituted letter is only suggested.
-            ("augusts", None, Some(8)),
-            ("auguat", None, Some(8)),
-            // Two edits are only suggested.
-            ("sebtembr", None, Some(9)),
-            ("novmbr", None, Some(11)),
-            // A wrong first letter on a long word is only suggested.
-            ("eptember", None, Some(9)),
-            ("xeptember", None, Some(9)),
-            ("ugust", None, None),
+    fn exact_tolerance_corrects_nothing() {
+        use Tolerance::{Exact, Suggest};
+        let long = [
+            ("april", 4),
+            ("march", 3),
+            ("february", 2),
+            ("august", 8),
+            ("september", 9),
+            ("november", 11),
+        ];
+        for (word, suggest) in [
+            ("febuary", Some(2)),
+            ("septmeber", Some(9)),
+            ("setpember", Some(9)),
+            ("novmber", Some(11)),
+            ("aril", Some(4)),
+            ("marc", Some(3)),
+            ("augusts", Some(8)),
+            ("auguat", Some(8)),
+            ("sebtembr", Some(9)),
+            ("novmbr", Some(11)),
+            // A wrong first letter on a long word, as the only typo.
+            ("eptember", Some(9)),
+            ("xeptember", Some(9)),
+            ("ugust", None),
             // A wrong first letter plus another typo is too much.
-            ("eptembre", None, None),
-            ("easter", None, None),
+            ("eptembre", None),
+            ("easter", None),
         ] {
-            assert_eq!(unique_best(word, long, Fix), fix, "{word} fix");
+            assert_eq!(unique_best(word, long, Exact), None, "{word} exact");
             assert_eq!(unique_best(word, long, Suggest), suggest, "{word} suggest");
         }
+        assert_eq!(typos(&chars("april"), &chars("april"), Exact), None);
     }
 }

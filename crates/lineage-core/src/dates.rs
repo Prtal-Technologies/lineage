@@ -170,7 +170,7 @@ fn keyword(word: &str, tolerance: Tolerance) -> Option<Keyword> {
         .find(|(w, _)| *w == word)
         .map(|(_, k)| k)
         .or_else(|| match tolerance {
-            Tolerance::Fix => None,
+            Tolerance::Exact => None,
             Tolerance::Suggest => fuzzy::unique_best(word, all(), tolerance),
         })
 }
@@ -209,19 +209,16 @@ impl Phrase {
 ///   `Abt 1920`; likewise `Bef`, `Aft`, `Cal`, `Est`, `From`, `To`;
 /// * `between 1880 and 1890` (or `bet 1880-1890`) becomes
 ///   `Bet 1880 and 1890`, and `from 1880 to 1890` `From 1880 to 1890`;
-/// * an unmistakable typo in a month name is corrected (`Febuary 15,
-///   1944` → `15 Feb 1944`, `Septmeber 1977` → `Sep 1977`): a word of at
-///   least four letters, with the right first letter, that is one month
-///   name with a single letter dropped or two adjacent letters swapped,
-///   and no other month equally close ([`Tolerance::Fix`]). Extra or
-///   substituted letters (`augusts 1920`) and mistyped qualifiers
-///   (`abotu 1920`) are only offered by [`suggest_dates`].
+/// * only exact month names and abbreviations are understood: a
+///   misspelled month or qualifier (`Febuary 15, 1944`, `aril 1920`,
+///   `abotu 1920`) is never rewritten here; [`suggest_dates`] offers the
+///   corrected date for the user to pick instead.
 ///
 /// Anything ambiguous, invalid, free-form or non-Gregorian is returned
 /// unchanged, so normalising never alters what a date means.
 /// Normalising is idempotent.
 pub fn normalize_date(raw: &str) -> String {
-    parse_phrase(raw, Tolerance::Fix)
+    parse_phrase(raw, Tolerance::Exact)
         .and_then(Phrase::render)
         .unwrap_or_else(|| raw.to_owned())
 }
@@ -563,11 +560,11 @@ enum Token<'a> {
 }
 
 /// The month (1–12) a word names: an exact name or abbreviation
-/// (`February`, `feb`, `Sept`) always wins; otherwise a typo of a full
-/// name that `tolerance` accepts and that is closest to exactly one
-/// month ([`fuzzy::unique_best`]): `Febuary`, `Septmeber`, `Januray`
-/// always; `augusts`, `Sebtembr` or `Ebruary` only for suggestions.
-/// Short words (`Ma`, `Mai`) and ambiguous typos (`Juny`) match nothing.
+/// (`February`, `feb`, `Sept`) always wins; otherwise, for suggestions
+/// only ([`Tolerance::Suggest`]), a typo of a full name closest to
+/// exactly one month ([`fuzzy::unique_best`]): `Febuary`, `Septmeber`,
+/// `Januray`, `augusts`, `Ebruary`. Short words (`Ma`, `Mai`) and
+/// ambiguous typos (`Juny`) match nothing.
 fn month_number(word: &str, tolerance: Tolerance) -> Option<u32> {
     let w = word.to_lowercase();
     let exact = MONTH_NAMES
@@ -951,7 +948,7 @@ mod tests {
     }
 
     #[test]
-    fn misspelled_months_normalize_when_unambiguous() {
+    fn misspelled_months_are_suggested_never_normalized() {
         for (raw, expected) in [
             ("Febuary 15, 1944", "15 Feb 1944"),
             ("febuary 15 1944", "15 Feb 1944"),
@@ -962,6 +959,8 @@ mod tests {
             ("Janury 1920", "Jan 1920"),
             ("Agust 3, 1901", "3 Aug 1901"),
             ("Aprl 1850", "Apr 1850"),
+            ("aril 1920", "Apr 1920"),
+            ("Marc 1920", "Mar 1920"),
             ("Juen 1850", "Jun 1850"),
             ("Marhc 3 1920", "3 Mar 1920"),
             ("Ocotber 31, 1899", "31 Oct 1899"),
@@ -970,17 +969,22 @@ mod tests {
             ("Setp 3 1939", "3 Sep 1939"),
             ("15-Febuary-1944", "15 Feb 1944"),
         ] {
-            assert_eq!(normalize_date(raw), expected, "{raw:?}");
-            assert_eq!(normalize_date(expected), expected, "idempotent");
+            let s = suggest_dates(raw, 1);
+            assert_eq!(texts(&s), [expected], "{raw:?}");
+            assert_eq!(s[0].hint, DateHint::Standard);
+            assert_eq!(normalize_date(raw), raw, "{raw:?} is left as typed");
         }
         // Typos inside qualified dates and ranges.
-        assert_eq!(normalize_date("about Febuary 1944"), "Abt Feb 1944");
         assert_eq!(
-            normalize_date("between Januray 1880 and Decmeber 1890"),
-            "Bet Jan 1880 and Dec 1890"
+            suggest_dates("about Febuary 1944", 1)[0].text,
+            "Abt Feb 1944"
         );
+        assert_eq!(normalize_date("about Febuary 1944"), "about Febuary 1944");
+        let raw = "between Januray 1880 and Decmeber 1890";
+        assert_eq!(suggest_dates(raw, 1)[0].text, "Bet Jan 1880 and Dec 1890");
+        assert_eq!(normalize_date(raw), raw);
         // The calendar is still checked after the correction.
-        assert_eq!(normalize_date("Febuary 30, 1944"), "Febuary 30, 1944");
+        assert!(suggest_dates("Febuary 30, 1944", 5).is_empty());
     }
 
     #[test]
@@ -991,9 +995,9 @@ mod tests {
         assert_eq!(normalize_date("june 1920"), "Jun 1920");
         assert_eq!(normalize_date("july 1920"), "Jul 1920");
         assert_eq!(normalize_date("Sept 1920"), "Sep 1920");
-        assert_eq!(month_number("may", Tolerance::Fix), Some(5));
-        assert_eq!(month_number("june", Tolerance::Fix), Some(6));
-        assert_eq!(month_number("july", Tolerance::Fix), Some(7));
+        assert_eq!(month_number("may", Tolerance::Exact), Some(5));
+        assert_eq!(month_number("june", Tolerance::Exact), Some(6));
+        assert_eq!(month_number("july", Tolerance::Exact), Some(7));
     }
 
     #[test]
@@ -1037,9 +1041,13 @@ mod tests {
     }
 
     #[test]
-    fn blur_only_fixes_dropped_or_swapped_month_letters() {
-        // Free-form words near a month or keyword are never rewritten...
+    fn blur_never_rewrites_misspelled_or_free_form_words() {
         for raw in [
+            "aril 1920",
+            "Marc 1920",
+            "Febuary 15, 1944",
+            "Septmeber 6, 1977",
+            "abt Febuary 15, 1944",
             "augusts 1920",
             "Auguat 1920",
             "Augusta 1920",
@@ -1057,8 +1065,10 @@ mod tests {
         ] {
             assert_eq!(normalize_date(raw), raw, "{raw:?}");
         }
-        // ...but the month inside a correctly typed phrase still is.
-        assert_eq!(normalize_date("abt Febuary 15, 1944"), "Abt 15 Feb 1944");
+        // Exact names and abbreviations are still normalized.
+        assert_eq!(normalize_date("April 1920"), "Apr 1920");
+        assert_eq!(normalize_date("mar 1920"), "Mar 1920");
+        assert_eq!(normalize_date("abt February 15, 1944"), "Abt 15 Feb 1944");
     }
 
     #[test]

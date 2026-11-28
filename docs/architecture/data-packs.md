@@ -93,8 +93,11 @@ elements (`<s:script>` with `xmlns:s` bound to the SVG namespace), entity-encode
 (`&#x6a;avascript:`), event attributes and embedded HTML. Until Lineage has a structural
 sanitizer (entity decoding, namespace-aware element / attribute allow-list, URI scheme checks,
 rejection of unparseable XML), heraldry artwork ships as PNG / JPEG / WebP. Text files that
-*start* like a markup document (`<?xml`, `<svg`, `<!doctype`, `<html`, `<script`, after a BOM
-and whitespace) are refused too, so the rule cannot be bypassed by renaming.
+are markup documents are refused too, so the rule cannot be bypassed by renaming: after a BOM,
+whitespace and any leading `<!-- … -->` comments, an unterminated comment, `<?…` (XML
+declaration / processing instruction), `<!…` (`DOCTYPE`, `CDATA`) or an element tag (`<svg`,
+namespace-prefixed `<s:svg`, any `<name`) is rejected. Markup later in a text file
+(`Lion <rampant>`) is unaffected.
 
 **Content** (`check_content`): refuses ELF, PE (`MZ`), Mach-O, WebAssembly, `#!` scripts and
 zip/gzip archives by magic number regardless of extension; text types must be UTF-8 without NUL

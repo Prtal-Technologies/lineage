@@ -469,7 +469,10 @@ fn executable_files_are_rejected_by_extension_and_content() {
     let encoded: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" \
         xmlns:xlink=\"http://www.w3.org/1999/xlink\">\
         <a xlink:href=\"&#x6a;avascript:alert(1)\"><text>x</text></a></svg>";
-    for bytes in [prefixed, encoded] {
+    // Re-review regression: valid SVG behind a leading XML comment.
+    let commented: &[u8] = b"<!--x--><svg xmlns='http://www.w3.org/2000/svg'><s:script \
+        xmlns:s='http://www.w3.org/2000/svg'>alert(1)</s:script></svg>";
+    for bytes in [prefixed, encoded, commented] {
         for path in ["arms/lion.svg", "arms/lion.txt"] {
             assert!(
                 matches!(

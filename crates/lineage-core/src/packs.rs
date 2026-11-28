@@ -796,27 +796,52 @@ pub fn check_content(path: &str, bytes: &[u8]) -> Result<(), PackError> {
     Ok(())
 }
 
-/// The kind of markup document `text` is, if it starts like one (after a
-/// byte-order mark and whitespace). Such files could be active content
-/// (SVG / HTML / XML) renamed to a text extension.
+/// The kind of markup document `text` is, if it is one. Such files could
+/// be active content (SVG / HTML / XML) renamed to a text extension.
+///
+/// After a byte-order mark, leading whitespace and XML comments
+/// (`<!-- … -->`) are skipped, any of the following counts as markup:
+/// an unterminated comment, a processing instruction or XML declaration
+/// (`<?…`), a declaration such as `<!DOCTYPE` or `<![CDATA[` (`<!…`), or an
+/// element tag (`<name`, including namespace-prefixed `<s:svg`). Text that
+/// merely contains markup later on (`Lion <rampant>`) is not affected.
 fn markup_document(text: &str) -> Option<&'static str> {
-    let head: String = text
-        .trim_start_matches('\u{feff}')
-        .trim_start()
-        .chars()
-        .take(16)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    [
-        ("<?xml", "an XML"),
-        ("<svg", "an SVG"),
-        ("<!doctype", "an HTML / XML"),
-        ("<html", "an HTML"),
-        ("<script", "a script"),
-    ]
-    .into_iter()
-    .find(|(p, _)| head.starts_with(p))
-    .map(|(_, kind)| kind)
+    let mut rest = text.trim_start_matches('\u{feff}');
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("<!--") {
+            match after.find("-->") {
+                Some(end) => rest = &after[end + 3..],
+                None => return Some("an unterminated XML comment"),
+            }
+            continue;
+        }
+        break;
+    }
+    let mut chars = rest.chars();
+    if chars.next() != Some('<') {
+        return None;
+    }
+    match chars.next() {
+        Some('?') => Some("an XML declaration or processing instruction"),
+        Some('!') => Some("an XML / HTML declaration"),
+        Some(c) if c.is_alphabetic() || c == '_' || c == ':' => {
+            let name: String = rest[1..]
+                .chars()
+                .take_while(|c| !c.is_whitespace() && !matches!(c, '>' | '/'))
+                .take(64)
+                .collect::<String>()
+                .to_lowercase();
+            let local = name.rsplit(':').next().unwrap_or(&name);
+            Some(match local {
+                "svg" => "an SVG",
+                "html" | "xhtml" | "body" | "head" => "an HTML",
+                "script" => "a script",
+                _ => "a markup (XML / HTML)",
+            })
+        }
+        _ => None,
+    }
 }
 
 fn check_relation_id(field: &'static str, id: &str, own: &str) -> Result<(), PackError> {
@@ -2436,6 +2461,38 @@ mod tests {
                 );
             }
         }
+        // Re-review regression: markup behind leading comments, prologs
+        // and namespace prefixes.
+        let commented = "<!--x--><svg xmlns='http://www.w3.org/2000/svg'><s:script \
+                         xmlns:s='http://www.w3.org/2000/svg'>alert(1)</s:script></svg>";
+        for text in [
+            commented,
+            "<!-- a --> \n <!--b--><svg/>",
+            "\u{feff}<!--x-->\n<?xml version='1.0'?><svg/>",
+            "<!--x--><!DOCTYPE svg><svg/>",
+            "<!--x--><s:svg xmlns:s='http://www.w3.org/2000/svg'/>",
+            "<s:svg xmlns:s='http://www.w3.org/2000/svg'/>",
+            "<?xml-stylesheet href='x.xsl'?><data/>",
+            "<![CDATA[<svg/>]]>",
+            "<!--never closed <svg/>",
+            "<HTML><body/>",
+            "<root><a/></root>",
+        ] {
+            for name in ["arms.txt", "arms.md", "arms.csv", "arms.tsv"] {
+                assert!(
+                    matches!(
+                        check_content(name, text.as_bytes()),
+                        Err(PackError::ExecutableFile { .. })
+                    ),
+                    "{name}: {text}"
+                );
+            }
+        }
+        assert!(
+            check_content("a.txt", "<!-- note -->\nKent, England\n".as_bytes()).is_ok(),
+            "a leading comment before plain text is fine"
+        );
+        assert!(check_content("a.csv", b"<5,small\n").is_ok());
         let bom_xml = "\u{feff}  <?xml version=\"1.0\"?><svg/>";
         assert!(check_content("a.txt", bom_xml.as_bytes()).is_err());
         assert!(check_content("a.txt", b"<!DOCTYPE html><p>").is_err());

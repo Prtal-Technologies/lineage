@@ -120,7 +120,14 @@ the canvas and in image exports alike. On the **Explore** tab, **Succession** hi
 and the line of descent linking each ruler to the next, and **House Filter** shows only one house
 and the partners of its members. Both are view settings: they never change the tree, its undo
 history or the saved file. The new fields are left out of `.lineage` files when unused, so older
-files load unchanged and are saved byte-identically.
+files load unchanged and are saved byte-identically apart from the schema version.
+
+File format versions: `.lineage` files carry a schema version (currently 2) that is separate from
+the release version. Files from older Lineage releases (version 1) open normally. Saving upgrades
+them, and the original is first kept as `<name>.lineage.v1.bak` next to the usual
+`<name>.lineage.bak`. Files from a newer Lineage are refused with a request to update, and are
+never overwritten or replaced by an older backup. Fields this build does not understand are kept
+when the file is saved. See [docs/architecture/schema-versioning.md](docs/architecture/schema-versioning.md).
 
 Image export: the **Export Image / PDF** menu offers **Export PNG…**, **Export SVG…** and
 **Export PDF…**, each saving the whole tree (every person card with name and birth–death dates,

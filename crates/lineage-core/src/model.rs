@@ -172,15 +172,40 @@ impl MarriageData {
     }
 }
 
+/// Fields of a `.lineage` record that this build does not understand
+/// (written by a newer Lineage or a future module), keyed by JSON field
+/// name. They are carried through load → save untouched so they are never
+/// silently discarded. See `docs/architecture/schema-versioning.md`.
+pub type Extensions = BTreeMap<String, serde_json::Value>;
+
 /// A person in the tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Person {
     pub id: PersonId,
     #[serde(flatten)]
     pub data: PersonData,
+    /// Unknown fields of this person's record, preserved on save. Must
+    /// come after `data` so it only receives keys no known field claims.
+    #[serde(flatten)]
+    pub(crate) extensions: Extensions,
 }
 
 impl Person {
+    /// A person with no unknown fields.
+    pub fn new(id: PersonId, data: PersonData) -> Self {
+        Person {
+            id,
+            data,
+            extensions: Extensions::new(),
+        }
+    }
+
+    /// Unknown fields read from the file for this person, preserved on
+    /// save. Empty for people created in this build.
+    pub fn extensions(&self) -> &Extensions {
+        &self.extensions
+    }
+
     /// One-line life span such as "1850 – 1910", or empty if unknown.
     pub fn lifespan(&self) -> String {
         let b = self.data.birth.trim();
@@ -248,6 +273,19 @@ pub struct TreeDocument {
     /// Keeping the details in the partner map means removing a partnership
     /// (unlinking or deleting a person) removes its details too.
     partners: BTreeMap<(PersonId, PersonId), MarriageData>,
+    /// Unknown fields read from the file, preserved on save.
+    extensions: DocumentExtensions,
+}
+
+/// Unknown fields kept for the document itself and for its links. Link
+/// entries exist only for current links: removing a link drops them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DocumentExtensions {
+    pub(crate) document: Extensions,
+    /// Keyed by (parent, child).
+    pub(crate) parent_links: BTreeMap<(PersonId, PersonId), Extensions>,
+    /// Keyed by the normalised partner pair (lower id first).
+    pub(crate) partner_links: BTreeMap<(PersonId, PersonId), Extensions>,
 }
 
 fn partner_key(a: PersonId, b: PersonId) -> (PersonId, PersonId) {
@@ -557,7 +595,7 @@ impl TreeDocument {
     /// Adds an unconnected person. Fails only if the id space is exhausted.
     pub fn add_person(&mut self, data: PersonData) -> Result<PersonId, TreeError> {
         let id = self.alloc_id()?;
-        self.people.insert(id, Person { id, data });
+        self.people.insert(id, Person::new(id, data));
         Ok(id)
     }
 
@@ -740,13 +778,16 @@ impl TreeDocument {
 
     /// Removes the link between `parent` and `child`. Returns whether it existed.
     pub fn unlink_parent(&mut self, parent: PersonId, child: PersonId) -> bool {
+        self.extensions.parent_links.remove(&(parent, child));
         self.parent_child.remove(&(parent, child))
     }
 
     /// Removes the partner link between `a` and `b`, and with it their
     /// marriage details. Returns whether it existed.
     pub fn unlink_partners(&mut self, a: PersonId, b: PersonId) -> bool {
-        self.partners.remove(&partner_key(a, b)).is_some()
+        let key = partner_key(a, b);
+        self.extensions.partner_links.remove(&key);
+        self.partners.remove(&key).is_some()
     }
 
     /// Deletes a person and every relationship that references them.
@@ -757,6 +798,9 @@ impl TreeDocument {
             .ok_or(TreeError::UnknownPerson(id))?;
         self.parent_child.retain(|&(p, c)| p != id && c != id);
         self.partners.retain(|&(a, b), _| a != id && b != id);
+        let ext = &mut self.extensions;
+        ext.parent_links.retain(|&(p, c), _| p != id && c != id);
+        ext.partner_links.retain(|&(a, b), _| a != id && b != id);
         Ok(person)
     }
 
@@ -783,7 +827,52 @@ impl TreeDocument {
                 .filter(|((a, b), _)| keep.contains(a) && keep.contains(b))
                 .map(|(k, m)| (*k, m.clone()))
                 .collect(),
+            extensions: DocumentExtensions {
+                document: self.extensions.document.clone(),
+                parent_links: self
+                    .extensions
+                    .parent_links
+                    .iter()
+                    .filter(|((p, c), _)| keep.contains(p) && keep.contains(c))
+                    .map(|(k, e)| (*k, e.clone()))
+                    .collect(),
+                partner_links: self
+                    .extensions
+                    .partner_links
+                    .iter()
+                    .filter(|((a, b), _)| keep.contains(a) && keep.contains(b))
+                    .map(|(k, e)| (*k, e.clone()))
+                    .collect(),
+            },
         }
+    }
+
+    // ----- unknown fields (forward compatibility) ----------------------
+
+    /// Unknown top-level fields read from the file, preserved on save.
+    pub fn extensions(&self) -> &Extensions {
+        &self.extensions.document
+    }
+
+    /// Unknown fields of the `parent` → `child` link, if any were read.
+    pub fn parent_link_extensions(&self, parent: PersonId, child: PersonId) -> Option<&Extensions> {
+        self.extensions.parent_links.get(&(parent, child))
+    }
+
+    /// Unknown fields of the partner link between `a` and `b` (either
+    /// order), if any were read.
+    pub fn partner_link_extensions(&self, a: PersonId, b: PersonId) -> Option<&Extensions> {
+        self.extensions.partner_links.get(&partner_key(a, b))
+    }
+
+    /// Attaches unknown fields read from a file. Entries for links that do
+    /// not exist, and empty entries, are dropped.
+    pub(crate) fn set_extensions(&mut self, mut ext: DocumentExtensions) {
+        ext.parent_links
+            .retain(|k, e| !e.is_empty() && self.parent_child.contains(k));
+        ext.partner_links
+            .retain(|k, e| !e.is_empty() && self.partners.contains_key(k));
+        self.extensions = ext;
     }
 
     // ----- raw access for persistence ----------------------------------
@@ -1116,10 +1205,7 @@ mod tests {
 
     #[test]
     fn from_parts_keeps_marriage_details() {
-        let p = |id: u64| Person {
-            id: PersonId(id),
-            data: named("x"),
-        };
+        let p = |id: u64| Person::new(PersonId(id), named("x"));
         let doc = TreeDocument::from_parts(
             2,
             vec![p(1), p(2)],
@@ -1215,10 +1301,7 @@ mod tests {
 
     #[test]
     fn from_parts_validates() {
-        let p = |id: u64| Person {
-            id: PersonId(id),
-            data: named("x"),
-        };
+        let p = |id: u64| Person::new(PersonId(id), named("x"));
         assert!(TreeDocument::from_parts(0, vec![p(1), p(1)], vec![], vec![]).is_err());
         assert!(TreeDocument::from_parts(
             0,
@@ -1390,10 +1473,7 @@ mod tests {
         let json = serde_json::to_string(&full).unwrap();
         let back: PersonData = serde_json::from_str(&json).unwrap();
         assert_eq!(back, full);
-        let p = Person {
-            id: PersonId(1),
-            data: full,
-        };
+        let p = Person::new(PersonId(1), full);
         assert_eq!(p.house(), Some("Y"));
         assert_eq!(p.title(), Some("Duke"));
     }

@@ -37,8 +37,10 @@ pub use duplicates::{
     DuplicateCandidate, DuplicateScan, ScanOptions, DEFAULT_CANDIDATE_LIMIT,
 };
 pub use file::{
-    backup_path, load, load_backup, load_or_recover, recover_from_backup, save, write_atomic,
-    BackupRecovery, FileError, LoadOutcome, BACKUP_SUFFIX, FILE_EXTENSION,
+    backup_path, from_json_with_report, load, load_backup, load_or_recover, load_with_report,
+    migrate_file, pre_migration_backup_path, recover_from_backup, save, save_with_report,
+    write_atomic, BackupRecovery, FileError, LoadOutcome, MigrationReport, MigrationStep,
+    SaveReport, BACKUP_SUFFIX, FILE_EXTENSION, FORMAT_VERSION, MIN_SUPPORTED_VERSION,
 };
 pub use focus::{prune_collapsed, BranchFocus, TreeView};
 pub use gedcom::{
@@ -49,8 +51,8 @@ pub use gedcom::{
 pub use history::{resolve_selection, History, Restored, DEFAULT_HISTORY_CAPACITY};
 pub use layout::{Junction, LayoutConfig, NodeLayout, Rect, TreeLayout, TreeLayoutEngine};
 pub use model::{
-    house_color_index, normalize_house, MarriageData, Person, PersonData, PersonId, TreeDocument,
-    TreeError, HOUSE_PALETTE_LEN, MAX_PARENTS,
+    house_color_index, normalize_house, Extensions, MarriageData, Person, PersonData, PersonId,
+    TreeDocument, TreeError, HOUSE_PALETTE_LEN, MAX_PARENTS,
 };
 pub use names::{complete_gedcom_parts, parse_name, NamePart, NameParts};
 pub use places::{gazetteer, normalize_place, suggest_places, PlaceSource, PlaceSuggestion};

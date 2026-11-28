@@ -340,10 +340,24 @@ struct RibbonLayout {
     body: Option<Rect>,
     groups: Vec<(&'static str, Rect)>,
     items: Vec<(String, Rect)>,
+    body_scroll: Option<RibbonScroll>,
+    /// Search match navigation: next, then previous.
+    search_nav: Vec<Rect>,
+}
+
+/// The ribbon body's horizontal scroll area in the last frame, for tests.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct RibbonScroll {
+    viewport: Rect,
+    content_width: f32,
+    offset: f32,
 }
 
 /// Width of the ribbon search field: wide enough for its hint text.
 const SEARCH_WIDTH: f32 = 240.0;
+/// Narrowest the search field gets when the tab bar runs out of room.
+const SEARCH_MIN_WIDTH: f32 = 96.0;
 const SEARCH_HINT: &str = "Search people… (Ctrl/Cmd+F)";
 
 /// Cache key for link candidates: (revision, selected, kind, query).
@@ -1895,8 +1909,20 @@ impl LineageApp {
                     bottom: 3,
                 })
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    self.ribbon_body(ui, pal);
+                    // One clean row at normal widths; scrolls sideways when
+                    // the window is too narrow for every group.
+                    let _scroll = egui::ScrollArea::horizontal()
+                        .id_salt("ribbon_body_scroll")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| self.ribbon_body(ui, pal));
+                    #[cfg(test)]
+                    {
+                        self.ribbon_layout.body_scroll = Some(RibbonScroll {
+                            viewport: _scroll.inner_rect,
+                            content_width: _scroll.content_size.x,
+                            offset: _scroll.state.clamped_offset().x,
+                        });
+                    }
                 })
                 .response
                 .rect;
@@ -1992,24 +2018,30 @@ impl LineageApp {
             if n == 0 {
                 ui.label("No matches");
             } else {
-                if ui.small_button("▶").on_hover_text("Next match").clicked() {
+                let next = ui.small_button("▶").on_hover_text("Next match");
+                let prev = ui.small_button("◀").on_hover_text("Previous match");
+                if next.clicked() {
                     self.goto_result(1);
                 }
-                if ui
-                    .small_button("◀")
-                    .on_hover_text("Previous match")
-                    .clicked()
-                {
+                if prev.clicked() {
                     self.goto_result(-1);
+                }
+                #[cfg(test)]
+                {
+                    self.ribbon_layout.search_nav = vec![next.rect, prev.rect];
                 }
                 ui.label(format!("{} of {n}", self.search_index + 1));
             }
         }
+        // Full width normally; at narrow windows it gives way so the tabs,
+        // match navigation and collapse button all stay on screen.
+        let frame_pad = 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
+        let width = (ui.available_width() - frame_pad).clamp(SEARCH_MIN_WIDTH, SEARCH_WIDTH);
         let resp = ui.add(
             egui::TextEdit::singleline(&mut self.search)
                 .id(search_id())
                 .hint_text(SEARCH_HINT)
-                .desired_width(SEARCH_WIDTH),
+                .desired_width(width),
         );
         #[cfg(test)]
         {
@@ -7664,5 +7696,197 @@ mod tests {
             );
             assert!(app.ribbon_layout.body.is_some(), "{name}: ribbon drawn");
         }
+    }
+
+    // ----- ribbon at the minimum window width -------------------------------
+
+    /// The window's minimum inner size (see `main.rs`).
+    const NARROW: egui::Vec2 = vec2(640.0, 400.0);
+
+    /// One frame at [`NARROW`], with time moving on so that smoothed
+    /// wheel scrolling settles.
+    fn narrow_frame(app: &mut LineageApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, NARROW)),
+            time: Some(ctx.input(|i| i.time) + 0.05),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame_ui(ui));
+        out.textures_delta.clear();
+    }
+
+    fn narrow_click(app: &mut LineageApp, ctx: &egui::Context, at: Pos2) {
+        narrow_frame(app, ctx, vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            narrow_frame(
+                app,
+                ctx,
+                vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        narrow_frame(app, ctx, vec![egui::Event::PointerGone]);
+    }
+
+    /// Scrolls the ribbon body sideways with the mouse wheel / trackpad
+    /// until `label` is fully inside its visible part; returns its rect.
+    fn scroll_ribbon_to(app: &mut LineageApp, ctx: &egui::Context, label: &str) -> Rect {
+        for _ in 0..200 {
+            let view = app
+                .ribbon_layout
+                .body_scroll
+                .expect("body scrolls")
+                .viewport;
+            let r = item_rect(app, label).unwrap_or_else(|| panic!("{label} drawn"));
+            // Half a point of slack for egui's pixel rounding of widget rects.
+            if view.expand(0.5).contains_rect(r) {
+                return r;
+            }
+            let dx = if r.right() > view.right() {
+                -20.0
+            } else {
+                20.0
+            };
+            let at = view.center();
+            narrow_frame(
+                app,
+                ctx,
+                vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(dx, 0.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        panic!("could not scroll {label} into view");
+    }
+
+    #[test]
+    fn ribbon_body_does_not_scroll_at_normal_width() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        let scroll = app.ribbon_layout.body_scroll.unwrap();
+        assert!(
+            scroll.content_width <= scroll.viewport.width(),
+            "Home fits in one clean row at 1200px"
+        );
+        assert_eq!(scroll.offset, 0.0);
+        for (label, r) in &app.ribbon_layout.items {
+            assert!(scroll.viewport.contains_rect(*r), "{label} visible");
+        }
+        let field = app.ribbon_layout.search.unwrap();
+        assert!(field.width() >= SEARCH_WIDTH, "full-width search normally");
+    }
+
+    #[test]
+    fn every_home_command_is_reachable_at_the_minimum_width() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        narrow_frame(&mut app, &ctx, vec![]);
+        narrow_frame(&mut app, &ctx, vec![]);
+        let scroll = app.ribbon_layout.body_scroll.unwrap();
+        let window = Rect::from_min_size(Pos2::ZERO, NARROW);
+        assert!(window.contains_rect(scroll.viewport), "body inside window");
+        assert!(
+            scroll.content_width > scroll.viewport.width(),
+            "Home overflows 640px, so the body scrolls"
+        );
+        let labels: Vec<String> = HOME_GROUPS
+            .iter()
+            .flat_map(|g| g.items.iter())
+            .map(|&i| ribbon_item_label(i, app.theme, app.camera.zoom))
+            .collect();
+        for label in labels.iter().rev().chain(labels.iter()) {
+            let r = scroll_ribbon_to(&mut app, &ctx, label);
+            assert!(
+                window.contains_rect(r),
+                "{label} reachable in the 640px window"
+            );
+        }
+        // The last command really works once scrolled to.
+        let zoom = app.camera.zoom;
+        let plus = scroll_ribbon_to(&mut app, &ctx, "+");
+        narrow_click(&mut app, &ctx, plus.center());
+        assert!(
+            (app.camera.zoom - zoom * KEY_ZOOM_STEP).abs() < 1e-3,
+            "+ clicked after scrolling"
+        );
+        // Group labels scroll with their groups and stay in order.
+        assert_eq!(group_labels(&app), ["File", "Edit", "Navigate"]);
+    }
+
+    #[test]
+    fn tab_bar_fits_the_minimum_width_with_search_results() {
+        let mut d = TreeDocument::new();
+        for i in 0..120 {
+            d.add_person(PersonData::named(format!("Smith {i}")))
+                .unwrap();
+        }
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        let ctx = egui::Context::default();
+        let window = Rect::from_min_size(Pos2::ZERO, NARROW);
+        for collapsed in [false, true] {
+            app.ribbon.collapsed = collapsed;
+            app.search = "smith".into();
+            app.refresh_search();
+            app.search_index = 98; // "99 of 120": the widest count label
+            for _ in 0..2 {
+                narrow_frame(&mut app, &ctx, vec![]);
+            }
+            let field = app.ribbon_layout.search.unwrap();
+            let collapse = app.ribbon_layout.collapse.unwrap();
+            let last_tab = tab_rect(&app, RibbonTab::View);
+            assert!(window.contains_rect(field), "search inside 640px");
+            assert!(window.contains_rect(collapse), "chevron inside 640px");
+            assert!(field.width() >= SEARCH_MIN_WIDTH, "search stays usable");
+            assert!(field.left() > last_tab.right(), "search clears the tabs");
+            assert!(field.right() < collapse.left(), "search left of chevron");
+            assert_eq!(app.search_results.len(), 120);
+
+            // Match navigation buttons are on screen and work.
+            let before = app.search_index;
+            let nav = ribbon_nav_rects(&app);
+            assert_eq!(nav.len(), 2, "prev / next drawn");
+            for r in &nav {
+                assert!(window.contains_rect(*r), "nav inside 640px");
+                assert!(r.left() >= field.right(), "nav right of search");
+                assert!(r.right() <= collapse.left(), "nav left of chevron");
+            }
+            let next = nav[0];
+            narrow_click(&mut app, &ctx, next.center());
+            assert_eq!(app.search_index, before + 1, "next match");
+            let collapse = app.ribbon_layout.collapse.unwrap();
+            narrow_click(&mut app, &ctx, collapse.center());
+            assert_eq!(app.ribbon.collapsed, !collapsed, "chevron still clicks");
+        }
+        // With no query the hint shows and the field is back to full size.
+        app.search.clear();
+        app.refresh_search();
+        for _ in 0..2 {
+            narrow_frame(&mut app, &ctx, vec![]);
+        }
+        let field = app.ribbon_layout.search.unwrap();
+        assert!(field.width() >= SEARCH_WIDTH, "hint fits at 640px");
+        assert!(window.contains_rect(field));
+    }
+
+    fn ribbon_nav_rects(app: &LineageApp) -> Vec<Rect> {
+        app.ribbon_layout.search_nav.clone()
     }
 }

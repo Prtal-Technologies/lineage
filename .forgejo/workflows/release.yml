@@ -129,15 +129,19 @@ jobs:
         run: |
           set -euo pipefail
           # Self-hosted runners keep $HOME between jobs, so a target directory there
-          # lets incremental builds reuse compiled dependencies. Cargo's lock on the
-          # directory serialises concurrent jobs on the same host.
-          if [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ -w "$HOME" ]; then
-            CACHE_TARGET="$HOME/.cache/lineage-ci-target"
-            mkdir -p "$CACHE_TARGET"
+          # lets incremental builds reuse compiled dependencies. The build step
+          # locks it so concurrent release jobs cannot clobber each other's binaries.
+          # Every failure (unset/unwritable HOME, mkdir or write-probe failure) falls
+          # back to the workspace target directory instead of failing under set -e.
+          CACHE_TARGET="${HOME:-}/.cache/lineage-ci-target"
+          if [ -n "${HOME:-}" ] && [ -d "$HOME" ] \
+            && mkdir -p "$CACHE_TARGET" 2>/dev/null \
+            && PROBE="$(mktemp "$CACHE_TARGET/.write-probe.XXXXXX" 2>/dev/null)" \
+            && rm -f "$PROBE"; then
             echo "CARGO_TARGET_DIR=$CACHE_TARGET" >> "$GITHUB_ENV"
             echo "Using CARGO_TARGET_DIR=$CACHE_TARGET"
           else
-            echo "HOME is not writable; using the workspace target directory."
+            echo "$CACHE_TARGET is not writable; using the workspace target directory."
           fi
 
       - name: Build release binaries
@@ -147,11 +151,36 @@ jobs:
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
         run: |
           set -euo pipefail
+          # The target directory may be shared with other jobs on this host. Hold an
+          # exclusive lock across build + copy, and copy each binary into this job's
+          # private .release-bin/ before the lock is released, so a concurrent job
+          # cannot replace it before packaging. python3 fcntl.flock is used because
+          # flock(1) is not available on macOS; the kernel drops the lock if the job dies.
+          TARGET_ROOT="${CARGO_TARGET_DIR:-target}"
+          STAGE_BIN="$PWD/.release-bin"
+          rm -rf "$STAGE_BIN"
+          mkdir -p "$TARGET_ROOT" "$STAGE_BIN"
+          export TARGETS TARGET_ROOT STAGE_BIN
+          python3 -c '
+          import fcntl, os, subprocess, sys
+          lock = sys.argv[1]
+          fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+          print(f"Waiting for build lock {lock}", flush=True)
+          fcntl.flock(fd, fcntl.LOCK_EX)
+          print("Build lock acquired", flush=True)
+          sys.exit(subprocess.call(sys.argv[2:]))
+          ' "$TARGET_ROOT/.lineage-release-build.lock" bash -c '
+          set -euo pipefail
           for TARGET in $TARGETS; do
+            case "$TARGET" in *-windows-*) BIN=lineage.exe ;; *) BIN=lineage ;; esac
             echo "::group::cargo build --target $TARGET"
             cargo build --locked --release -p lineage-app --target "$TARGET"
             echo "::endgroup::"
+            mkdir -p "$STAGE_BIN/$TARGET"
+            cp "$TARGET_ROOT/$TARGET/release/$BIN" "$STAGE_BIN/$TARGET/$BIN"
+            echo "Copied $TARGET/$BIN into $STAGE_BIN"
           done
+          '
 
       - name: Package binaries
         if: steps.support.outputs.built == 'true'
@@ -162,7 +191,6 @@ jobs:
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then VERSION="$GITHUB_REF_NAME"; else VERSION="$GITHUB_SHA"; fi
           # Sanitize the ref name so tags such as "release/v1" cannot create path separators.
           SAFE_VERSION="$(printf '%s' "$VERSION" | tr -c 'A-Za-z0-9._-' '-')"
-          TARGET_ROOT="${CARGO_TARGET_DIR:-target}"
           rm -rf dist
           mkdir -p dist
           for TARGET in $TARGETS; do
@@ -175,7 +203,8 @@ jobs:
               *) echo "::error::No packaging rule for $TARGET" >&2; exit 1 ;;
             esac
             ARCHIVE="lineage-${SAFE_VERSION}-${NAME}.${ARCHIVE_KIND}"
-            SRC_DIR="${TARGET_ROOT}/${TARGET}/release"
+            # Package from the job-private copy made under the build lock.
+            SRC_DIR=".release-bin/${TARGET}"
             if [ "$ARCHIVE_KIND" = "zip" ]; then
               python3 -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED); z.write(sys.argv[2], sys.argv[3]); z.close()' \
                 "dist/$ARCHIVE" "$SRC_DIR/$BIN" "$BIN"

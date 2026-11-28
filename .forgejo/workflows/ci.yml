@@ -76,13 +76,17 @@ jobs:
           # Self-hosted runners keep $HOME between jobs, so a target directory there
           # lets incremental builds reuse compiled dependencies. Cargo's lock on the
           # directory serialises concurrent jobs on the same host.
-          if [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ -w "$HOME" ]; then
-            CACHE_TARGET="$HOME/.cache/lineage-ci-target"
-            mkdir -p "$CACHE_TARGET"
+          # Every failure (unset/unwritable HOME, mkdir or write-probe failure) falls
+          # back to the workspace target directory instead of failing under set -e.
+          CACHE_TARGET="${HOME:-}/.cache/lineage-ci-target"
+          if [ -n "${HOME:-}" ] && [ -d "$HOME" ] \
+            && mkdir -p "$CACHE_TARGET" 2>/dev/null \
+            && PROBE="$(mktemp "$CACHE_TARGET/.write-probe.XXXXXX" 2>/dev/null)" \
+            && rm -f "$PROBE"; then
             echo "CARGO_TARGET_DIR=$CACHE_TARGET" >> "$GITHUB_ENV"
             echo "Using CARGO_TARGET_DIR=$CACHE_TARGET"
           else
-            echo "HOME is not writable; using the workspace target directory."
+            echo "$CACHE_TARGET is not writable; using the workspace target directory."
           fi
 
       - name: Test

@@ -30,13 +30,15 @@ pub enum MenuAction {
     ToggleAutoFormatPlaces,
     /// Open the Modules… dialog of optional features.
     Modules,
+    /// Open the Data Packs… dialog of installed declarative data packs.
+    DataPacks,
 }
 
 // Only the native macOS menu (and tests) read the menu metadata; elsewhere
 // the toolbar calls the same actions directly.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl MenuAction {
-    pub const ALL: [MenuAction; 22] = [
+    pub const ALL: [MenuAction; 23] = [
         MenuAction::About,
         MenuAction::Quit,
         MenuAction::New,
@@ -59,6 +61,7 @@ impl MenuAction {
         MenuAction::ToggleTheme,
         MenuAction::ToggleAutoFormatPlaces,
         MenuAction::Modules,
+        MenuAction::DataPacks,
     ];
 
     /// Stable menu item id.
@@ -86,6 +89,7 @@ impl MenuAction {
             MenuAction::ToggleTheme => "view.toggle_theme",
             MenuAction::ToggleAutoFormatPlaces => "view.auto_format_places",
             MenuAction::Modules => "view.modules",
+            MenuAction::DataPacks => "view.data_packs",
         }
     }
 
@@ -118,6 +122,7 @@ impl MenuAction {
             MenuAction::ToggleTheme => "Toggle Light/Dark Theme",
             MenuAction::ToggleAutoFormatPlaces => "Auto-format Places and Dates",
             MenuAction::Modules => "Modules…",
+            MenuAction::DataPacks => "Data Packs…",
         }
     }
 
@@ -184,6 +189,7 @@ impl MenuAction {
                     Some(A::ToggleAutoFormatPlaces),
                     None,
                     Some(A::Modules),
+                    Some(A::DataPacks),
                 ],
             ),
         ]
@@ -440,6 +446,7 @@ mod tests {
                 Some(MenuAction::ToggleAutoFormatPlaces),
                 None,
                 Some(MenuAction::Modules),
+                Some(MenuAction::DataPacks),
             ]
         );
     }
@@ -451,6 +458,23 @@ mod tests {
         assert_eq!(MenuAction::from_id("view.modules"), Some(a));
         assert_eq!(a.title(), "Modules…");
         assert_eq!(a.accelerator(), None);
+    }
+
+    #[test]
+    fn data_packs_is_in_the_view_menu_after_modules() {
+        let a = MenuAction::DataPacks;
+        assert!(MenuAction::ALL.contains(&a));
+        assert_eq!(MenuAction::from_id("view.data_packs"), Some(a));
+        assert_eq!(a.title(), "Data Packs…");
+        assert_eq!(a.accelerator(), None);
+        let (_, view) = MenuAction::layout()
+            .into_iter()
+            .find(|(t, _)| *t == "View")
+            .unwrap();
+        assert_eq!(
+            &view[view.len() - 2..],
+            &[Some(MenuAction::Modules), Some(a)]
+        );
     }
 
     #[cfg(target_os = "macos")]

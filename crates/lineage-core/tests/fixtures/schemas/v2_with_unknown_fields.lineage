@@ -1,0 +1,69 @@
+{
+  "format": "lineage",
+  "version": 2,
+  "next_id": 3,
+  "people": [
+    {
+      "id": 1,
+      "name": "Ada Lovelace",
+      "birth": "1815",
+      "death": "1852",
+      "notes": "",
+      "dna": {
+        "haplogroup": "H",
+        "kit": "X-1"
+      },
+      "media": [
+        "portrait.jpg"
+      ]
+    },
+    {
+      "id": 2,
+      "name": "William King",
+      "birth": "1805",
+      "death": "1893",
+      "notes": ""
+    },
+    {
+      "id": 3,
+      "name": "Byron King",
+      "birth": "1836",
+      "death": "1862",
+      "notes": ""
+    }
+  ],
+  "parent_child": [
+    {
+      "parent": 1,
+      "child": 3,
+      "certainty": 0.95,
+      "kind": "birth"
+    },
+    {
+      "parent": 2,
+      "child": 3
+    }
+  ],
+  "partners": [
+    {
+      "a": 1,
+      "b": 2,
+      "marriage_date": "8 JUL 1835",
+      "sources": [
+        "S1"
+      ]
+    }
+  ],
+  "research": {
+    "log": [
+      "checked parish register"
+    ],
+    "open": true
+  },
+  "sources": [
+    {
+      "id": "S1",
+      "title": "Ealing parish register"
+    }
+  ]
+}

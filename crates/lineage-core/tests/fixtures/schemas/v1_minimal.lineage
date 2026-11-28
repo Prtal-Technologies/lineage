@@ -1,0 +1,16 @@
+{
+  "format": "lineage",
+  "version": 1,
+  "next_id": 1,
+  "people": [
+    {
+      "id": 1,
+      "name": "Solo Ancestor",
+      "birth": "1820",
+      "death": "",
+      "notes": ""
+    }
+  ],
+  "parent_child": [],
+  "partners": []
+}

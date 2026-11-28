@@ -322,16 +322,16 @@ mod tests {
     }
 
     fn royal(title: &str, house: &str, ruler: bool) -> Person {
-        Person {
-            id: crate::PersonId(1),
-            data: crate::PersonData {
+        Person::new(
+            crate::PersonId(1),
+            crate::PersonData {
                 name: "W".repeat(40),
                 title: title.into(),
                 house: house.into(),
                 is_ruler: ruler,
                 ..crate::PersonData::default()
             },
-        }
+        )
     }
 
     #[test]

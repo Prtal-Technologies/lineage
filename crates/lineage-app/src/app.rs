@@ -429,6 +429,46 @@ struct RibbonLayout {
     house_menu: Vec<(String, Rect)>,
 }
 
+/// Where the status bar drew its parts in the last frame, for tests.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy)]
+struct StatusLayout {
+    status: Option<Rect>,
+    warnings: Option<Rect>,
+    hint: Option<Rect>,
+}
+
+/// The status bar's keyboard and mouse hint: the full text, then a shorter
+/// one for narrow windows. Neither is shown when it would leave the status
+/// message less than [`STATUS_MIN_WIDTH`].
+const STATUS_HINTS: [&str; 2] = [
+    "Drag to pan · Ctrl/Cmd+scroll to zoom · click canvas, then \
+     Tab/arrows to move, +/−/0 to zoom, Delete to remove",
+    "Ctrl/Cmd+scroll to zoom · Tab/arrows to move",
+];
+
+/// Width the status message keeps before the hint gives way.
+const STATUS_MIN_WIDTH: f32 = 280.0;
+
+/// Picks the longest hint that leaves the status message at least
+/// [`STATUS_MIN_WIDTH`] of `available` (after the warnings button), and
+/// the width left for the message. `hint_width` measures a hint's text.
+fn status_bar_split(
+    available: f32,
+    warnings_width: f32,
+    spacing: f32,
+    hint_width: impl Fn(&str) -> f32,
+) -> (Option<&'static str>, f32) {
+    let rest = (available - warnings_width).max(0.0);
+    for hint in STATUS_HINTS {
+        let left = rest - hint_width(hint) - spacing;
+        if left >= STATUS_MIN_WIDTH {
+            return (Some(hint), left);
+        }
+    }
+    (None, rest)
+}
+
 /// The ribbon body's horizontal scroll area in the last frame, for tests.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy)]
@@ -573,6 +613,8 @@ pub struct LineageApp {
     ribbon: Ribbon,
     #[cfg(test)]
     ribbon_layout: RibbonLayout,
+    #[cfg(test)]
+    status_layout: StatusLayout,
     /// Branch of the tree the canvas shows. A view setting: never part of
     /// the document or its undo history.
     focus: BranchFocus,
@@ -663,6 +705,8 @@ impl LineageApp {
             ribbon: Ribbon::default(),
             #[cfg(test)]
             ribbon_layout: RibbonLayout::default(),
+            #[cfg(test)]
+            status_layout: StatusLayout::default(),
             focus: BranchFocus::All,
             collapsed: BTreeSet::new(),
             view: TreeView::default(),
@@ -752,11 +796,33 @@ impl LineageApp {
     }
 
     fn open_path(&mut self, path: &Path) {
-        match lineage_core::load(path) {
-            Ok(doc) => {
+        match lineage_core::load_with_report(path) {
+            Ok((doc, report)) => {
                 let n = doc.len();
                 self.replace_document(doc, Some(path.to_path_buf()));
                 self.status = format!("Opened {} ({n} people)", display_file(path));
+                if report.migrated() {
+                    // The file is only upgraded on disk when it is saved,
+                    // and the original is kept beside it then: in the
+                    // versioned copy, unless an earlier one already exists
+                    // (never replaced), in which case only `.bak` holds it.
+                    let versioned =
+                        lineage_core::pre_migration_backup_path(path, report.source_version);
+                    let kept = if versioned.exists() {
+                        format!(
+                            "{} (the existing {} is left unchanged)",
+                            display_file(&lineage_core::backup_path(path)),
+                            display_file(&versioned)
+                        )
+                    } else {
+                        display_file(&versioned)
+                    };
+                    self.status.push_str(&format!(
+                        ". Older file format (version {}): saving upgrades it to version {} \
+                         and keeps the original as {kept}",
+                        report.source_version, report.target_version,
+                    ));
+                }
             }
             Err(e) => match lineage_core::recover_from_backup(path, &e) {
                 // A damaged file with a good backup: ask before opening it.
@@ -1021,11 +1087,34 @@ impl LineageApp {
         // show and later keystrokes start a new step that marks the
         // document modified again.
         self.end_text_edit_on_blur();
-        match lineage_core::save(&self.doc, path) {
-            Ok(()) => {
+        match lineage_core::save_with_report(&self.doc, path) {
+            Ok(report) => {
                 self.path = Some(path.to_path_buf());
                 self.history.mark_saved();
                 self.status = format!("Saved {}", display_file(path));
+                if let Some(from) = report.upgraded_from {
+                    // Name the file that really holds the overwritten
+                    // original: the versioned copy only if this save wrote
+                    // it; an older one is never replaced, so then only the
+                    // ordinary backup has it.
+                    let kept = match (&report.pre_migration_backup, &report.backup) {
+                        (Some(versioned), _) if report.pre_migration_backup_created => {
+                            display_file(versioned)
+                        }
+                        (Some(versioned), Some(bak)) => format!(
+                            "{} (the existing {} was left unchanged)",
+                            display_file(bak),
+                            display_file(versioned)
+                        ),
+                        (_, Some(bak)) => display_file(bak),
+                        (_, None) => display_file(&lineage_core::backup_path(path)),
+                    };
+                    self.status.push_str(&format!(
+                        ", upgraded from file format version {from} to {}; the original is \
+                         kept as {kept}",
+                        lineage_core::FORMAT_VERSION,
+                    ));
+                }
                 true
             }
             Err(e) => {
@@ -4411,6 +4500,90 @@ impl eframe::App for LineageApp {
 
 impl LineageApp {
     /// One UI frame (separate from [`eframe::App::ui`] so tests can drive it).
+    /// The bottom bar: the status message, the warnings button if any, and
+    /// the shortcut hint on the right. The hint and button get their room
+    /// first, and the message is cut to what is left (full text on hover),
+    /// so the parts never overlap; on a narrow window the hint shortens or
+    /// goes away so the message stays readable.
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let spacing = ui.spacing().item_spacing.x;
+            let text_width = |ui: &egui::Ui, text: &str, style: egui::TextStyle| {
+                egui::WidgetText::from(text)
+                    .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, style)
+                    .size()
+                    .x
+            };
+            let warnings = self.has_warnings().then(|| {
+                if self.import_warnings.is_empty() {
+                    format!("⚠ {} export note(s)…", self.export_notes.len())
+                } else {
+                    format!("⚠ {} import warning(s)…", self.import_warnings.len())
+                }
+            });
+            let warnings_width = warnings.as_deref().map_or(0.0, |label| {
+                text_width(ui, label, egui::TextStyle::Button)
+                    + 2.0 * ui.spacing().button_padding.x
+                    + spacing
+            });
+            let (hint, status_width) =
+                status_bar_split(ui.available_width(), warnings_width, spacing, |hint| {
+                    text_width(ui, hint, egui::TextStyle::Body)
+                });
+
+            let height = ui.spacing().interact_size.y;
+            let status = ui
+                .allocate_ui_with_layout(
+                    vec2(status_width, height),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_max_width(status_width);
+                        ui.add(
+                            egui::Label::new(&self.status)
+                                .truncate()
+                                .show_tooltip_when_elided(false),
+                        )
+                        .on_hover_text(&self.status)
+                    },
+                )
+                .inner;
+            #[cfg(test)]
+            {
+                self.status_layout = StatusLayout {
+                    status: Some(status.rect),
+                    ..StatusLayout::default()
+                };
+            }
+            #[cfg(not(test))]
+            let _ = status;
+
+            if let Some(label) = warnings {
+                let button = ui
+                    .button(egui::RichText::new(label).color(self.palette().warning))
+                    .on_hover_text("Show the full, copyable list");
+                #[cfg(test)]
+                {
+                    self.status_layout.warnings = Some(button.rect);
+                }
+                if button.clicked() {
+                    self.show_warnings = true;
+                }
+            }
+            if let Some(hint) = hint {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let hint =
+                        ui.add(egui::Label::new(egui::RichText::new(hint).weak()).truncate());
+                    #[cfg(test)]
+                    {
+                        self.status_layout.hint = Some(hint.rect);
+                    }
+                    #[cfg(not(test))]
+                    let _ = hint;
+                });
+            }
+        });
+    }
+
     fn frame_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if self.theme_applied != Some(self.theme) {
@@ -4434,31 +4607,7 @@ impl LineageApp {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 self.ribbon(ui);
             });
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(&self.status);
-                if self.has_warnings() {
-                    let label = if self.import_warnings.is_empty() {
-                        format!("⚠ {} export note(s)…", self.export_notes.len())
-                    } else {
-                        format!("⚠ {} import warning(s)…", self.import_warnings.len())
-                    };
-                    if ui
-                        .button(egui::RichText::new(label).color(self.palette().warning))
-                        .on_hover_text("Show the full, copyable list")
-                        .clicked()
-                    {
-                        self.show_warnings = true;
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak(
-                        "Drag to pan · Ctrl/Cmd+scroll to zoom · click canvas, then \
-                         Tab/arrows to move, +/−/0 to zoom, Delete to remove",
-                    );
-                });
-            });
-        });
+        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         egui::Panel::right("inspector")
             .resizable(true)
             .default_size(300.0)
@@ -6997,6 +7146,91 @@ mod tests {
         assert_eq!(app.selected, sel);
     }
 
+    /// Runs frames of the whole window at `width` x 800 and returns where
+    /// the status bar drew its parts.
+    fn status_bar_at(app: &mut LineageApp, width: f32) -> StatusLayout {
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.frame_ui(ui));
+            out.textures_delta.clear();
+        }
+        app.status_layout
+    }
+
+    #[test]
+    fn long_status_never_overlaps_the_shortcut_hint() {
+        let notice = "Opened A. J. Taylor's Family Tree.lineage (42 people). Older file \
+                      format (version 1): saving upgrades it to version 2 and keeps the \
+                      original as A. J. Taylor's Family Tree.lineage.v1.bak";
+        for warnings in [false, true] {
+            let mut app = LineageApp::new(None);
+            app.status = notice.into();
+            if warnings {
+                app.import_warnings = vec!["Unknown tag _FOO".into(); 3];
+            }
+            for width in [1280.0, 800.0, 520.0, 320.0] {
+                let layout = status_bar_at(&mut app, width);
+                let what = format!("width {width}, warnings {warnings}");
+                let status = layout.status.expect("status drawn");
+                assert!(status.width() > 0.0, "{what}");
+                assert!(status.right() <= width, "{what}: {status:?}");
+                let mut right_of_status = status.right();
+                if warnings {
+                    let button = layout.warnings.expect("warnings button drawn");
+                    assert!(
+                        status.right() <= button.left(),
+                        "{what}: {status:?} {button:?}"
+                    );
+                    right_of_status = button.right();
+                } else {
+                    assert_eq!(layout.warnings, None, "{what}");
+                }
+                match layout.hint {
+                    Some(hint) => {
+                        assert!(
+                            right_of_status <= hint.left(),
+                            "{what}: status ends at {right_of_status}, hint {hint:?}"
+                        );
+                        assert!(hint.right() <= width, "{what}: {hint:?}");
+                        assert!(status.width() >= STATUS_MIN_WIDTH - 1.0, "{what}");
+                    }
+                    None => assert!(width < 800.0, "{what}: hint dropped too early"),
+                }
+                if width >= 1280.0 {
+                    assert!(layout.hint.is_some(), "{what}: hint shown at typical width");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn status_hint_shortens_then_hides_as_space_runs_out() {
+        let width = |hint: &str| hint.len() as f32 * 6.0;
+        let full = width(STATUS_HINTS[0]);
+        let short = width(STATUS_HINTS[1]);
+        let (hint, left) = status_bar_split(2000.0, 0.0, 8.0, width);
+        assert_eq!(hint, Some(STATUS_HINTS[0]));
+        assert_eq!(left, 2000.0 - full - 8.0);
+        let room = STATUS_MIN_WIDTH + short + 8.0;
+        assert_eq!(
+            status_bar_split(room, 0.0, 8.0, width).0,
+            Some(STATUS_HINTS[1])
+        );
+        assert_eq!(
+            status_bar_split(room + 50.0, 50.0, 8.0, width).0,
+            Some(STATUS_HINTS[1])
+        );
+        assert_eq!(
+            status_bar_split(room - 1.0, 0.0, 8.0, width),
+            (None, room - 1.0)
+        );
+        assert_eq!(status_bar_split(10.0, 40.0, 8.0, width), (None, 0.0));
+    }
+
     /// Runs one frame that dispatches `action` before the UI, as the native
     /// menu does.
     fn dispatch_frame(app: &mut LineageApp, ctx: &egui::Context, action: MenuAction) {
@@ -8198,6 +8432,109 @@ mod tests {
     }
 
     #[test]
+    fn opening_and_saving_a_v1_tree_upgrades_it_and_keeps_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.lineage");
+        let v1 = r#"{"format":"lineage","version":1,"people":[{"id":1,"name":"A"}]}"#;
+        std::fs::write(&path, v1).unwrap();
+        let mut app = LineageApp::new(None);
+        app.open_path(&path);
+        assert!(app.error.is_none());
+        assert!(app.confirm_recover.is_none());
+        assert_eq!(app.doc.len(), 1);
+        assert!(!app.is_modified(), "opening alone changes nothing");
+        assert!(app.status.starts_with("Opened old.lineage (1 people)"));
+        assert!(
+            app.status.contains("version 1") && app.status.contains("old.lineage.v1.bak"),
+            "{}",
+            app.status
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), v1);
+
+        assert!(app.save());
+        assert!(
+            app.status
+                .starts_with("Saved old.lineage, upgraded from file format version 1"),
+            "{}",
+            app.status
+        );
+        assert!(
+            app.status
+                .ends_with("the original is kept as old.lineage.v1.bak"),
+            "{}",
+            app.status
+        );
+        let original = lineage_core::pre_migration_backup_path(&path, 1);
+        assert_eq!(std::fs::read_to_string(original).unwrap(), v1);
+        let (_, report) = lineage_core::load_with_report(&path).unwrap();
+        assert!(!report.migrated());
+
+        // Reopening the upgraded file is an ordinary open.
+        app.open_path(&path);
+        assert_eq!(app.status, "Opened old.lineage (1 people)");
+        assert!(app.save());
+        assert_eq!(app.status, "Saved old.lineage");
+    }
+
+    #[test]
+    fn upgrade_messages_name_the_real_original_when_a_versioned_backup_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.lineage");
+        let v1 = r#"{"format":"lineage","version":1,"people":[{"id":1,"name":"A"}]}"#;
+        std::fs::write(&path, v1).unwrap();
+        let versioned = lineage_core::pre_migration_backup_path(&path, 1);
+        std::fs::write(&versioned, "an earlier original").unwrap();
+
+        let mut app = LineageApp::new(None);
+        app.open_path(&path);
+        assert!(
+            app.status.ends_with(
+                "keeps the original as old.lineage.bak \
+                 (the existing old.lineage.v1.bak is left unchanged)"
+            ),
+            "{}",
+            app.status
+        );
+
+        assert!(app.save());
+        assert_eq!(
+            app.status,
+            "Saved old.lineage, upgraded from file format version 1 to 2; the original is \
+             kept as old.lineage.bak (the existing old.lineage.v1.bak was left unchanged)"
+        );
+        // The message is true: .bak holds this file's original, .v1.bak is untouched.
+        let bak = lineage_core::backup_path(&path);
+        assert_eq!(std::fs::read_to_string(bak).unwrap(), v1);
+        assert_eq!(
+            std::fs::read_to_string(&versioned).unwrap(),
+            "an earlier original"
+        );
+    }
+
+    #[test]
+    fn a_newer_tree_is_refused_without_offering_an_older_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("future.lineage");
+        let future = r#"{"format":"lineage","version":99}"#;
+        std::fs::write(&path, future).unwrap();
+        lineage_core::save(&TreeDocument::new(), &lineage_core::backup_path(&path)).unwrap();
+        let (mut app, _) = app_with_person();
+        app.open_path(&path);
+        assert!(app.confirm_recover.is_none(), "no downgrade via the backup");
+        let msg = app.error.take().unwrap();
+        assert!(msg.contains("newer version of Lineage"), "{msg}");
+        assert!(msg.contains("Update Lineage"), "{msg}");
+
+        // Save As onto it is refused and leaves the file alone.
+        assert!(!app.save_to(&path));
+        let msg = app.error.take().unwrap();
+        assert!(msg.starts_with("Could not save"), "{msg}");
+        assert!(msg.contains("not downgraded"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
+        assert!(app.is_modified(), "the unsaved tree stays unsaved");
+    }
+
+    #[test]
     fn damaged_tree_without_backup_reports_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("broken.lineage");
@@ -8600,7 +8937,7 @@ mod tests {
             Some(release) => assert_eq!(lineage_core::APP_VERSION, release),
             None => {
                 assert_eq!(lineage_core::APP_VERSION, env!("CARGO_PKG_VERSION"));
-                assert_eq!(lineage_core::APP_VERSION, "0.4.0-alpha");
+                assert_eq!(lineage_core::APP_VERSION, "0.4.1-alpha");
             }
         }
         let mut app = LineageApp::new(None);
@@ -10526,7 +10863,7 @@ mod tests {
     fn view_settings_keep_legacy_files_byte_identical() {
         let old = r#"{
   "format": "lineage",
-  "version": 1,
+  "version": 2,
   "next_id": 1,
   "people": [
     {

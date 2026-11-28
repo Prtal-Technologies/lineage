@@ -348,11 +348,14 @@ impl ModuleRegistry {
         let mut pending: BTreeMap<&'static str, usize> = nodes
             .iter()
             .map(|d| {
+                // Distinct ids: a dependency listed twice is still one
+                // edge, released once when it is emitted below.
                 let deps = d
                     .dependencies
                     .iter()
                     .filter(|dep| set.enabled.contains(*dep))
-                    .count();
+                    .collect::<BTreeSet<_>>()
+                    .len();
                 (d.id, deps)
             })
             .collect();
@@ -599,6 +602,23 @@ mod tests {
         let set = r.resolve(["m", "x"]).set;
         let order: Vec<_> = r.initialization_order(&set).iter().map(|d| d.id).collect();
         assert_eq!(order, ["j", "k", "l", "m", "x"]);
+    }
+
+    #[test]
+    fn duplicate_dependency_ids_count_once() {
+        let mut r = ModuleRegistry::new();
+        r.register(module("a", &["z", "z"])).unwrap();
+        r.register(module("b", &["a", "z", "a"])).unwrap();
+        r.register(module("z", &[])).unwrap();
+        let set = r.resolve(["b"]).set;
+        assert_eq!(set.ids(), ["a", "b", "z"]);
+        let order: Vec<_> = r.initialization_order(&set).iter().map(|d| d.id).collect();
+        assert_eq!(order, ["z", "a", "b"], "no module silently omitted");
+        assert_eq!(r.dependency_closure("b").unwrap(), ["z", "a", "b"]);
+        assert_eq!(r.dependents("z"), ["a", "b"]);
+        let mut set = set;
+        assert_eq!(r.disable(&mut set, "z"), ["a", "b", "z"]);
+        assert!(set.is_empty());
     }
 
     #[test]

@@ -23,7 +23,7 @@
 //!   descendant, and every pair is reported once.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use crate::dates::normalize_date;
@@ -159,10 +159,28 @@ const CANCEL_CHECK_INTERVAL: u32 = 1024;
 /// limit however many pairs match, and each person's ancestors are looked
 /// up at most once.
 pub fn scan_duplicates_with(doc: &TreeDocument, options: &ScanOptions) -> Option<DuplicateScan> {
-    let people: Vec<Features> = doc.people().filter_map(Features::of).collect();
+    let cancelled = || {
+        options
+            .cancel
+            .is_some_and(|c| c.load(AtomicOrdering::Relaxed))
+    };
+    let mut people: Vec<Features> = Vec::new();
+    for (n, p) in doc.people().enumerate() {
+        if n % 256 == 0 && cancelled() {
+            return None;
+        }
+        people.extend(Features::of(p));
+    }
+
+    // Same-initial blocks, and an index of long first given names by
+    // deletion form, split by initial.
     let mut by_initial: BTreeMap<char, Vec<usize>> = BTreeMap::new();
-    let mut by_deletion: BTreeMap<String, BTreeMap<char, Vec<usize>>> = BTreeMap::new();
+    let mut by_deletion: HashMap<String, BTreeMap<char, Vec<usize>>> = HashMap::new();
+    let mut forms_of: Vec<Vec<String>> = vec![Vec::new(); people.len()];
     for (i, p) in people.iter().enumerate() {
+        if i % 256 == 0 && cancelled() {
+            return None;
+        }
         let Some(initial) = p.initial() else {
             continue; // No given name: never matches (see `compare_given`).
         };
@@ -170,14 +188,16 @@ pub fn scan_duplicates_with(doc: &TreeDocument, options: &ScanOptions) -> Option
         let first: Vec<char> = p.given[0].chars().collect();
         let budget = fuzzy::max_typos(first.len());
         if first.len() >= fuzzy::FIRST_LETTER_TYPO_LEN && budget > 0 {
-            for key in deletion_forms(&first, budget) {
+            let forms: Vec<String> = deletion_forms(&first, budget).into_iter().collect();
+            for key in &forms {
                 by_deletion
-                    .entry(key)
+                    .entry(key.clone())
                     .or_default()
                     .entry(initial)
                     .or_default()
                     .push(i);
             }
+            forms_of[i] = forms;
         }
     }
 
@@ -193,26 +213,41 @@ pub fn scan_duplicates_with(doc: &TreeDocument, options: &ScanOptions) -> Option
     };
     for block in by_initial.values() {
         for (k, &i) in block.iter().enumerate() {
+            if cancelled() {
+                return None;
+            }
             for &j in &block[k + 1..] {
                 scan.consider(&people[i], &people[j])?;
             }
         }
     }
-    // Different initials, sharing a deletion form; same-initial pairs
-    // were all compared above. A pair may share several forms.
-    let mut seen: HashSet<(usize, usize)> = HashSet::new();
-    for groups in by_deletion.values() {
-        let groups: Vec<&Vec<usize>> = groups.values().collect();
-        for (g, xs) in groups.iter().enumerate() {
-            for ys in &groups[g + 1..] {
-                for &i in xs.iter() {
-                    for &j in ys.iter() {
-                        if seen.insert((i.min(j), i.max(j))) {
-                            scan.consider(&people[i], &people[j])?;
-                        }
-                    }
+    // Different initials, sharing a deletion form (same-initial pairs were
+    // all compared above). A pair may share several forms, so each
+    // person's later partners are collected and deduplicated on their own;
+    // memory stays proportional to one person's partners.
+    let mut partners: Vec<usize> = Vec::new();
+    for (i, forms) in forms_of.iter().enumerate() {
+        if forms.is_empty() {
+            continue;
+        }
+        if cancelled() {
+            return None;
+        }
+        let initial = people[i].initial();
+        partners.clear();
+        for key in forms {
+            for (&other, group) in &by_deletion[key] {
+                if Some(other) != initial {
+                    // Groups are in index order: skip those up to `i`.
+                    let start = group.partition_point(|&j| j <= i);
+                    partners.extend_from_slice(&group[start..]);
                 }
             }
+        }
+        partners.sort_unstable();
+        partners.dedup();
+        for &j in &partners {
+            scan.consider(&people[i], &people[j])?;
         }
     }
     Some(scan.finish())
@@ -1151,6 +1186,9 @@ mod tests {
             ..ScanOptions::new(10)
         };
         assert_eq!(scan_duplicates_with(&d, &options), None);
+        // Also before any comparison: a tree of people without matches.
+        let (few, _) = doc(&[person("Ann Lee", "", "")]);
+        assert_eq!(scan_duplicates_with(&few, &options), None);
         cancel.store(false, AtomicOrdering::Relaxed);
         assert!(scan_duplicates_with(&d, &options).is_some());
     }

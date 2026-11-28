@@ -272,6 +272,10 @@ pub struct LineageApp {
     duplicates: Option<DuplicatesPanel>,
     /// Id of the latest duplicate scan request.
     duplicate_request: u64,
+    /// The one duplicate scan thread, if running. Kept here rather than in
+    /// the panel so that closing and reopening the panel waits for it: at
+    /// most one scan thread ever runs.
+    duplicate_worker: Option<ScanWorker>,
     /// Makes starting a scan thread fail, to test the error path.
     #[cfg(test)]
     fail_duplicate_spawn: bool,
@@ -332,6 +336,7 @@ impl LineageApp {
             zoom_requested: None,
             duplicates: None,
             duplicate_request: 0,
+            duplicate_worker: None,
             #[cfg(test)]
             fail_duplicate_spawn: false,
             dismissed_duplicates: BTreeSet::new(),
@@ -1229,15 +1234,25 @@ impl LineageApp {
         let panel = self.duplicates.get_or_insert_with(DuplicatesPanel::default);
         panel.request = self.duplicate_request;
         panel.error = None;
-        match &panel.worker {
+        match &self.duplicate_worker {
             Some(worker) => worker.cancel(),
             None => self.start_duplicate_worker(),
+        }
+    }
+
+    /// Closes the "Find Duplicates" panel and cancels its scan. The thread
+    /// stays tracked until it stops, so reopening cannot start a second.
+    fn close_duplicates_panel(&mut self) {
+        self.duplicates = None;
+        if let Some(worker) = &self.duplicate_worker {
+            worker.cancel();
         }
     }
 
     /// Starts a scan thread for the panel's latest request. If no thread
     /// can be started, the panel shows the error; the UI never scans.
     fn start_duplicate_worker(&mut self) {
+        debug_assert!(self.duplicate_worker.is_none(), "one scan thread at a time");
         let Some(panel) = &mut self.duplicates else {
             return;
         };
@@ -1275,7 +1290,7 @@ impl LineageApp {
             .spawn(job);
         match spawned {
             Ok(_) => {
-                panel.worker = Some(ScanWorker {
+                self.duplicate_worker = Some(ScanWorker {
                     request,
                     cancel,
                     rx,
@@ -1301,9 +1316,10 @@ impl LineageApp {
     }
 
     /// Takes the running scan's reply, if it has finished. Returns whether
-    /// a scan is (still or newly) running.
+    /// a scan is (still or newly) running. Runs every frame, also with the
+    /// panel closed, so a cancelled thread is noticed once it stops.
     fn poll_duplicate_scan(&mut self) -> bool {
-        let Some(worker) = self.duplicates.as_ref().and_then(|p| p.worker.as_ref()) else {
+        let Some(worker) = &self.duplicate_worker else {
             return false;
         };
         match worker.rx.try_recv() {
@@ -1311,18 +1327,19 @@ impl LineageApp {
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => self.finish_duplicate_worker(None),
         }
-        self.duplicates.as_ref().is_some_and(|p| p.worker.is_some())
+        self.duplicate_worker.is_some()
     }
 
     /// Handles the end of the running scan (`None`: its thread died). The
-    /// reply is kept only if it answers the latest request and was not
-    /// cancelled; otherwise the latest request starts now.
+    /// reply is kept only if the panel is open, it answers the latest
+    /// request and it was not cancelled; otherwise the latest request (if
+    /// the panel is open) starts now.
     fn finish_duplicate_worker(&mut self, reply: Option<ScanReply>) {
-        let Some(panel) = &mut self.duplicates else {
+        let Some(worker) = self.duplicate_worker.take() else {
             return;
         };
-        let Some(worker) = panel.worker.take() else {
-            return;
+        let Some(panel) = &mut self.duplicates else {
+            return; // Closed meanwhile: nothing to show.
         };
         let answered = reply.as_ref().map_or(worker.request, |r| r.request);
         if answered != panel.request {
@@ -1342,7 +1359,7 @@ impl LineageApp {
     /// Blocks until no scan is running (tests only).
     #[cfg(test)]
     fn wait_for_duplicate_scan(&mut self) {
-        while let Some(worker) = self.duplicates.as_ref().and_then(|p| p.worker.as_ref()) {
+        while let Some(worker) = &self.duplicate_worker {
             let reply = worker.rx.recv_timeout(Duration::from_secs(30));
             assert!(
                 !matches!(reply, Err(mpsc::RecvTimeoutError::Timeout)),
@@ -2299,7 +2316,7 @@ impl LineageApp {
         let Some(panel) = self.duplicates.take() else {
             return;
         };
-        let scanning = panel.worker.is_some();
+        let scanning = self.duplicate_worker.is_some();
         let dismissed_session = self.dismissed_duplicates.len();
         let stale = panel
             .result
@@ -2400,10 +2417,11 @@ impl LineageApp {
                     ));
                 }
             });
-        if !open {
-            return; // Closing drops the panel, cancelling any running scan.
-        }
         self.duplicates = Some(panel);
+        if !open {
+            self.close_duplicates_panel();
+            return;
+        }
         match action {
             Some(DuplicateAction::Jump(id)) => self.jump_to(id),
             Some(DuplicateAction::Dismiss(pair)) => self.dismiss_duplicate(pair),
@@ -2979,11 +2997,10 @@ fn date_field(ui: &mut egui::Ui, text: &mut String, field: TextField) -> egui::R
 /// State of the open "Find Duplicates" panel.
 #[derive(Default)]
 struct DuplicatesPanel {
-    /// The latest scan request; only its reply is shown.
+    /// The latest scan request; only its reply is shown. While the scan
+    /// thread ([`LineageApp::duplicate_worker`]) answers an older request,
+    /// it has been cancelled and the latest request starts next.
     request: u64,
-    /// The one running scan thread, if any. When it answers an older
-    /// request it has been cancelled and the latest request starts next.
-    worker: Option<ScanWorker>,
     /// The latest finished scan and the document revision it describes.
     result: Option<(u64, DuplicateScan)>,
     /// Why the latest scan could not run.
@@ -2998,8 +3015,7 @@ impl DuplicatesPanel {
     }
 }
 
-/// A running background duplicate scan. Dropping it (closing the panel)
-/// cancels the scan.
+/// A running background duplicate scan. Dropping it cancels the scan.
 struct ScanWorker {
     request: u64,
     cancel: Arc<AtomicBool>,
@@ -4831,37 +4847,60 @@ mod tests {
         let mut app = LineageApp::new(None);
         app.replace_document(d, None);
         app.request_duplicate_scan();
-        let first = app.duplicates.as_ref().unwrap().worker.as_ref().unwrap();
+        let first = app.duplicate_worker.as_ref().unwrap();
         let (first_request, first_cancel) = (first.request, Arc::clone(&first.cancel));
 
         // Undo/redo or Refresh while scanning: no second thread starts.
         app.request_duplicate_scan();
         app.request_duplicate_scan();
-        let panel = app.duplicates.as_ref().unwrap();
-        let worker = panel.worker.as_ref().unwrap();
+        let worker = app.duplicate_worker.as_ref().unwrap();
         assert_eq!(worker.request, first_request, "still the one worker");
         assert!(first_cancel.load(Ordering::Relaxed), "first scan cancelled");
-        assert_eq!(panel.request, first_request + 2);
+        assert_eq!(app.duplicates.as_ref().unwrap().request, first_request + 2);
 
         // Once it stops, only the newest request runs, and its result shows.
         app.wait_for_duplicate_scan();
-        let panel = app.duplicates.as_ref().unwrap();
-        assert!(panel.worker.is_none());
+        assert!(app.duplicate_worker.is_none());
+        assert_eq!(app.visible_duplicates()[0].pair(), (a, b));
+    }
+
+    #[test]
+    fn closing_and_reopening_the_panel_keeps_one_scan_thread() {
+        let (d, a, b) = duplicate_tree();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        let ctx = egui::Context::default();
+        app.dispatch(&ctx, MenuAction::FindDuplicates);
+        let worker = app.duplicate_worker.as_ref().expect("scanning");
+        let (first_request, cancel) = (worker.request, Arc::clone(&worker.cancel));
+
+        app.close_duplicates_panel();
+        assert!(app.duplicates.is_none());
+        assert!(cancel.load(Ordering::Relaxed), "closing cancels the scan");
+        assert!(
+            app.duplicate_worker.is_some(),
+            "still tracked until it stops"
+        );
+
+        // Reopen while the old thread may still run: it is not replaced.
+        app.dispatch(&ctx, MenuAction::FindDuplicates);
+        if let Some(worker) = &app.duplicate_worker {
+            assert!(
+                worker.request == first_request || worker.request == app.duplicate_request,
+                "the old thread or, once it stopped, the new one: never both"
+            );
+        }
+        app.wait_for_duplicate_scan();
+        assert!(app.duplicate_worker.is_none());
         assert_eq!(app.visible_duplicates()[0].pair(), (a, b));
 
-        // Closing the panel cancels a running scan.
+        // A thread that finishes after the panel closed is just reaped.
         app.request_duplicate_scan();
-        let cancel = Arc::clone(
-            &app.duplicates
-                .as_ref()
-                .unwrap()
-                .worker
-                .as_ref()
-                .unwrap()
-                .cancel,
-        );
-        app.duplicates = None;
-        assert!(cancel.load(Ordering::Relaxed));
+        app.close_duplicates_panel();
+        app.wait_for_duplicate_scan();
+        assert!(app.duplicate_worker.is_none());
+        assert!(app.duplicates.is_none(), "stays closed");
+        run_frame(&mut app, &ctx, vec![]);
     }
 
     #[test]
@@ -4872,7 +4911,7 @@ mod tests {
         app.fail_duplicate_spawn = true;
         app.request_duplicate_scan();
         let panel = app.duplicates.as_ref().unwrap();
-        assert!(panel.worker.is_none());
+        assert!(app.duplicate_worker.is_none());
         assert!(panel.result.is_none(), "nothing scanned on the UI thread");
         let error = panel.error.as_deref().unwrap();
         assert!(

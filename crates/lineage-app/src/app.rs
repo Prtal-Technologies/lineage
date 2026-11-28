@@ -14,10 +14,10 @@ use lineage_core::{
     card, find_relationships, modules::dynasty, normalize_date, normalize_place, prune_collapsed,
     scan_duplicates_with, suggest_dates, suggest_places, BranchFocus, CardFeatures, CardText,
     Confidence, DuplicateCandidate, DuplicateScan, ExportFormat, ExportOptions, GedcomImportResult,
-    History, MarriageData, ModuleRegistry, ModuleSet, NamePart, PersonData, PersonId, PlaceSource,
-    RelationshipPath, RelationshipSummary, Restored, ScanOptions, TreeDocument, TreeError,
-    TreeLayout, TreeLayoutEngine, TreeView, DEFAULT_CANDIDATE_LIMIT, FILE_EXTENSION,
-    GEDCOM_EXTENSION, MAX_PARENTS, MAX_RELATIONSHIP_PATHS,
+    History, MarriageData, ModuleRegistry, ModuleSet, NamePart, PackIssue, PackManager, PackStatus,
+    PackStore, PersonData, PersonId, PlaceSource, RelationshipPath, RelationshipSummary, Restored,
+    ScanOptions, TreeDocument, TreeError, TreeLayout, TreeLayoutEngine, TreeView,
+    DEFAULT_CANDIDATE_LIMIT, FILE_EXTENSION, GEDCOM_EXTENSION, MAX_PARENTS, MAX_RELATIONSHIP_PATHS,
 };
 
 use crate::camera::Camera;
@@ -184,6 +184,12 @@ pub const MINIMAP_KEY: &str = "lineage.show_minimap";
 /// Storage key of the enabled optional modules: their ids, comma
 /// separated (module ids never contain commas).
 pub const MODULES_KEY: &str = "lineage.enabled_modules";
+/// Storage key of the enabled data packs: their ids, comma separated (pack
+/// ids never contain commas).
+pub const PACKS_KEY: &str = "lineage.enabled_packs";
+/// Storage key of a user-chosen data pack folder; empty means the default
+/// folder (`packs` in Lineage's app data folder).
+pub const PACK_DIR_KEY: &str = "lineage.pack_storage_dir";
 
 /// Most suggestions shown below a place field.
 const PLACE_SUGGESTION_LIMIT: usize = 8;
@@ -376,6 +382,7 @@ const VIEW_GROUPS: &[RibbonGroup] = &[
         &[
             RibbonItem::Settings,
             RibbonItem::Action(MenuAction::Modules),
+            RibbonItem::Action(MenuAction::DataPacks),
         ],
     ),
 ];
@@ -522,6 +529,22 @@ struct RibbonScroll {
 #[derive(Debug, Default, Clone)]
 struct ModulesLayout {
     toggles: Vec<(&'static str, Rect)>,
+}
+
+/// Where the Data Packs… dialog drew its controls in the last frame.
+#[cfg(test)]
+#[derive(Debug, Default, Clone)]
+struct PacksLayout {
+    toggles: Vec<(String, Rect)>,
+    removes: Vec<(String, Rect)>,
+    /// Status line of each pack.
+    statuses: Vec<(String, String)>,
+    install: Option<Rect>,
+    choose_dir: Option<Rect>,
+    confirm_remove: Option<Rect>,
+    done: Option<Rect>,
+    /// The visible part of the dialog's scroll area.
+    viewport: Option<Rect>,
 }
 
 /// Where the canvas drew its overlays in the last frame, for tests.
@@ -692,6 +715,20 @@ pub struct LineageApp {
     unknown_modules: Vec<String>,
     /// The Modules… dialog is open.
     show_modules: bool,
+    /// Installed data packs and the enabled set (an app preference, never
+    /// stored in a tree).
+    packs: PackManager,
+    /// Default data pack folder (set at start-up from the app data
+    /// folder; `None` in tests and on platforms without one).
+    default_pack_dir: Option<PathBuf>,
+    /// A data pack folder the user chose instead of the default.
+    custom_pack_dir: Option<PathBuf>,
+    /// The Data Packs… dialog is open.
+    show_packs: bool,
+    /// Outcome of the last data pack action, shown in the dialog.
+    pack_message: Option<String>,
+    /// Pack the Data Packs… dialog asks to confirm removing.
+    confirm_pack_remove: Option<String>,
     /// World point the camera glides to (a minimap click).
     pan_target: Option<Pos2>,
     #[cfg(test)]
@@ -701,6 +738,8 @@ pub struct LineageApp {
     ruler_checkbox: Option<Rect>,
     #[cfg(test)]
     modules_layout: ModulesLayout,
+    #[cfg(test)]
+    packs_layout: PacksLayout,
     #[cfg(target_os = "macos")]
     native_menu: Option<crate::menu::NativeMenu>,
 }
@@ -778,6 +817,12 @@ impl LineageApp {
             module_registry: registry,
             unknown_modules: Vec::new(),
             show_modules: false,
+            packs: PackManager::new(PackStore::new(PathBuf::new()), lineage_core::APP_VERSION),
+            default_pack_dir: None,
+            custom_pack_dir: None,
+            show_packs: false,
+            pack_message: None,
+            confirm_pack_remove: None,
             pan_target: None,
             #[cfg(test)]
             canvas_layout: CanvasLayout::default(),
@@ -785,6 +830,8 @@ impl LineageApp {
             ruler_checkbox: None,
             #[cfg(test)]
             modules_layout: ModulesLayout::default(),
+            #[cfg(test)]
+            packs_layout: PacksLayout::default(),
             #[cfg(target_os = "macos")]
             native_menu: None,
         };
@@ -1294,6 +1341,160 @@ impl LineageApp {
         }
     }
 
+    // ----- data packs -----------------------------------------------------
+
+    /// Sets the default data pack folder (normally `packs` in the app data
+    /// folder). Takes effect unless the user chose another folder.
+    pub fn set_default_pack_dir(&mut self, dir: Option<PathBuf>) {
+        self.default_pack_dir = dir;
+        self.reopen_pack_store();
+    }
+
+    /// The data pack folder in use, if there is one.
+    pub fn pack_dir(&self) -> Option<&Path> {
+        self.custom_pack_dir
+            .as_deref()
+            .or(self.default_pack_dir.as_deref())
+    }
+
+    /// Applies the folder stored under [`PACK_DIR_KEY`] (empty: default).
+    pub fn set_pack_dir_from_storage(&mut self, stored: &str) {
+        let stored = stored.trim();
+        self.custom_pack_dir = (!stored.is_empty()).then(|| PathBuf::from(stored));
+        self.reopen_pack_store();
+    }
+
+    /// The value persisted under [`PACK_DIR_KEY`].
+    pub fn pack_dir_for_storage(&self) -> String {
+        self.custom_pack_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// Applies the enabled pack ids stored under [`PACKS_KEY`]. Ids of
+    /// packs that are not installed are kept (and written back on save).
+    pub fn set_enabled_packs_from_storage(&mut self, stored: &str) {
+        self.packs.set_enabled_from_storage(stored);
+    }
+
+    /// The value persisted under [`PACKS_KEY`].
+    pub fn enabled_packs_for_storage(&self) -> String {
+        self.packs.enabled_for_storage()
+    }
+
+    /// Uses another data pack folder (`None`: the default), keeping the
+    /// enabled set.
+    fn set_custom_pack_dir(&mut self, dir: Option<PathBuf>) {
+        self.custom_pack_dir = dir;
+        self.reopen_pack_store();
+        self.refresh_packs();
+        self.pack_message = Some(match self.pack_dir() {
+            Some(d) => format!("Data packs folder: {}", d.display()),
+            None => "No data packs folder".to_owned(),
+        });
+    }
+
+    /// Points the pack manager at [`Self::pack_dir`] without scanning it.
+    fn reopen_pack_store(&mut self) {
+        let enabled = self.packs.enabled_for_storage();
+        let root = self.pack_dir().map(Path::to_path_buf).unwrap_or_default();
+        if self.packs.store().root() == root {
+            return;
+        }
+        self.packs = PackManager::new(PackStore::new(root), lineage_core::APP_VERSION);
+        self.packs.set_enabled_from_storage(&enabled);
+    }
+
+    /// Re-scans (and re-verifies) the data pack folder. Only reads the
+    /// local folder; never touches the network.
+    pub fn refresh_packs(&mut self) {
+        if self.pack_dir().is_none() {
+            return;
+        }
+        let result = self
+            .packs
+            .store()
+            .recover()
+            .and_then(|_| self.packs.refresh());
+        if let Err(e) = result {
+            self.pack_message = Some(format!("Could not read the data packs folder: {e}"));
+        }
+    }
+
+    /// Installs (or updates) the data pack in the local folder `src`.
+    fn install_pack_from(&mut self, src: &Path) {
+        if self.pack_dir().is_none() {
+            self.pack_message = Some("Choose a data packs folder first".to_owned());
+            return;
+        }
+        let msg = match self.packs.install_from_dir(src) {
+            Ok(r) => match r.replaced_version {
+                Some(old) => format!(
+                    "Updated “{}” from {old} to {}",
+                    r.manifest.name, r.manifest.version
+                ),
+                None => format!("Installed “{}” {}", r.manifest.name, r.manifest.version),
+            },
+            Err(e) => format!("Could not install the pack: {e}"),
+        };
+        self.status = msg.clone();
+        self.pack_message = Some(msg);
+    }
+
+    /// Enables (with its dependencies) or disables (with its dependents)
+    /// an installed data pack.
+    fn set_pack_enabled(&mut self, id: &str, on: bool) {
+        let name = self
+            .packs
+            .get(id)
+            .and_then(|p| p.manifest.as_ref())
+            .map_or(id.to_owned(), |m| m.name.clone());
+        let msg = if on {
+            match self.packs.enable(id) {
+                Ok(added) if added.len() > 1 => format!(
+                    "Enabled {name} (and {})",
+                    added[..added.len() - 1].join(", ")
+                ),
+                Ok(_) => format!("Enabled {name}"),
+                Err(e) => format!("Could not enable {name}: {e}"),
+            }
+        } else {
+            let off = self.packs.disable(id);
+            if off.len() > 1 {
+                format!(
+                    "Disabled {name} (and {})",
+                    off.iter()
+                        .filter(|o| *o != id)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            } else {
+                format!("Disabled {name}")
+            }
+        };
+        self.pack_message = Some(msg);
+    }
+
+    /// Deletes an installed data pack (disabling it and its dependents).
+    fn remove_pack(&mut self, id: &str) {
+        self.confirm_pack_remove = None;
+        let msg = match self.packs.remove(id) {
+            Ok(_) => format!("Removed “{id}”"),
+            Err(e) => format!("Could not remove “{id}”: {e}"),
+        };
+        self.status = msg.clone();
+        self.pack_message = Some(msg);
+    }
+
+    fn open_packs_dialog(&mut self) {
+        self.show_packs = true;
+        self.confirm_pack_remove = None;
+        self.pack_message = None;
+        self.refresh_packs();
+    }
+
     /// Card decorations of the enabled modules.
     fn card_features(&self) -> CardFeatures {
         CardFeatures::from_modules(&self.modules)
@@ -1413,6 +1614,7 @@ impl LineageApp {
             MenuAction::ToggleTheme => self.toggle_theme(),
             MenuAction::ToggleAutoFormatPlaces => self.toggle_auto_format_places(),
             MenuAction::Modules => self.show_modules = true,
+            MenuAction::DataPacks => self.open_packs_dialog(),
         }
     }
 
@@ -4394,6 +4596,7 @@ impl LineageApp {
             || self.show_warnings
             || self.show_about
             || self.show_modules
+            || self.show_packs
     }
 
     fn has_warnings(&self) -> bool {
@@ -4577,12 +4780,234 @@ impl LineageApp {
         }
     }
 
+    /// The Data Packs… dialog: the storage folder, every installed pack
+    /// with its category, version, license / attribution and integrity /
+    /// compatibility status, an on / off switch and Remove, and Install
+    /// from Folder…. Everything is local; nothing is downloaded.
+    fn packs_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_packs {
+            return;
+        }
+        enum Act {
+            Toggle(String, bool),
+            AskRemove(String),
+            Remove(String),
+            CancelRemove,
+            Install,
+            ChooseDir,
+            DefaultDir,
+            Refresh,
+        }
+        let mut acts: Vec<Act> = Vec::new();
+        #[cfg(test)]
+        {
+            self.packs_layout = PacksLayout::default();
+        }
+        // Leave room for the modal's frame at the minimum window size.
+        let screen = ctx.content_rect();
+        let max_height = (screen.height() - 150.0).max(120.0);
+        let width = (screen.width() - 64.0).clamp(240.0, 520.0);
+        let modal = egui::Modal::new(egui::Id::unique("data_packs")).show(ctx, |ui| {
+            ui.set_width(width);
+            ui.heading("Data Packs");
+            ui.label(
+                "Reference data — place lists, calendars, themes, heraldry, name \
+                 dictionaries, translations — installed from folders on this computer. \
+                 Packs contain data only, never programs, and are checked before use. \
+                 Lineage never downloads packs on its own.",
+            );
+            ui.add_space(4.0);
+            let scroll = egui::ScrollArea::vertical()
+                .max_height(max_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Folder:");
+                        match self.pack_dir() {
+                            Some(d) => ui.monospace(d.display().to_string()),
+                            None => ui.weak("none chosen"),
+                        };
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let r = ui.button("Install from Folder…");
+                        #[cfg(test)]
+                        {
+                            self.packs_layout.install = Some(r.rect);
+                        }
+                        if r.clicked() {
+                            acts.push(Act::Install);
+                        }
+                        let r = ui.button("Change Folder…");
+                        #[cfg(test)]
+                        {
+                            self.packs_layout.choose_dir = Some(r.rect);
+                        }
+                        if r.clicked() {
+                            acts.push(Act::ChooseDir);
+                        }
+                        if self.custom_pack_dir.is_some()
+                            && self.default_pack_dir.is_some()
+                            && ui.button("Use Default Folder").clicked()
+                        {
+                            acts.push(Act::DefaultDir);
+                        }
+                        if ui.button("Refresh").clicked() {
+                            acts.push(Act::Refresh);
+                        }
+                    });
+                    if let Some(msg) = &self.pack_message {
+                        ui.add_space(2.0);
+                        ui.label(egui::RichText::new(msg).italics());
+                    }
+                    let installed: Vec<_> = self.packs.packs().cloned().collect();
+                    if installed.is_empty() {
+                        ui.separator();
+                        ui.weak("No data packs installed.");
+                    }
+                    for p in &installed {
+                        ui.separator();
+                        let usable = p.status.is_usable();
+                        let mut on = self.packs.is_requested(&p.id);
+                        let title = p.manifest.as_ref().map_or(p.id.clone(), |m| m.name.clone());
+                        let r = ui.add_enabled(
+                            usable || on,
+                            egui::Checkbox::new(&mut on, egui::RichText::new(title).strong()),
+                        );
+                        #[cfg(test)]
+                        self.packs_layout.toggles.push((p.id.clone(), r.rect));
+                        if r.changed() {
+                            acts.push(Act::Toggle(p.id.clone(), on));
+                        }
+                        if let Some(m) = &p.manifest {
+                            ui.weak(format!(
+                                "{} · version {} · {}",
+                                m.category.label(),
+                                m.version,
+                                m.id
+                            ));
+                            ui.label(format!("By {} · License: {}", m.author, m.license));
+                            if let Some(a) = &m.attribution {
+                                ui.weak(format!("Attribution: {a}"));
+                            }
+                            if !m.description.is_empty() {
+                                ui.label(&m.description);
+                            }
+                            if !m.dependencies.is_empty() {
+                                let deps: Vec<String> = m
+                                    .dependencies
+                                    .iter()
+                                    .map(|d| match &d.min_version {
+                                        Some(v) => format!("{} ≥ {v}", d.id),
+                                        None => d.id.clone(),
+                                    })
+                                    .collect();
+                                ui.weak(format!("Requires: {}", deps.join(", ")));
+                            }
+                            if !m.conflicts.is_empty() {
+                                ui.weak(format!("Conflicts with: {}", m.conflicts.join(", ")));
+                            }
+                        }
+                        let (text, ok) = pack_status_line(&self.packs, p);
+                        #[cfg(test)]
+                        self.packs_layout
+                            .statuses
+                            .push((p.id.clone(), text.clone()));
+                        let color = if ok {
+                            ui.visuals().text_color()
+                        } else {
+                            ui.visuals().warn_fg_color
+                        };
+                        ui.colored_label(color, text);
+                        if self.confirm_pack_remove.as_deref() == Some(p.id.as_str()) {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Delete this pack from the folder?");
+                                let r = ui.button("Remove");
+                                #[cfg(test)]
+                                {
+                                    self.packs_layout.confirm_remove = Some(r.rect);
+                                }
+                                if r.clicked() {
+                                    acts.push(Act::Remove(p.id.clone()));
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    acts.push(Act::CancelRemove);
+                                }
+                            });
+                        } else {
+                            let r = ui.button("Remove…");
+                            #[cfg(test)]
+                            self.packs_layout.removes.push((p.id.clone(), r.rect));
+                            if r.clicked() {
+                                acts.push(Act::AskRemove(p.id.clone()));
+                            }
+                        }
+                    }
+                    let missing = self.packs.missing_requested();
+                    if !missing.is_empty() {
+                        ui.separator();
+                        ui.weak(format!(
+                            "Enabled but not in this folder (kept for later): {}",
+                            missing.join(", ")
+                        ));
+                    }
+                });
+            #[cfg(test)]
+            {
+                self.packs_layout.viewport = Some(scroll.inner_rect);
+            }
+            #[cfg(not(test))]
+            let _ = scroll;
+            ui.add_space(6.0);
+            let r = ui.button("Done");
+            #[cfg(test)]
+            {
+                self.packs_layout.done = Some(r.rect);
+            }
+            r.clicked()
+        });
+        for act in acts {
+            match act {
+                Act::Toggle(id, on) => self.set_pack_enabled(&id, on),
+                Act::AskRemove(id) => self.confirm_pack_remove = Some(id),
+                Act::Remove(id) => self.remove_pack(&id),
+                Act::CancelRemove => self.confirm_pack_remove = None,
+                Act::Install => {
+                    if let Some(dir) = rfd::FileDialog::new()
+                        .set_title("Install Data Pack from Folder")
+                        .pick_folder()
+                    {
+                        self.install_pack_from(&dir);
+                    }
+                }
+                Act::ChooseDir => {
+                    let mut d = rfd::FileDialog::new().set_title("Data Packs Folder");
+                    if let Some(cur) = self.pack_dir() {
+                        d = d.set_directory(cur);
+                    }
+                    if let Some(dir) = d.pick_folder() {
+                        self.set_custom_pack_dir(Some(dir));
+                    }
+                }
+                Act::DefaultDir => self.set_custom_pack_dir(None),
+                Act::Refresh => {
+                    self.refresh_packs();
+                    self.pack_message = Some("Folder re-checked".to_owned());
+                }
+            }
+        }
+        if modal.inner || modal.should_close() {
+            self.show_packs = false;
+            self.confirm_pack_remove = None;
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.duplicates_panel(ctx);
         self.relationship_panel(ctx);
         self.warnings_panel(ctx);
         self.about_dialog(ctx);
         self.modules_dialog(ctx);
+        self.packs_dialog(ctx);
         self.add_choice_dialog(ctx);
         if let Some(id) = self.confirm_delete {
             let name = self
@@ -4708,6 +5133,8 @@ impl eframe::App for LineageApp {
         storage.set_string(AUTO_FORMAT_PLACES_KEY, self.auto_format_places.to_string());
         storage.set_string(MINIMAP_KEY, self.show_minimap.to_string());
         storage.set_string(MODULES_KEY, self.enabled_modules_for_storage());
+        storage.set_string(PACKS_KEY, self.enabled_packs_for_storage());
+        storage.set_string(PACK_DIR_KEY, self.pack_dir_for_storage());
     }
 
     /// Only settings (and window geometry) persist, not egui widget state.
@@ -4910,6 +5337,7 @@ fn ribbon_item_icon(item: RibbonItem, theme: Theme) -> RibbonIcon {
             MenuAction::ExportGedcom => RibbonIcon::ExportGedcom,
             MenuAction::ToggleMinimap => RibbonIcon::Minimap,
             MenuAction::Modules => RibbonIcon::Modules,
+            MenuAction::DataPacks => RibbonIcon::DataPacks,
             MenuAction::ToggleTheme => match theme.toggled() {
                 Theme::Light => RibbonIcon::LightTheme,
                 Theme::Dark => RibbonIcon::DarkTheme,
@@ -5197,6 +5625,7 @@ fn ribbon_item_label(item: RibbonItem, theme: Theme, zoom: f32) -> String {
             MenuAction::ExportGedcom => "Export GEDCOM…".into(),
             MenuAction::ToggleMinimap => "Minimap".into(),
             MenuAction::Modules => "Modules…".into(),
+            MenuAction::DataPacks => "Data Packs…".into(),
             MenuAction::ToggleTheme => format!("{} Theme", theme.toggled().label()),
             other => format!("{other:?}"),
         },
@@ -5214,6 +5643,28 @@ fn ribbon_item_label(item: RibbonItem, theme: Theme, zoom: f32) -> String {
         RibbonItem::ExpandAll => "Expand All".into(),
         RibbonItem::Succession => "Succession".into(),
         RibbonItem::HouseFilter => "House Filter".into(),
+    }
+}
+
+/// The status line of an installed pack in the Data Packs… dialog, and
+/// whether it is a healthy state.
+fn pack_status_line(packs: &PackManager, p: &lineage_core::InstalledPack) -> (String, bool) {
+    match &p.status {
+        PackStatus::Verified => {}
+        PackStatus::InvalidManifest(e) => return (format!("⚠ Invalid manifest: {e}"), false),
+        PackStatus::IntegrityFailed(e) => return (format!("⚠ Integrity check failed: {e}"), false),
+        PackStatus::Incompatible(e) => return (format!("⚠ Incompatible: {e}"), false),
+    }
+    if packs.is_active(&p.id) {
+        return ("✔ Verified · enabled".to_owned(), true);
+    }
+    match packs.issue(&p.id) {
+        Some(
+            issue @ (PackIssue::MissingDependency { .. }
+            | PackIssue::Conflict(_)
+            | PackIssue::DependencyCycle),
+        ) => (format!("⚠ Enabled but inactive: {issue}"), false),
+        _ => ("✔ Verified · disabled".to_owned(), true),
     }
 }
 
@@ -5246,6 +5697,11 @@ fn ribbon_action_hint(action: MenuAction, theme: Theme) -> String {
         ),
         MenuAction::Modules => {
             "Turn optional features such as Dynasty (houses, titles, rulers) on or off".into()
+        }
+        MenuAction::DataPacks => {
+            "Install, enable or remove data packs (place lists, calendars, themes, name \
+             dictionaries) from local folders"
+                .into()
         }
         _ => String::new(),
     }
@@ -9169,7 +9625,7 @@ mod tests {
             Some(release) => assert_eq!(lineage_core::APP_VERSION, release),
             None => {
                 assert_eq!(lineage_core::APP_VERSION, env!("CARGO_PKG_VERSION"));
-                assert_eq!(lineage_core::APP_VERSION, "0.4.2-alpha");
+                assert_eq!(lineage_core::APP_VERSION, "0.4.3-alpha");
             }
         }
         let mut app = LineageApp::new(None);
@@ -9322,7 +9778,7 @@ mod tests {
                 RibbonTab::View,
                 &[
                     ("Appearance", &["Dark Theme"]),
-                    ("Preferences", &["Settings…", "Modules…"]),
+                    ("Preferences", &["Settings…", "Modules…", "Data Packs…"]),
                 ],
             ),
         ];
@@ -9413,7 +9869,10 @@ mod tests {
 
         click_tab(&mut app, &ctx, RibbonTab::View);
         assert_eq!(group_labels(&app), ["Appearance", "Preferences"]);
-        assert_eq!(item_labels(&app), ["Dark Theme", "Settings…", "Modules…"]);
+        assert_eq!(
+            item_labels(&app),
+            ["Dark Theme", "Settings…", "Modules…", "Data Packs…"]
+        );
 
         click_tab(&mut app, &ctx, RibbonTab::Home);
         assert_eq!(group_labels(&app), ["File", "Edit", "Navigate"]);
@@ -11289,6 +11748,350 @@ mod tests {
         assert!(junk.modules.is_empty());
         dispatch_frame(&mut junk, &ctx, MenuAction::Modules);
         run_frame(&mut junk, &ctx, vec![]);
+    }
+
+    // ----- data packs --------------------------------------------------------
+
+    /// Writes a valid data pack folder (one JSON file) and returns it.
+    fn write_pack(parent: &Path, id: &str, version: &str, extra: &str) -> PathBuf {
+        let dir = parent.join(format!("src-{id}-{version}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = format!("{{\"places\":[\"{id}\"]}}");
+        std::fs::write(dir.join("places.json"), &data).unwrap();
+        let manifest = format!(
+            r#"{{
+  "pack_format_version": 1,
+  "id": "{id}",
+  "name": "{id} places",
+  "version": "{version}",
+  "category": "historical-places",
+  "author": "Lineage tests",
+  "license": "CC-BY-4.0",
+  "attribution": "Test Gazetteer Project",
+  {extra}
+  "files": [{{"path": "places.json", "sha256": "{}", "size": {}}}]
+}}"#,
+            lineage_core::sha256_hex(data.as_bytes()),
+            data.len()
+        );
+        std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+        dir
+    }
+
+    /// Runs frames until the Data Packs… modal stops moving (it re-centres
+    /// over a few frames after its content changes size).
+    fn settle_packs(app: &mut LineageApp, ctx: &egui::Context) {
+        let mut last = None;
+        for _ in 0..20 {
+            run_frame(app, ctx, vec![]);
+            let now = app.packs_layout.done;
+            if now.is_some() && now == last {
+                return;
+            }
+            last = now;
+        }
+        panic!("the Data Packs dialog never settled");
+    }
+
+    fn pack_rect(list: &[(String, Rect)], id: &str) -> Rect {
+        list.iter()
+            .find(|(i, _)| i == id)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("{id} drawn"))
+    }
+
+    fn pack_status(app: &LineageApp, id: &str) -> String {
+        app.packs_layout
+            .statuses
+            .iter()
+            .find(|(i, _)| i == id)
+            .map(|(_, s)| s.clone())
+            .unwrap_or_else(|| panic!("{id} status drawn"))
+    }
+
+    #[test]
+    fn data_packs_dialog_installs_toggles_and_removes_packs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let mut app = LineageApp::new(None);
+        app.set_default_pack_dir(Some(store.clone()));
+        let ctx = egui::Context::default();
+
+        dispatch_frame(&mut app, &ctx, MenuAction::DataPacks);
+        assert!(app.show_packs);
+        assert!(app.modal_open(), "a modal dialog");
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.packs_layout.toggles.is_empty(), "nothing installed");
+        assert!(
+            app.packs_layout.install.is_some(),
+            "Install from Folder… shown"
+        );
+        assert!(
+            app.packs_layout.choose_dir.is_some(),
+            "folder can be changed"
+        );
+
+        app.install_pack_from(&write_pack(tmp.path(), "kent", "1.0.0", ""));
+        assert_eq!(
+            app.pack_message.as_deref(),
+            Some("Installed “kent places” 1.0.0")
+        );
+        assert!(store.join("kent/manifest.json").exists());
+        settle_packs(&mut app, &ctx);
+        assert_eq!(pack_status(&app, "kent"), "✔ Verified · disabled");
+
+        let r = pack_rect(&app.packs_layout.toggles, "kent");
+        click_at(&mut app, &ctx, r.center());
+        assert!(app.packs.is_active("kent"), "ticking enables");
+        assert_eq!(pack_status(&app, "kent"), "✔ Verified · enabled");
+        assert!(app.show_packs, "dialog stays open");
+
+        // Updating keeps it enabled.
+        app.install_pack_from(&write_pack(tmp.path(), "kent", "1.1.0", ""));
+        assert_eq!(
+            app.pack_message.as_deref(),
+            Some("Updated “kent places” from 1.0.0 to 1.1.0")
+        );
+        assert!(app.packs.is_active("kent"));
+
+        // A bad pack is refused with the reason, nothing else changes.
+        let bad = write_pack(tmp.path(), "evil", "1.0.0", "");
+        std::fs::write(bad.join("run.sh"), b"#!/bin/sh").unwrap();
+        app.install_pack_from(&bad);
+        let msg = app.pack_message.clone().unwrap();
+        assert!(msg.starts_with("Could not install the pack:"), "{msg}");
+        assert!(msg.contains("run.sh"), "{msg}");
+        assert!(app.packs.get("evil").is_none());
+
+        settle_packs(&mut app, &ctx);
+        let r = pack_rect(&app.packs_layout.toggles, "kent");
+        click_at(&mut app, &ctx, r.center());
+        assert!(!app.packs.is_active("kent"), "unticking disables");
+        settle_packs(&mut app, &ctx);
+
+        // Remove asks first.
+        let r = pack_rect(&app.packs_layout.removes, "kent");
+        click_at(&mut app, &ctx, r.center());
+        assert_eq!(app.confirm_pack_remove.as_deref(), Some("kent"));
+        assert!(store.join("kent").exists(), "not yet removed");
+        settle_packs(&mut app, &ctx);
+        let r = app.packs_layout.confirm_remove.expect("confirm shown");
+        click_at(&mut app, &ctx, r.center());
+        assert!(!store.join("kent").exists(), "removed");
+        assert!(app.packs.get("kent").is_none());
+        assert_eq!(app.status, "Removed “kent”");
+
+        press(&mut app, &ctx, Key::Escape, Modifiers::NONE);
+        assert!(!app.show_packs, "Escape closes it");
+
+        app.ribbon.tab = RibbonTab::View;
+        run_frame(&mut app, &ctx, vec![]);
+        click_item(&mut app, &ctx, "Data Packs…");
+        assert!(app.show_packs, "the ribbon opens it too");
+    }
+
+    #[test]
+    fn data_packs_dialog_shows_integrity_compatibility_and_dependencies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("store");
+        let mut app = LineageApp::new(None);
+        app.set_default_pack_dir(Some(store.clone()));
+        app.install_pack_from(&write_pack(tmp.path(), "base", "1.0.0", ""));
+        app.install_pack_from(&write_pack(
+            tmp.path(),
+            "kent",
+            "1.0.0",
+            r#""dependencies": [{"id": "base"}],"#,
+        ));
+        let ctx = egui::Context::default();
+        dispatch_frame(&mut app, &ctx, MenuAction::DataPacks);
+        settle_packs(&mut app, &ctx);
+        // Enabling pulls in the dependency.
+        let r = pack_rect(&app.packs_layout.toggles, "kent");
+        click_at(&mut app, &ctx, r.center());
+        assert!(app.packs.is_active("kent") && app.packs.is_active("base"));
+        assert_eq!(
+            app.pack_message.as_deref(),
+            Some("Enabled kent places (and base)")
+        );
+
+        // Tampering is detected on the next check; the dependent drops out.
+        std::fs::write(store.join("base/places.json"), b"{\"places\":[\"evil\"]}").unwrap();
+        app.refresh_packs();
+        run_frame(&mut app, &ctx, vec![]);
+        let base = pack_status(&app, "base");
+        assert!(base.starts_with("⚠ Integrity check failed"), "{base}");
+        let kent = pack_status(&app, "kent");
+        assert!(kent.starts_with("⚠ Enabled but inactive: needs"), "{kent}");
+        assert!(!app.packs.is_active("kent"));
+
+        // A pack for a future Lineage is flagged as incompatible.
+        let future = tmp.path().join("future");
+        std::fs::create_dir_all(&future).unwrap();
+        let src = write_pack(
+            &future,
+            "future",
+            "1.0.0",
+            r#""min_app_version": "99.0.0","#,
+        );
+        app.install_pack_from(&src);
+        assert!(app
+            .pack_message
+            .as_deref()
+            .unwrap()
+            .contains("needs Lineage 99.0.0"));
+        // ... also when it was copied into the folder by hand.
+        let hand = store.join("future");
+        std::fs::create_dir_all(&hand).unwrap();
+        for f in ["manifest.json", "places.json"] {
+            std::fs::copy(src.join(f), hand.join(f)).unwrap();
+        }
+        app.refresh_packs();
+        settle_packs(&mut app, &ctx);
+        let status = pack_status(&app, "future");
+        assert!(status.starts_with("⚠ Incompatible"), "{status}");
+        // Broken packs can not be switched on.
+        let r = pack_rect(&app.packs_layout.toggles, "future");
+        click_at(&mut app, &ctx, r.center());
+        assert!(!app.packs.is_requested("future"));
+    }
+
+    #[test]
+    fn data_pack_preferences_persist_with_the_folder() {
+        #[derive(Default)]
+        struct Mem(std::collections::HashMap<String, String>);
+        impl eframe::Storage for Mem {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.to_owned(), value);
+            }
+            fn remove_string(&mut self, key: &str) {
+                self.0.remove(key);
+            }
+            fn flush(&mut self) {}
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let default_dir = tmp.path().join("default");
+        let custom = tmp.path().join("custom");
+        let mut app = LineageApp::new(None);
+        let mut mem = Mem::default();
+        eframe::App::save(&mut app, &mut mem);
+        assert_eq!(mem.0[PACKS_KEY], "", "nothing enabled by default");
+        assert_eq!(mem.0[PACK_DIR_KEY], "", "default folder");
+        assert_eq!(app.pack_dir(), None, "no folder until start-up sets one");
+
+        app.set_default_pack_dir(Some(default_dir.clone()));
+        assert_eq!(app.pack_dir(), Some(default_dir.as_path()));
+        app.set_custom_pack_dir(Some(custom.clone()));
+        app.install_pack_from(&write_pack(tmp.path(), "kent", "1.0.0", ""));
+        assert!(
+            custom.join("kent").exists(),
+            "installed into the chosen folder"
+        );
+        assert!(!default_dir.exists(), "the default folder is untouched");
+        app.set_pack_enabled("kent", true);
+        eframe::App::save(&mut app, &mut mem);
+        assert_eq!(mem.0[PACKS_KEY], "kent");
+        assert_eq!(mem.0[PACK_DIR_KEY], custom.to_string_lossy());
+
+        // A restart (same order as main.rs) restores both.
+        let mut next = LineageApp::new(None);
+        next.set_default_pack_dir(Some(default_dir.clone()));
+        next.set_pack_dir_from_storage(&mem.0[PACK_DIR_KEY]);
+        next.set_enabled_packs_from_storage(&mem.0[PACKS_KEY]);
+        next.refresh_packs();
+        assert_eq!(next.pack_dir(), Some(custom.as_path()));
+        assert!(next.packs.is_active("kent"));
+
+        // Back to the default folder: kent is not there, but stays enabled
+        // in the preference for when the folder changes back.
+        next.set_custom_pack_dir(None);
+        assert_eq!(next.pack_dir(), Some(default_dir.as_path()));
+        assert!(!next.packs.is_active("kent"));
+        let ctx = egui::Context::default();
+        dispatch_frame(&mut next, &ctx, MenuAction::DataPacks);
+        run_frame(&mut next, &ctx, vec![]);
+        eframe::App::save(&mut next, &mut mem);
+        assert_eq!(mem.0[PACKS_KEY], "kent");
+        assert_eq!(mem.0[PACK_DIR_KEY], "");
+
+        // Junk in storage never breaks start-up.
+        let mut junk = LineageApp::new(None);
+        junk.set_enabled_packs_from_storage(" kent ,,Bad Id,../../x");
+        junk.set_pack_dir_from_storage("   ");
+        junk.refresh_packs();
+        assert_eq!(junk.enabled_packs_for_storage(), "kent");
+        assert_eq!(junk.pack_dir(), None);
+        junk.install_pack_from(&write_pack(tmp.path(), "other", "1.0.0", ""));
+        assert_eq!(
+            junk.pack_message.as_deref(),
+            Some("Choose a data packs folder first")
+        );
+        dispatch_frame(&mut junk, &ctx, MenuAction::DataPacks);
+        run_frame(&mut junk, &ctx, vec![]);
+    }
+
+    #[test]
+    fn data_packs_are_reachable_and_fit_at_the_minimum_width() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = LineageApp::new(None);
+        app.set_default_pack_dir(Some(tmp.path().join("store")));
+        for i in 0..6 {
+            let src = write_pack(tmp.path(), &format!("pack{i}"), "1.0.0", "");
+            app.install_pack_from(&src);
+        }
+        let ctx = egui::Context::default();
+        app.ribbon.tab = RibbonTab::View;
+        narrow_frame(&mut app, &ctx, vec![]);
+        narrow_frame(&mut app, &ctx, vec![]);
+        let window = Rect::from_min_size(Pos2::ZERO, NARROW);
+        let r = scroll_ribbon_to(&mut app, &ctx, "Data Packs…");
+        assert!(window.contains_rect(r), "Data Packs… reachable at 640px");
+        narrow_click(&mut app, &ctx, r.center());
+        assert!(app.show_packs, "works once scrolled to");
+        narrow_frame(&mut app, &ctx, vec![]);
+        let l = app.packs_layout.clone();
+        let viewport = l.viewport.expect("pack list scrolls");
+        assert!(window.contains_rect(viewport), "list inside the window");
+        let done = l.done.expect("Done drawn");
+        assert!(window.contains_rect(done), "Done inside the window");
+        assert!(window.contains_rect(l.install.unwrap()), "Install inside");
+        assert_eq!(l.toggles.len(), 6, "every pack listed");
+        // The last pack's switch can be scrolled to and used.
+        let mut last = pack_rect(&app.packs_layout.toggles, "pack5");
+        for _ in 0..100 {
+            if viewport.contains_rect(last) {
+                break;
+            }
+            narrow_frame(
+                &mut app,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(viewport.center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, -40.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            last = pack_rect(&app.packs_layout.toggles, "pack5");
+        }
+        // Let smooth scrolling settle before clicking.
+        for _ in 0..20 {
+            narrow_frame(&mut app, &ctx, vec![]);
+        }
+        let last = pack_rect(&app.packs_layout.toggles, "pack5");
+        assert!(viewport.contains_rect(last), "last pack scrolled into view");
+        narrow_click(&mut app, &ctx, last.center());
+        assert!(app.packs.is_active("pack5"));
+        let done = app.packs_layout.done.unwrap();
+        narrow_click(&mut app, &ctx, done.center());
+        assert!(!app.show_packs, "Done closes it");
     }
 
     #[test]

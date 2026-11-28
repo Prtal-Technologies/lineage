@@ -53,12 +53,14 @@ pub enum RibbonIcon {
     HouseFilter,
     /// Optional modules: four blocks, one picked out.
     Modules,
+    /// Data packs: a parcel with an accent lid and tape.
+    DataPacks,
 }
 
 impl RibbonIcon {
     /// Every icon, for tests and previews.
     #[cfg(test)]
-    pub const ALL: [RibbonIcon; 28] = [
+    pub const ALL: [RibbonIcon; 29] = [
         RibbonIcon::New,
         RibbonIcon::Open,
         RibbonIcon::Save,
@@ -87,6 +89,7 @@ impl RibbonIcon {
         RibbonIcon::Succession,
         RibbonIcon::HouseFilter,
         RibbonIcon::Modules,
+        RibbonIcon::DataPacks,
     ];
 }
 
@@ -503,6 +506,25 @@ pub fn paint(painter: &Painter, rect: Rect, icon: RibbonIcon, colors: IconColors
                 accent,
                 egui::StrokeKind::Middle,
             );
+        }
+        RibbonIcon::DataPacks => {
+            // A parcel: the box, an accent lid and the tape down the
+            // middle, with a label line (data, not code).
+            painter.rect_stroke(
+                g.rect(4.5, 9.5, 19.5, 20.5),
+                g.len(1.0),
+                ink,
+                egui::StrokeKind::Middle,
+            );
+            painter.rect(
+                g.rect(3.5, 4.5, 20.5, 9.5),
+                g.len(1.0),
+                soft(colors.accent).gamma_multiply(2.5),
+                accent,
+                egui::StrokeKind::Middle,
+            );
+            line(&[(12.0, 4.5), (12.0, 9.5)], accent);
+            line(&[(8.0, 13.5), (16.0, 13.5)], ink);
         }
     }
 }

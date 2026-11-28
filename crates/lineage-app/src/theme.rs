@@ -41,6 +41,28 @@ pub struct Palette {
     pub ribbon_label: Color32,
     /// Underline of the active ribbon tab.
     pub ribbon_accent: Color32,
+    /// House accent bars, indexed by `lineage_core::house_color_index`.
+    pub house_accents: [Color32; lineage_core::HOUSE_PALETTE_LEN],
+    /// The ruler crown badge on cards.
+    pub crown: Color32,
+    /// Outline of rulers and connectors of the succession line while the
+    /// Succession highlight is on.
+    pub succession: Color32,
+}
+
+/// Light house accents: the same hues the image exports use.
+const fn light_house_accents() -> [Color32; lineage_core::HOUSE_PALETTE_LEN] {
+    let a = lineage_core::card::HOUSE_ACCENTS_LIGHT;
+    [
+        hex(a[0]),
+        hex(a[1]),
+        hex(a[2]),
+        hex(a[3]),
+        hex(a[4]),
+        hex(a[5]),
+        hex(a[6]),
+        hex(a[7]),
+    ]
 }
 
 const fn hex(rgb: u32) -> Color32 {
@@ -67,6 +89,9 @@ const LIGHT: Palette = Palette {
     ribbon_divider: hex(0xD5D0C5),
     ribbon_label: hex(0x5E625F),
     ribbon_accent: hex(0x1D7A55),
+    house_accents: light_house_accents(),
+    crown: hex(lineage_core::card::CROWN_LIGHT),
+    succession: hex(0x946200),
 };
 
 const DARK: Palette = Palette {
@@ -89,6 +114,18 @@ const DARK: Palette = Palette {
     ribbon_divider: hex(0x3E464B),
     ribbon_label: hex(0xA3A9A5),
     ribbon_accent: hex(0x4FC08D),
+    house_accents: [
+        hex(0xEC7063),
+        hex(0x5DADE2),
+        hex(0x58D68D),
+        hex(0xBB8FCE),
+        hex(0xF5B041),
+        hex(0x48C9B0),
+        hex(0xE59866),
+        hex(0xAEB6BF),
+    ],
+    crown: hex(0xF0C419),
+    succession: hex(0xE8B923),
 };
 
 impl Theme {
@@ -233,6 +270,43 @@ mod tests {
             assert_ne!(p.path_highlight, p.search_hit, "{name}: path distinct");
             assert_ne!(p.card_fill, p.card_selected, "{name}: selection visible");
             assert_ne!(p.card_fill, p.card_hover, "{name}: hover visible");
+        }
+    }
+
+    #[test]
+    fn house_crown_and_succession_colours_contrast_in_both_themes() {
+        for t in [Theme::Light, Theme::Dark] {
+            let p = t.palette();
+            let name = t.label();
+            for (i, c) in p.house_accents.iter().enumerate() {
+                for (bg, what) in [
+                    (p.card_fill, "card"),
+                    (p.card_hover, "hover"),
+                    (p.card_selected, "selected"),
+                ] {
+                    assert!(
+                        contrast(*c, bg) >= 3.0,
+                        "{name}: house {i} on {what} ({:.2})",
+                        contrast(*c, bg)
+                    );
+                }
+            }
+            let unique: std::collections::BTreeSet<_> =
+                p.house_accents.iter().map(|c| c.to_array()).collect();
+            assert_eq!(unique.len(), p.house_accents.len(), "{name}: distinct");
+            for bg in [p.card_fill, p.card_hover, p.card_selected] {
+                assert!(contrast(p.crown, bg) >= 3.0, "{name}: crown");
+            }
+            assert!(
+                contrast(p.succession, p.canvas_bg) >= 3.0,
+                "{name}: succession line"
+            );
+            assert!(
+                contrast(p.succession, p.card_fill) >= 2.0,
+                "{name}: succession outline"
+            );
+            assert_ne!(p.succession, p.selection_stroke, "{name}");
+            assert_ne!(p.succession, p.path_highlight, "{name}");
         }
     }
 

@@ -32,6 +32,12 @@
 //! through another, expanded branch (e.g. a cousin marriage, or a spouse
 //! whose own parents are in the tree) stays shown. The focus anchor and,
 //! for `Ancestors` / `Lineage`, the anchor's ancestors are never hidden.
+//!
+//! **House filter** ([`TreeView::compute_with_house`]) narrows the result
+//! further to the members of one house (compared like
+//! [`crate::model::normalize_house`]) plus their partners, so spouses who
+//! married into the house stay beside them. A house nobody belongs to is
+//! ignored and reported in [`TreeView::house_missing`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -176,9 +182,45 @@ pub struct TreeView {
     pub collapsible: BTreeSet<PersonId>,
     /// People in the whole document.
     pub total: usize,
+    /// The house filter in effect (as requested), if any.
+    pub house: Option<String>,
+    /// A house filter was requested but nobody in the document belongs
+    /// to that house, so it was not applied.
+    pub house_missing: bool,
 }
 
 impl TreeView {
+    /// Works out the view narrowed to one house (see the
+    /// [module docs](self)); `None` or a blank house is the same as
+    /// [`TreeView::compute`]. `doc` is only read.
+    pub fn compute_with_house(
+        doc: &TreeDocument,
+        focus: BranchFocus,
+        collapsed: &BTreeSet<PersonId>,
+        house: Option<&str>,
+    ) -> TreeView {
+        let mut view = Self::compute(doc, focus, collapsed);
+        let Some(house) = house.filter(|h| !h.trim().is_empty()) else {
+            return view;
+        };
+        view.house = Some(house.trim().to_owned());
+        let members = doc.members_of_house(house);
+        if members.is_empty() {
+            view.house_missing = true;
+            return view;
+        }
+        let mut keep = members.clone();
+        for &m in &members {
+            keep.extend(doc.partners_of(m));
+        }
+        view.visible.retain(|id| keep.contains(id));
+        let visible = &view.visible;
+        view.collapsed.retain(|id| visible.contains(id));
+        view.collapsible.retain(|id| visible.contains(id));
+        view.hidden_descendants.retain(|id, _| visible.contains(id));
+        view
+    }
+
     /// Works out the view; `doc` is only read.
     pub fn compute(
         doc: &TreeDocument,
@@ -324,6 +366,8 @@ impl TreeView {
             hidden_descendants,
             collapsible,
             total: doc.len(),
+            house: None,
+            house_missing: false,
         }
     }
 
@@ -742,5 +786,76 @@ mod tests {
         assert_eq!(BranchFocus::Descendants(id).label(), "Descendants");
         assert_eq!(BranchFocus::Lineage(id).label(), "Lineage");
         assert_eq!(BranchFocus::default(), BranchFocus::All);
+    }
+
+    fn housed(f: &mut Family) {
+        for id in [f.gpa, f.dad, f.uncle, f.me, f.sib] {
+            f.doc.person_data_mut(id).unwrap().house = "Windsor".into();
+        }
+        f.doc.person_data_mut(f.kid).unwrap().house = " windsor ".into();
+        f.doc.person_data_mut(f.loner).unwrap().house = "Tudor".into();
+    }
+
+    #[test]
+    fn house_filter_keeps_members_and_their_partners() {
+        let mut f = family();
+        housed(&mut f);
+        let before = f.doc.clone();
+        let v = TreeView::compute_with_house(&f.doc, BranchFocus::All, &none(), Some("WINDSOR"));
+        assert_eq!(
+            v.visible,
+            set(&[
+                f.gpa,
+                f.gma,
+                f.dad,
+                f.mom,
+                f.uncle,
+                f.aunt,
+                f.me,
+                f.spouse,
+                f.sib,
+                f.kid,
+                f.kid_spouse
+            ])
+        );
+        assert!(!v.visible.contains(&f.grandkid));
+        assert!(!v.visible.contains(&f.loner));
+        assert_eq!(v.house.as_deref(), Some("WINDSOR"));
+        assert!(!v.house_missing);
+        assert!(v.is_filtered());
+        assert_eq!(f.doc, before, "filtering never mutates the document");
+        let tudor = TreeView::compute_with_house(&f.doc, BranchFocus::All, &none(), Some("Tudor"));
+        assert_eq!(tudor.visible, set(&[f.loner]));
+    }
+
+    #[test]
+    fn house_filter_combines_with_focus_and_collapse() {
+        let mut f = family();
+        housed(&mut f);
+        let v = TreeView::compute_with_house(
+            &f.doc,
+            BranchFocus::Descendants(f.me),
+            &set(&[f.kid]),
+            Some("Windsor"),
+        );
+        assert_eq!(v.visible, set(&[f.me, f.spouse, f.kid, f.kid_spouse]));
+        assert!(v.collapsed.contains(&f.kid));
+        assert!(v.collapsible.iter().all(|id| v.visible.contains(id)));
+    }
+
+    #[test]
+    fn unknown_or_blank_house_is_ignored() {
+        let mut f = family();
+        housed(&mut f);
+        let plain = TreeView::compute(&f.doc, BranchFocus::All, &none());
+        for h in [None, Some(""), Some("  ")] {
+            assert_eq!(
+                TreeView::compute_with_house(&f.doc, BranchFocus::All, &none(), h),
+                plain
+            );
+        }
+        let v = TreeView::compute_with_house(&f.doc, BranchFocus::All, &none(), Some("Stuart"));
+        assert!(v.house_missing);
+        assert_eq!(v.visible, plain.visible);
     }
 }

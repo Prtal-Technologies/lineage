@@ -47,12 +47,16 @@ pub enum RibbonIcon {
     ExpandAll,
     /// The canvas overview map.
     Minimap,
+    /// Succession highlight: a crown above a line of rulers.
+    Succession,
+    /// House filter: a heraldic shield.
+    HouseFilter,
 }
 
 impl RibbonIcon {
     /// Every icon, for tests and previews.
     #[cfg(test)]
-    pub const ALL: [RibbonIcon; 25] = [
+    pub const ALL: [RibbonIcon; 27] = [
         RibbonIcon::New,
         RibbonIcon::Open,
         RibbonIcon::Save,
@@ -78,6 +82,8 @@ impl RibbonIcon {
         RibbonIcon::FocusLineage,
         RibbonIcon::ExpandAll,
         RibbonIcon::Minimap,
+        RibbonIcon::Succession,
+        RibbonIcon::HouseFilter,
     ];
 }
 
@@ -433,6 +439,48 @@ pub fn paint(painter: &Painter, rect: Rect, icon: RibbonIcon, colors: IconColors
             }
             let view = g.rect(10.0, 10.5, 19.5, 17.5);
             painter.rect_stroke(view, g.len(1.0), accent, egui::StrokeKind::Middle);
+        }
+        RibbonIcon::Succession => {
+            // A crown (convex parts, filled) over a line of three rulers.
+            for part in [
+                &[(5.0, 8.0), (19.0, 8.0), (19.0, 10.5), (5.0, 10.5)][..],
+                &[(5.0, 8.0), (5.0, 3.0), (9.0, 8.0)][..],
+                &[(8.5, 8.0), (12.0, 2.5), (15.5, 8.0)][..],
+                &[(15.0, 8.0), (19.0, 3.0), (19.0, 8.0)][..],
+            ] {
+                painter.add(Shape::convex_polygon(
+                    g.pts(part),
+                    colors.accent,
+                    Stroke::NONE,
+                ));
+            }
+            line(&[(5.0, 16.5), (19.0, 21.0)], accent2);
+            for (x, y) in [(5.0, 16.5), (12.0, 18.75), (19.0, 21.0)] {
+                painter.circle(g.p(x, y), g.len(2.0), soft(colors.ink), ink);
+            }
+        }
+        RibbonIcon::HouseFilter => {
+            // A shield split per pale: one half in the accent colour.
+            let mut outline = vec![(4.5, 3.5), (19.5, 3.5), (19.5, 11.0)];
+            let curve: Vec<(f32, f32)> = (1..=8)
+                .map(|i| {
+                    let t = i as f32 / 8.0;
+                    (19.5 - 7.5 * t, 11.0 + 9.5 * (t * PI / 2.0).sin())
+                })
+                .collect();
+            outline.extend(curve.iter().copied());
+            outline.extend(curve.iter().rev().skip(1).map(|&(x, y)| (24.0 - x, y)));
+            outline.push((4.5, 11.0));
+            // Left half: top edge, left side, then the curve to the tip.
+            let mut half = vec![(12.0, 3.5), (4.5, 3.5), (4.5, 11.0)];
+            half.extend(curve.iter().map(|&(x, y)| (24.0 - x, y)));
+            painter.add(Shape::convex_polygon(
+                g.pts(&half),
+                soft(colors.accent).gamma_multiply(2.5),
+                Stroke::NONE,
+            ));
+            closed(&outline, ink);
+            line(&[(12.0, 3.5), (12.0, 20.5)], accent);
         }
     }
 }

@@ -48,7 +48,10 @@ pub use gedcom::{
 };
 pub use history::{resolve_selection, History, Restored, DEFAULT_HISTORY_CAPACITY};
 pub use layout::{Junction, LayoutConfig, NodeLayout, Rect, TreeLayout, TreeLayoutEngine};
-pub use model::{MarriageData, Person, PersonData, PersonId, TreeDocument, TreeError, MAX_PARENTS};
+pub use model::{
+    house_color_index, normalize_house, MarriageData, Person, PersonData, PersonId, TreeDocument,
+    TreeError, HOUSE_PALETTE_LEN, MAX_PARENTS,
+};
 pub use names::{complete_gedcom_parts, parse_name, NamePart, NameParts};
 pub use places::{gazetteer, normalize_place, suggest_places, PlaceSource, PlaceSuggestion};
 pub use relationships::{

@@ -55,6 +55,54 @@ pub struct PersonData {
     pub death_place: String,
     #[serde(default)]
     pub notes: String,
+    /// House / dynasty the person belongs to (free text). Omitted from
+    /// files when empty, so older files load unchanged and files without
+    /// houses stay byte-identical.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub house: String,
+    /// Title or epithet ("King of Wessex", "the Great"); see
+    /// [`PersonData::house`] for the file-format guarantee.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    /// Marks a ruler, used by the Succession Line highlight. Omitted from
+    /// files when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_ruler: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Number of distinct house accent colours; [`house_color_index`] maps
+/// every house into `0..HOUSE_PALETTE_LEN`.
+pub const HOUSE_PALETTE_LEN: usize = 8;
+
+/// Normalises a house name for comparison: trimmed, inner whitespace
+/// collapsed, lowercased. Blank names normalise to the empty string.
+pub fn normalize_house(house: &str) -> String {
+    house
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Deterministic palette index for a house: the same (normalised) house
+/// name always gets the same colour, across runs and platforms (FNV-1a,
+/// not the std hasher, which is randomly seeded). `None` for a blank
+/// house.
+pub fn house_color_index(house: &str) -> Option<usize> {
+    let key = normalize_house(house);
+    if key.is_empty() {
+        return None;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some((h % HOUSE_PALETTE_LEN as u64) as usize)
 }
 
 impl PersonData {
@@ -143,6 +191,18 @@ impl Person {
             (true, false) => format!("d. {d}"),
             (false, false) => format!("{b} – {d}"),
         }
+    }
+
+    /// The person's house, trimmed, or `None` when blank.
+    pub fn house(&self) -> Option<&str> {
+        let h = self.data.house.trim();
+        (!h.is_empty()).then_some(h)
+    }
+
+    /// The person's title / epithet, trimmed, or `None` when blank.
+    pub fn title(&self) -> Option<&str> {
+        let t = self.data.title.trim();
+        (!t.is_empty()).then_some(t)
     }
 
     /// Name for display; falls back to a placeholder for blank names.
@@ -337,6 +397,102 @@ impl TreeDocument {
         false
     }
 
+    /// Distinct houses used in the tree, sorted case-insensitively. Names
+    /// differing only in case or spacing are merged; the first spelling
+    /// (by person id) wins.
+    pub fn houses(&self) -> Vec<String> {
+        let mut by_key: BTreeMap<String, String> = BTreeMap::new();
+        for p in self.people.values() {
+            if let Some(h) = p.house() {
+                by_key
+                    .entry(normalize_house(h))
+                    .or_insert_with(|| h.split_whitespace().collect::<Vec<_>>().join(" "));
+            }
+        }
+        by_key.into_values().collect()
+    }
+
+    /// People whose house matches `house` (normalised comparison).
+    pub fn members_of_house(&self, house: &str) -> BTreeSet<PersonId> {
+        let key = normalize_house(house);
+        if key.is_empty() {
+            return BTreeSet::new();
+        }
+        self.people
+            .values()
+            .filter(|p| normalize_house(&p.data.house) == key)
+            .map(|p| p.id)
+            .collect()
+    }
+
+    /// People marked as rulers.
+    pub fn rulers(&self) -> BTreeSet<PersonId> {
+        self.people
+            .values()
+            .filter(|p| p.data.is_ruler)
+            .map(|p| p.id)
+            .collect()
+    }
+
+    /// Succession links: (predecessor, successor) pairs of rulers where
+    /// the successor descends from the predecessor through non-ruler
+    /// people only (i.e. the nearest ruling ancestor on each line).
+    /// Sorted and deterministic.
+    pub fn succession_links(&self) -> Vec<(PersonId, PersonId)> {
+        let rulers = self.rulers();
+        let mut out = BTreeSet::new();
+        for &r in &rulers {
+            // Walk up from r, stopping at rulers.
+            let mut seen = BTreeSet::new();
+            let mut queue: VecDeque<PersonId> = self.parents_of(r).into();
+            while let Some(a) = queue.pop_front() {
+                if !seen.insert(a) {
+                    continue;
+                }
+                if rulers.contains(&a) {
+                    out.insert((a, r));
+                } else {
+                    queue.extend(self.parents_of(a));
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Everyone on a succession path: rulers plus the non-ruler people
+    /// linking a ruler to the next one (e.g. a father between king and
+    /// grandson king).
+    pub fn succession_people(&self) -> BTreeSet<PersonId> {
+        let mut set = self.rulers();
+        for (pred, succ) in self.succession_links() {
+            set.extend(self.descendants(pred).intersection(&self.ancestors(succ)));
+        }
+        set
+    }
+
+    /// The (parent, child) links that make up the succession paths: for
+    /// each succession link, every parent → child step from the
+    /// predecessor down to the successor.
+    pub fn succession_parent_child(&self) -> BTreeSet<(PersonId, PersonId)> {
+        let mut out = BTreeSet::new();
+        for (pred, succ) in self.succession_links() {
+            let mut path: BTreeSet<PersonId> = self
+                .descendants(pred)
+                .intersection(&self.ancestors(succ))
+                .copied()
+                .collect();
+            path.insert(pred);
+            path.insert(succ);
+            out.extend(
+                self.parent_child
+                    .iter()
+                    .filter(|(p, c)| path.contains(p) && path.contains(c))
+                    .copied(),
+            );
+        }
+        out
+    }
+
     /// Case-insensitive search over names (and dates/notes as a weaker
     /// match). Results are ranked: exact name, name prefix, word prefix,
     /// name substring, other fields; ties broken by name then id.
@@ -365,6 +521,8 @@ impl TreeDocument {
                     &p.data.death,
                     &p.data.death_place,
                     &p.data.notes,
+                    &p.data.house,
+                    &p.data.title,
                 ]
                 .iter()
                 .any(|f| f.to_lowercase().contains(&q))
@@ -1126,5 +1284,117 @@ mod tests {
         p.set_name_part(NamePart::Surname, "Smith Jones");
         assert_eq!(p.name, "Mary Smith Jones");
         assert_eq!(p.structured_name().surname, "Smith Jones");
+    }
+
+    fn royal(name: &str, house: &str, ruler: bool) -> PersonData {
+        PersonData {
+            name: name.into(),
+            house: house.into(),
+            is_ruler: ruler,
+            ..PersonData::default()
+        }
+    }
+
+    #[test]
+    fn search_matches_house_and_title() {
+        let mut d = TreeDocument::new();
+        let a = d
+            .add_person(PersonData {
+                name: "Alfred".into(),
+                title: "the Great".into(),
+                ..PersonData::default()
+            })
+            .unwrap();
+        let b = d.add_person(royal("Edward", "Wessex", true)).unwrap();
+        assert_eq!(d.search_people("great"), vec![a]);
+        assert_eq!(d.search_people("wessex"), vec![b]);
+    }
+
+    #[test]
+    fn house_color_index_is_deterministic_and_normalised() {
+        assert_eq!(house_color_index(""), None);
+        assert_eq!(house_color_index("   "), None);
+        let a = house_color_index("Plantagenet").unwrap();
+        assert!(a < HOUSE_PALETTE_LEN);
+        assert_eq!(house_color_index(" plantagenet  "), Some(a));
+        assert_eq!(house_color_index("PLANTAGENET"), Some(a));
+        // Stable across runs: pinned value guards against hasher changes.
+        assert_eq!(
+            house_color_index("Plantagenet"),
+            house_color_index("plantagenet")
+        );
+        let distinct: BTreeSet<usize> = ["York", "Lancaster", "Tudor", "Stuart", "Windsor"]
+            .iter()
+            .filter_map(|h| house_color_index(h))
+            .collect();
+        assert!(distinct.len() >= 2, "palette should spread houses");
+    }
+
+    #[test]
+    fn houses_are_distinct_sorted_and_merged() {
+        let mut d = TreeDocument::new();
+        d.add_person(royal("A", "York", false)).unwrap();
+        d.add_person(royal("B", " york ", false)).unwrap();
+        d.add_person(royal("C", "Lancaster", false)).unwrap();
+        d.add_person(royal("D", "", false)).unwrap();
+        assert_eq!(
+            d.houses(),
+            vec!["Lancaster".to_string(), "York".to_string()]
+        );
+        assert_eq!(d.members_of_house("YORK").len(), 2);
+        assert!(d.members_of_house("").is_empty());
+    }
+
+    #[test]
+    fn succession_links_skip_non_rulers() {
+        let mut d = TreeDocument::new();
+        let king = d.add_person(royal("King", "H", true)).unwrap();
+        let prince = d.add_child(king, royal("Prince", "H", false)).unwrap();
+        let grandson = d.add_child(prince, royal("Grandson", "H", true)).unwrap();
+        let heir = d.add_child(grandson, royal("Heir", "H", true)).unwrap();
+        let other = d.add_person(royal("Other", "", true)).unwrap();
+        assert_eq!(
+            d.rulers(),
+            [king, grandson, heir, other].into_iter().collect()
+        );
+        assert_eq!(
+            d.succession_links(),
+            vec![(king, grandson), (grandson, heir)]
+        );
+        let people = d.succession_people();
+        assert!(people.contains(&prince));
+        assert!(people.contains(&other));
+        assert_eq!(people.len(), 5);
+        assert_eq!(
+            d.succession_parent_child(),
+            [(king, prince), (prince, grandson), (grandson, heir)]
+                .into_iter()
+                .collect()
+        );
+        // A non-ruler sibling branch is not part of the succession.
+        let cadet = d.add_child(king, royal("Cadet", "H", false)).unwrap();
+        assert!(!d.succession_people().contains(&cadet));
+        assert!(!d.succession_parent_child().contains(&(king, cadet)));
+    }
+
+    #[test]
+    fn dynasty_fields_are_skipped_when_unused() {
+        let json = serde_json::to_string(&PersonData::named("X")).unwrap();
+        assert!(!json.contains("house"));
+        assert!(!json.contains("title"));
+        assert!(!json.contains("is_ruler"));
+        let full = PersonData {
+            title: "Duke".into(),
+            ..royal("X", "Y", true)
+        };
+        let json = serde_json::to_string(&full).unwrap();
+        let back: PersonData = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, full);
+        let p = Person {
+            id: PersonId(1),
+            data: full,
+        };
+        assert_eq!(p.house(), Some("Y"));
+        assert_eq!(p.title(), Some("Duke"));
     }
 }

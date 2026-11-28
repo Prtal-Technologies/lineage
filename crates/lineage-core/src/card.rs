@@ -1,7 +1,12 @@
 //! Text shown on a person card, shared by the live canvas and the image
 //! exports so both draw exactly the same lines in the same places.
 //!
-//! A card shows the person's name and up to two date lines. When the
+//! A card shows the person's name, an optional "title · house" line and
+//! up to two date lines. Rulers get a crown badge in the top-right corner
+//! (the name line keeps clear of it) and people with a house get an
+//! accent bar along the card's left edge, coloured by
+//! [`crate::model::house_color_index`]; see [`crown_parts`] and
+//! [`HOUSE_BAR_WIDTH`]. When the
 //! whole life span (`birth – death`) fits on one line it stays on one;
 //! otherwise it is split into `b. <birth>` and `d. <death>` so full dates
 //! such as "February 15, 1944" and "September 28, 2020" are never cut.
@@ -18,6 +23,29 @@ pub const NAME_SIZE: f32 = 14.0;
 pub const DATE_SIZE: f32 = 11.0;
 /// Horizontal space kept free on each side of the card's text.
 pub const TEXT_PADDING: f32 = 12.0;
+/// Font size of the title / house line, in world units at zoom 1.
+pub const SUBTITLE_SIZE: f32 = 9.5;
+/// Width of the house accent bar along a card's left edge.
+pub const HOUSE_BAR_WIDTH: f32 = 5.0;
+/// Size (width) of the ruler crown badge.
+pub const CROWN_SIZE: f32 = 12.0;
+/// Distance of the crown's centre from the card's top-right corner.
+pub const CROWN_INSET: (f32, f32) = (13.0, 11.0);
+/// Extra room the name line keeps free on each side on a ruler's card
+/// so it never runs under the crown (kept symmetric so the name stays
+/// centred).
+pub const RULER_NAME_INSET: f32 = 8.0;
+/// House accent colours (`0xRRGGBB`) for light backgrounds, indexed by
+/// [`crate::model::house_color_index`]. Used by the image exports and the
+/// light canvas theme; each keeps at least 3:1 contrast against a white
+/// card.
+pub const HOUSE_ACCENTS_LIGHT: [u32; crate::model::HOUSE_PALETTE_LEN] = [
+    0xB03A2E, 0x1F618D, 0x1E8449, 0x7D3C98, 0x9C640C, 0x117A65, 0xA04000, 0x5D6D7E,
+];
+/// Ruler crown colour (`0xRRGGBB`) for light backgrounds.
+pub const CROWN_LIGHT: u32 = 0x9A6B00;
+/// Separator between title and house on the subtitle line.
+pub const SUBTITLE_SEPARATOR: &str = " · ";
 /// Vertical distance between the centres of two stacked date lines.
 const DATE_LINE_STEP: f32 = 16.5;
 /// Appended to text shortened to fit.
@@ -33,6 +61,8 @@ pub struct CardText {
     pub name: String,
     /// Zero, one or two date lines, top to bottom.
     pub dates: Vec<String>,
+    /// The (possibly truncated) "title · house" line, if either is set.
+    pub subtitle: Option<String>,
 }
 
 impl CardText {
@@ -40,28 +70,91 @@ impl CardText {
     /// measuring text with `measure`.
     pub fn new(person: &Person, card_w: f32, measure: &mut Measure<'_>) -> Self {
         let room = text_room(card_w);
-        let name = fit(person.display_name(), NAME_SIZE, room, measure);
+        let name_room = if person.data.is_ruler {
+            (room - 2.0 * RULER_NAME_INSET).max(0.0)
+        } else {
+            room
+        };
+        let name = fit(person.display_name(), NAME_SIZE, name_room, measure);
         let dates = date_lines(&person.data.birth, &person.data.death, card_w, measure);
-        Self { name, dates }
+        let subtitle = subtitle_line(person).map(|s| fit(&s, SUBTITLE_SIZE, room, measure));
+        Self {
+            name,
+            dates,
+            subtitle,
+        }
     }
 
     /// Vertical offset of the name line's centre from the card centre.
     pub fn name_offset(&self) -> f32 {
+        match (self.subtitle.is_some(), self.dates.len()) {
+            (false, 0) => 0.0,
+            (false, 1) => -9.0,
+            (false, _) => -16.0,
+            (true, 0) => -7.0,
+            (true, 1) => -15.0,
+            (true, _) => -19.0,
+        }
+    }
+
+    /// Vertical offset of the subtitle line's centre from the card
+    /// centre (meaningful only when [`CardText::subtitle`] is set).
+    pub fn subtitle_offset(&self) -> f32 {
         match self.dates.len() {
-            0 => 0.0,
-            1 => -9.0,
-            _ => -16.0,
+            0 => 9.0,
+            1 => 0.5,
+            _ => -5.5,
         }
     }
 
     /// Vertical offsets of each date line's centre from the card centre.
     pub fn date_offsets(&self) -> Vec<f32> {
+        let sub = self.subtitle.is_some();
         match self.dates.len() {
             0 => Vec::new(),
+            1 if sub => vec![15.0],
             1 => vec![11.0],
+            n if sub => (0..n).map(|i| 7.5 + i as f32 * 13.0).collect(),
             n => (0..n).map(|i| 3.0 + i as f32 * DATE_LINE_STEP).collect(),
         }
     }
+}
+
+/// The untruncated "title · house" line of `person`, or `None` when both
+/// are blank.
+pub fn subtitle_line(person: &Person) -> Option<String> {
+    match (person.title(), person.house()) {
+        (None, None) => None,
+        (Some(t), None) => Some(t.split_whitespace().collect::<Vec<_>>().join(" ")),
+        (None, Some(h)) => Some(h.split_whitespace().collect::<Vec<_>>().join(" ")),
+        (Some(t), Some(h)) => Some(format!(
+            "{}{SUBTITLE_SEPARATOR}{}",
+            t.split_whitespace().collect::<Vec<_>>().join(" "),
+            h.split_whitespace().collect::<Vec<_>>().join(" ")
+        )),
+    }
+}
+
+/// The ruler crown as convex polygons (a band and three spikes), in
+/// world units, for a card whose top-right corner is `(right, top)`.
+/// Renderers fill every part in one colour; splitting it keeps each part
+/// convex so the canvas can fill them directly.
+pub fn crown_parts(right: f32, top: f32) -> Vec<Vec<(f32, f32)>> {
+    let (cx, cy) = (right - CROWN_INSET.0, top + CROWN_INSET.1);
+    let s = CROWN_SIZE;
+    let unit: [&[(f32, f32)]; 4] = [
+        &[(-0.5, 0.12), (0.5, 0.12), (0.5, 0.42), (-0.5, 0.42)],
+        &[(-0.5, 0.12), (-0.5, -0.38), (-0.14, 0.12)],
+        &[(-0.24, 0.12), (0.0, -0.45), (0.24, 0.12)],
+        &[(0.14, 0.12), (0.5, -0.38), (0.5, 0.12)],
+    ];
+    unit.iter()
+        .map(|part| {
+            part.iter()
+                .map(|&(x, y)| (cx + x * s, cy + y * s))
+                .collect()
+        })
+        .collect()
 }
 
 /// Width available to one text line on a card `card_w` units wide,
@@ -200,23 +293,93 @@ mod tests {
     #[test]
     fn offsets_match_line_count_and_stay_inside_the_card() {
         let h = LayoutConfig::default().node_height;
-        for n in 0..=2 {
-            let t = CardText {
-                name: "N".into(),
-                dates: vec!["d".into(); n],
-            };
-            let offs = t.date_offsets();
-            assert_eq!(offs.len(), n);
-            let top = t.name_offset() - NAME_SIZE / 2.0;
-            let bottom = offs
-                .last()
-                .map_or(t.name_offset() + NAME_SIZE / 2.0, |o| o + DATE_SIZE / 2.0);
-            assert!(top >= -h / 2.0 + 6.0, "{n} lines: top {top}");
-            assert!(bottom <= h / 2.0 - 6.0, "{n} lines: bottom {bottom}");
-            let mut prev = t.name_offset() + NAME_SIZE / 2.0;
-            for o in offs {
-                assert!(o - DATE_SIZE / 2.0 >= prev, "{n} lines overlap");
-                prev = o + DATE_SIZE / 2.0;
+        for sub in [false, true] {
+            for n in 0..=2 {
+                let t = CardText {
+                    name: "N".into(),
+                    dates: vec!["d".into(); n],
+                    subtitle: sub.then(|| "s".into()),
+                };
+                let offs = t.date_offsets();
+                assert_eq!(offs.len(), n);
+                let top = t.name_offset() - NAME_SIZE / 2.0;
+                let mut lines = vec![(t.name_offset(), NAME_SIZE)];
+                if sub {
+                    lines.push((t.subtitle_offset(), SUBTITLE_SIZE));
+                }
+                lines.extend(offs.iter().map(|&o| (o, DATE_SIZE)));
+                let (lo, ls) = *lines.last().unwrap();
+                let bottom = lo + ls / 2.0;
+                assert!(top >= -h / 2.0 + 6.0, "{n} lines: top {top}");
+                assert!(bottom <= h / 2.0 - 6.0, "{n} lines: bottom {bottom}");
+                for w in lines.windows(2) {
+                    let (a, asz) = w[0];
+                    let (b, bsz) = w[1];
+                    assert!(b - bsz / 2.0 >= a + asz / 2.0, "{sub} {n} lines overlap");
+                }
+            }
+        }
+    }
+
+    fn royal(title: &str, house: &str, ruler: bool) -> Person {
+        Person {
+            id: crate::PersonId(1),
+            data: crate::PersonData {
+                name: "W".repeat(40),
+                title: title.into(),
+                house: house.into(),
+                is_ruler: ruler,
+                ..crate::PersonData::default()
+            },
+        }
+    }
+
+    #[test]
+    fn subtitle_joins_title_and_house_and_fits() {
+        let p = royal(" King  of\nWessex ", "House of Wessex", false);
+        assert_eq!(
+            subtitle_line(&p).as_deref(),
+            Some("King of Wessex · House of Wessex")
+        );
+        assert_eq!(
+            subtitle_line(&royal("", " Tudor ", false)).as_deref(),
+            Some("Tudor")
+        );
+        assert_eq!(
+            subtitle_line(&royal("Duke", "", false)).as_deref(),
+            Some("Duke")
+        );
+        assert_eq!(subtitle_line(&royal(" ", "", false)), None);
+        let long = royal(&"M".repeat(80), "House", false);
+        let t = CardText::new(&long, W, &mut fake);
+        let sub = t.subtitle.unwrap();
+        assert!(sub.ends_with(ELLIPSIS));
+        assert!(fake(&sub, SUBTITLE_SIZE) <= text_room(W));
+    }
+
+    #[test]
+    fn ruler_names_keep_clear_of_the_crown() {
+        let ruler = CardText::new(&royal("", "", true), W, &mut fake);
+        let plain = CardText::new(&royal("", "", false), W, &mut fake);
+        let room = text_room(W) - 2.0 * RULER_NAME_INSET;
+        assert!(fake(&ruler.name, NAME_SIZE) <= room);
+        assert!(ruler.name.chars().count() < plain.name.chars().count());
+        // The name's right end stays left of the crown's left edge.
+        let half = fake(&ruler.name, NAME_SIZE) / 2.0;
+        let crown_left = W - CROWN_INSET.0 - CROWN_SIZE / 2.0;
+        assert!(W / 2.0 + half <= crown_left, "{half}");
+    }
+
+    #[test]
+    fn crown_parts_sit_inside_the_card_corner() {
+        let h = LayoutConfig::default().node_height;
+        let parts = crown_parts(W, 0.0);
+        assert_eq!(parts.len(), 4);
+        for part in &parts {
+            assert!(part.len() >= 3);
+            for &(x, y) in part {
+                assert!(x > W / 2.0 && x < W - 2.0, "{x}");
+                assert!(y > 2.0 && y < h / 2.0, "{y}");
             }
         }
     }

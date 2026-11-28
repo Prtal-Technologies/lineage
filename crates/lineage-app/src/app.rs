@@ -106,6 +106,10 @@ enum TextField {
     Death,
     DeathPlace,
     Notes,
+    /// House / dynasty (with autocomplete from the tree's houses).
+    House,
+    /// Title or epithet.
+    Title,
     /// One structured part of the name (an override of the parsed parts).
     NamePart(NamePart),
     MarriageDate(PersonId),
@@ -114,13 +118,15 @@ enum TextField {
 
 impl TextField {
     /// Fields of the person themself (not of a partnership).
-    const PERSON: [TextField; 11] = [
+    const PERSON: [TextField; 13] = [
         TextField::Name,
         TextField::Birth,
         TextField::BirthPlace,
         TextField::Death,
         TextField::DeathPlace,
         TextField::Notes,
+        TextField::House,
+        TextField::Title,
         TextField::NamePart(NamePart::Prefix),
         TextField::NamePart(NamePart::Given),
         TextField::NamePart(NamePart::SurnamePrefix),
@@ -215,6 +221,10 @@ enum RibbonItem {
     Focus(FocusMode),
     /// Expand every collapsed branch.
     ExpandAll,
+    /// Toggle the Succession highlight of rulers and their links.
+    Succession,
+    /// Menu of the tree's houses, to show only one of them.
+    HouseFilter,
 }
 
 /// A branch focus offered in the ribbon. All but `All` are built around
@@ -317,6 +327,10 @@ const EXPLORE_GROUPS: &[RibbonGroup] = &[
             RibbonItem::ExpandAll,
         ],
     ),
+    group(
+        "Dynasty",
+        &[RibbonItem::Succession, RibbonItem::HouseFilter],
+    ),
     group("Overview", &[RibbonItem::Action(MenuAction::ToggleMinimap)]),
 ];
 
@@ -411,6 +425,8 @@ struct RibbonLayout {
     body_scroll: Option<RibbonScroll>,
     /// Search match navigation: next, then previous.
     search_nav: Vec<Rect>,
+    /// Entries of the open House Filter menu.
+    house_menu: Vec<(String, Rect)>,
 }
 
 /// The ribbon body's horizontal scroll area in the last frame, for tests.
@@ -432,6 +448,16 @@ struct CanvasLayout {
     minimap_view: Option<Rect>,
     badges: Vec<(PersonId, Rect)>,
     show_all: Option<Rect>,
+    /// House accent bars drawn: person, screen rect, colour.
+    house_bars: Vec<(PersonId, Rect, Color32)>,
+    /// Ruler crowns drawn: person and the crown's screen bounds.
+    crowns: Vec<(PersonId, Rect)>,
+    /// Cards outlined by the Succession highlight.
+    succession_cards: Vec<PersonId>,
+    /// Connector segments of the Succession highlight.
+    succession_segments: usize,
+    /// Subtitle ("title · house") lines drawn: person, text, screen rect.
+    subtitles: Vec<(PersonId, String, Rect)>,
 }
 
 /// Width of the ribbon search field: wide enough for its hint text.
@@ -555,12 +581,26 @@ pub struct LineageApp {
     /// Who the canvas shows for `focus` and `collapsed`; recomputed with
     /// the layout.
     view: TreeView,
+    /// Show only one house (and the partners of its members). A view
+    /// setting like `focus`: never part of the document or its history.
+    house_filter: Option<String>,
+    /// Highlight rulers and the succession links between them.
+    succession: bool,
+    /// Distinct houses of the tree for the House field and filter,
+    /// recomputed only after a change.
+    houses_cache: Option<(u64, Arc<Vec<String>>)>,
+    /// Succession people and parent → child links, recomputed only after
+    /// a change.
+    succession_cache: Option<(u64, Arc<SuccessionHighlight>)>,
     /// Whether the overview map sits in the canvas corner.
     show_minimap: bool,
     /// World point the camera glides to (a minimap click).
     pan_target: Option<Pos2>,
     #[cfg(test)]
     canvas_layout: CanvasLayout,
+    /// Where the inspector drew the "Ruler / Succession" box, for tests.
+    #[cfg(test)]
+    ruler_checkbox: Option<Rect>,
     #[cfg(target_os = "macos")]
     native_menu: Option<crate::menu::NativeMenu>,
 }
@@ -626,10 +666,16 @@ impl LineageApp {
             focus: BranchFocus::All,
             collapsed: BTreeSet::new(),
             view: TreeView::default(),
+            house_filter: None,
+            succession: false,
+            houses_cache: None,
+            succession_cache: None,
             show_minimap: true,
             pan_target: None,
             #[cfg(test)]
             canvas_layout: CanvasLayout::default(),
+            #[cfg(test)]
+            ruler_checkbox: None,
             #[cfg(target_os = "macos")]
             native_menu: None,
         };
@@ -671,6 +717,7 @@ impl LineageApp {
         self.text_undo_epoch += 1;
         self.focus = BranchFocus::All;
         self.collapsed.clear();
+        self.house_filter = None;
         self.pan_target = None;
         self.reset_duplicates();
         self.reset_relationship();
@@ -1153,10 +1200,22 @@ impl LineageApp {
             return;
         }
         prune_collapsed(&self.doc, &mut self.collapsed);
-        let view = TreeView::compute(&self.doc, self.focus, &self.collapsed);
+        let mut view = TreeView::compute_with_house(
+            &self.doc,
+            self.focus,
+            &self.collapsed,
+            self.house_filter.as_deref(),
+        );
         if view.anchor_missing {
             self.focus = BranchFocus::All;
             self.status = "The focused person is gone; showing the whole tree".into();
+        }
+        if view.house_missing {
+            if let Some(h) = self.house_filter.take() {
+                self.status = format!("No one belongs to {h} any more; showing every house");
+            }
+            view.house = None;
+            view.house_missing = false;
         }
         self.layout = view.layout(&self.doc, &self.engine);
         self.view = view;
@@ -1227,7 +1286,89 @@ impl LineageApp {
     /// Focus on the whole tree with every branch expanded.
     fn show_all(&mut self) {
         self.collapsed.clear();
+        self.house_filter = None;
         self.set_focus(BranchFocus::All);
+    }
+
+    /// Distinct houses of the tree, recomputed only after a change.
+    fn tree_houses(&mut self) -> Arc<Vec<String>> {
+        match &self.houses_cache {
+            Some((rev, houses)) if *rev == self.revision => houses.clone(),
+            _ => {
+                let houses = Arc::new(self.doc.houses());
+                self.houses_cache = Some((self.revision, houses.clone()));
+                houses
+            }
+        }
+    }
+
+    /// What the Succession highlight marks, recomputed only after a change.
+    fn succession_highlight(&mut self) -> Arc<SuccessionHighlight> {
+        match &self.succession_cache {
+            Some((rev, h)) if *rev == self.revision => h.clone(),
+            _ => {
+                let h = Arc::new(SuccessionHighlight {
+                    rulers: self.doc.rulers(),
+                    people: self.doc.succession_people(),
+                    parent_child: self.doc.succession_parent_child(),
+                });
+                self.succession_cache = Some((self.revision, h.clone()));
+                h
+            }
+        }
+    }
+
+    /// Shows only `house` (and its members' partners), or every house for
+    /// `None`. A view setting: the document and its history are untouched.
+    fn set_house_filter(&mut self, house: Option<String>) {
+        let house = house.filter(|h| !h.trim().is_empty());
+        if house == self.house_filter {
+            return;
+        }
+        self.status = match &house {
+            Some(h) => format!("Showing {h} and partners"),
+            None => "Showing every house".into(),
+        };
+        self.house_filter = house;
+        self.layout_dirty = true;
+        self.fit_requested = true;
+        self.pan_target = None;
+    }
+
+    /// Turns the Succession highlight on or off.
+    fn toggle_succession(&mut self) {
+        self.succession = !self.succession;
+        self.status = if !self.succession {
+            "Succession highlight off".into()
+        } else {
+            match self.doc.rulers().len() {
+                0 => "Succession highlight on: no rulers yet (tick “Ruler / Succession” in the \
+                      Inspector)"
+                    .into(),
+                1 => "Highlighting 1 ruler".into(),
+                n => format!("Highlighting {n} rulers and their succession"),
+            }
+        };
+    }
+
+    /// Sets whether `id` is a ruler, as its own undo step.
+    fn set_ruler(&mut self, id: PersonId, ruler: bool) {
+        let r = self.mutate(|d| {
+            let data = d
+                .person_data_mut(id)
+                .ok_or(lineage_core::TreeError::UnknownPerson(id))?;
+            data.is_ruler = ruler;
+            Ok::<_, lineage_core::TreeError>(())
+        });
+        if r.is_ok() {
+            self.history.drop_last_if_unchanged(&self.doc);
+            self.revision += 1;
+            self.status = if ruler {
+                format!("Marked {} as a ruler", self.name_of(id))
+            } else {
+                format!("{} is no longer marked as a ruler", self.name_of(id))
+            };
+        }
     }
 
     /// Widens the view so `id` is on the canvas: first expands the
@@ -1241,9 +1382,10 @@ impl LineageApp {
             return;
         }
         let ancestors = self.doc.ancestors(id);
-        let steps: [fn(&mut Self, &BTreeSet<PersonId>); 3] = [
+        let steps: [fn(&mut Self, &BTreeSet<PersonId>); 4] = [
             |app, anc| app.collapsed.retain(|c| !anc.contains(c)),
             |app, _| app.collapsed.clear(),
+            |app, _| app.house_filter = None,
             |app, _| app.focus = BranchFocus::All,
         ];
         for step in steps {
@@ -2423,10 +2565,15 @@ impl LineageApp {
             RibbonItem::Focus(FocusMode::All) => true,
             RibbonItem::Focus(_) => self.selected.is_some_and(|id| self.doc.contains(id)),
             RibbonItem::ExpandAll => !self.collapsed.is_empty(),
+            RibbonItem::HouseFilter => {
+                self.house_filter.is_some() || !self.tree_houses().is_empty()
+            }
             _ => true,
         };
         let active = match item {
             RibbonItem::Action(MenuAction::ToggleMinimap) => self.show_minimap,
+            RibbonItem::Succession => self.succession,
+            RibbonItem::HouseFilter => self.house_filter.is_some(),
             RibbonItem::Focus(mode) => FocusMode::of(self.focus.resolve(&self.doc)) == mode,
             _ => false,
         };
@@ -2465,6 +2612,68 @@ impl LineageApp {
                     && !self.modal_open()
                 {
                     self.expand_all();
+                }
+            }
+            RibbonItem::Succession => {
+                if resp
+                    .on_hover_text(
+                        "Highlight rulers and the succession line between them; \
+                         mark rulers in the Inspector",
+                    )
+                    .clicked()
+                    && !self.modal_open()
+                {
+                    self.toggle_succession();
+                }
+            }
+            RibbonItem::HouseFilter => {
+                let hint = match &self.house_filter {
+                    Some(h) => format!("Showing only {h} (and partners); click to change"),
+                    None => "Show only one house and the partners of its members".into(),
+                };
+                let resp = resp
+                    .on_hover_text(hint)
+                    .on_disabled_hover_text("No one in this tree has a house yet");
+                if !self.modal_open() {
+                    let houses = self.tree_houses();
+                    let current = self.house_filter.clone();
+                    let mut chosen = None;
+                    #[cfg(test)]
+                    let mut menu_rects: Vec<(String, Rect)> = Vec::new();
+                    egui::Popup::menu(&resp).show(|ui| {
+                        if ui
+                            .selectable_label(current.is_none(), "All Houses")
+                            .clicked()
+                        {
+                            chosen = Some(None);
+                            ui.close();
+                        }
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .max_height(320.0)
+                            .show(ui, |ui| {
+                                for h in houses.iter() {
+                                    let on = current.as_deref().is_some_and(|c| {
+                                        lineage_core::normalize_house(c)
+                                            == lineage_core::normalize_house(h)
+                                    });
+                                    let r = ui.selectable_label(on, h);
+                                    #[cfg(test)]
+                                    menu_rects.push((h.clone(), r.rect));
+                                    if r.clicked() {
+                                        chosen = Some(Some(h.clone()));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                    });
+                    #[cfg(test)]
+                    {
+                        self.ribbon_layout.house_menu = menu_rects;
+                    }
+                    if let Some(choice) = chosen {
+                        self.set_house_filter(choice);
+                    }
                 }
             }
             RibbonItem::ZoomLevel => {
@@ -2563,6 +2772,7 @@ impl LineageApp {
         }
 
         let places = self.tree_places();
+        let houses = self.tree_houses();
         // Edit a copy so the pre-edit document is still intact when the
         // first keystroke of a session records its undo step.
         if let Some(mut data) = self.doc.person(id).map(|p| p.data.clone()) {
@@ -2608,6 +2818,11 @@ impl LineageApp {
                     track(&r, TextField::DeathPlace);
                     ui.end_row();
                 });
+            let (ruler_toggle, _ruler_box) = dynasty_fields(ui, &mut data, &houses, &mut track);
+            #[cfg(test)]
+            {
+                self.ruler_checkbox = Some(_ruler_box);
+            }
             let mut name_action = None;
             let header = egui::CollapsingHeader::new("Name parts")
                 .id_salt("name_parts")
@@ -2630,6 +2845,8 @@ impl LineageApp {
                 self.edit_text(id, field, data);
             } else if let Some(action) = name_action {
                 self.apply_name_action(id, action);
+            } else if let Some(ruler) = ruler_toggle {
+                self.set_ruler(id, ruler);
             }
         }
 
@@ -2834,6 +3051,7 @@ impl LineageApp {
         let pal = self.palette();
         painter.rect_filled(canvas, 0.0, pal.canvas_bg);
         let highlight = self.relationship_highlight();
+        let succession = self.succession.then(|| self.succession_highlight());
 
         // --- camera requests
         if self.fit_requested && canvas.width() > 1.0 {
@@ -2942,6 +3160,8 @@ impl LineageApp {
         let z = cam.zoom;
         let line = Stroke::new((1.5 * z).clamp(1.0, 3.0), pal.connector);
         let path_line = Stroke::new((3.0 * z).clamp(2.0, 5.0), pal.path_highlight);
+        let succession_line = Stroke::new((3.0 * z).clamp(2.0, 5.0), pal.succession);
+        let mut succession_segments: Vec<[Pos2; 2]> = Vec::new();
         let to_s = |r: lineage_core::Rect| cam.rect_to_screen(canvas, r);
         // Connectors of the relationship path, drawn over the others.
         let mut path_segments: Vec<[Pos2; 2]> = Vec::new();
@@ -3008,6 +3228,20 @@ impl LineageApp {
                         .map(|[p, q]| [to_p(p), to_p(q)]),
                 );
             }
+            if let Some(sh) = &succession {
+                succession_segments.extend(
+                    path_junction_segments(&self.layout, j, &sh.parent_child)
+                        .into_iter()
+                        .map(|[p, q]| [to_p(p), to_p(q)]),
+                );
+            }
+        }
+        #[cfg(test)]
+        {
+            self.canvas_layout.succession_segments = succession_segments.len();
+        }
+        for segment in succession_segments {
+            painter.line_segment(segment, succession_line);
         }
         for segment in path_segments {
             painter.line_segment(segment, path_line);
@@ -3018,6 +3252,7 @@ impl LineageApp {
             self.search_results.iter().copied().collect();
         let name_font = FontId::proportional((card::NAME_SIZE * z).max(1.0));
         let date_font = FontId::proportional((card::DATE_SIZE * z).max(1.0));
+        let subtitle_font = FontId::proportional((card::SUBTITLE_SIZE * z).max(1.0));
         let radius = CornerRadius::same((8.0 * z).clamp(0.0, 255.0) as u8);
         let hover_world = resp.hover_pos().map(|p| cam.to_world(canvas, p));
         let hovered = hover_world.and_then(|w| self.layout.hit_test(w.x, w.y));
@@ -3040,16 +3275,68 @@ impl LineageApp {
             } else {
                 pal.card_fill
             };
+            let in_succession = succession.as_ref().and_then(|sh| {
+                if sh.rulers.contains(&person.id) {
+                    Some(3.0)
+                } else if sh.people.contains(&person.id) {
+                    Some(2.0)
+                } else {
+                    None
+                }
+            });
             let stroke = if selected {
                 Stroke::new(2.5, pal.selection_stroke)
             } else if on_path {
                 Stroke::new(3.0, pal.path_highlight)
             } else if is_hit {
                 Stroke::new(2.0, pal.search_hit)
+            } else if let Some(w) = in_succession {
+                Stroke::new(w, pal.succession)
             } else {
                 Stroke::new(1.0, pal.card_border)
             };
             painter.rect(r, radius, fill, stroke, StrokeKind::Inside);
+            #[cfg(test)]
+            if in_succession.is_some() {
+                self.canvas_layout.succession_cards.push(person.id);
+            }
+            if let Some(i) = lineage_core::house_color_index(&person.data.house) {
+                let color = pal.house_accents[i];
+                let bar = Rect::from_min_max(
+                    r.min,
+                    pos2(
+                        (r.left() + card::HOUSE_BAR_WIDTH * z).min(r.right()),
+                        r.bottom(),
+                    ),
+                );
+                let left_radius = CornerRadius {
+                    nw: radius.nw,
+                    sw: radius.sw,
+                    ne: 0,
+                    se: 0,
+                };
+                painter.rect_filled(bar, left_radius, color);
+                #[cfg(test)]
+                self.canvas_layout.house_bars.push((person.id, bar, color));
+            }
+            if person.data.is_ruler {
+                let world = self.layout.rect(person.id).expect("laid out above");
+                let parts = card::crown_parts(world.right(), world.y);
+                let mut bounds = Rect::NOTHING;
+                for part in parts {
+                    let pts: Vec<Pos2> = part
+                        .into_iter()
+                        .map(|(x, y)| cam.to_screen(canvas, pos2(x, y)))
+                        .collect();
+                    for p in &pts {
+                        bounds.extend_with(*p);
+                    }
+                    painter.add(egui::Shape::convex_polygon(pts, pal.crown, Stroke::NONE));
+                }
+                #[cfg(test)]
+                self.canvas_layout.crowns.push((person.id, bounds));
+                let _ = bounds;
+            }
             if z >= CARD_TEXT_MIN_ZOOM {
                 let text_color = if selected {
                     pal.selected_text
@@ -3066,6 +3353,19 @@ impl LineageApp {
                     name_font.clone(),
                     text_color,
                 );
+                if let Some(sub) = &text.subtitle {
+                    let _sub_rect = painter.text(
+                        r.center() + vec2(0.0, text.subtitle_offset() * z),
+                        Align2::CENTER_CENTER,
+                        sub,
+                        subtitle_font.clone(),
+                        pal.weak_text,
+                    );
+                    #[cfg(test)]
+                    self.canvas_layout
+                        .subtitles
+                        .push((person.id, sub.clone(), _sub_rect));
+                }
                 for (line, dy) in text.dates.iter().zip(text.date_offsets()) {
                     painter.text(
                         r.center() + vec2(0.0, dy * z),
@@ -3174,14 +3474,18 @@ impl LineageApp {
         }
         let pal = self.palette();
         let shown = format!("{} of {} shown", self.view.visible.len(), self.view.total);
-        let text = match self.view.focus.anchor() {
+        let mut text = match self.view.focus.anchor() {
             Some(a) => format!(
                 "{} of {} · {shown}",
                 self.view.focus.label(),
                 self.name_of(a)
             ),
+            None if self.view.house.is_some() => shown,
             None => format!("Branches collapsed · {shown}"),
         };
+        if let Some(h) = &self.view.house {
+            text = format!("House: {h} · {text}");
+        }
         let galley = ui
             .painter()
             .layout_no_wrap(text, FontId::proportional(13.0), pal.text);
@@ -4246,6 +4550,8 @@ fn ribbon_item_icon(item: RibbonItem, theme: Theme) -> RibbonIcon {
             FocusMode::Lineage => RibbonIcon::FocusLineage,
         },
         RibbonItem::ExpandAll => RibbonIcon::ExpandAll,
+        RibbonItem::Succession => RibbonIcon::Succession,
+        RibbonItem::HouseFilter => RibbonIcon::HouseFilter,
     }
 }
 
@@ -4528,6 +4834,8 @@ fn ribbon_item_label(item: RibbonItem, theme: Theme, zoom: f32) -> String {
         }
         .into(),
         RibbonItem::ExpandAll => "Expand All".into(),
+        RibbonItem::Succession => "Succession".into(),
+        RibbonItem::HouseFilter => "House Filter".into(),
     }
 }
 
@@ -4645,6 +4953,53 @@ fn badge_colors(pal: &Palette, collapsed: bool, hovered: bool) -> (Color32, Colo
     }
 }
 
+/// The inspector's "Dynasty & Title" section: House (completing the
+/// tree's houses), Title / Epithet, and the "Ruler / Succession" box.
+/// Text edits go through `track` like the other person fields (and so
+/// join their typing sessions); a toggled box is returned, to be applied
+/// as its own undo step.
+fn dynasty_fields(
+    ui: &mut egui::Ui,
+    data: &mut PersonData,
+    houses: &[String],
+    track: &mut impl FnMut(&egui::Response, TextField),
+) -> (Option<bool>, Rect) {
+    let mut checkbox = Rect::NOTHING;
+    ui.add_space(6.0);
+    ui.strong("Dynasty & Title");
+    let mut toggled = None;
+    egui::Grid::new("dynasty_fields")
+        .num_columns(2)
+        .spacing([8.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("House");
+            let r = house_field(ui, &mut data.house, houses);
+            track(&r, TextField::House);
+            ui.end_row();
+            ui.label("Title / Epithet");
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut data.title)
+                    .id(TextField::Title.widget_id())
+                    .hint_text("e.g. King of Wessex, the Great")
+                    .desired_width(f32::INFINITY),
+            );
+            track(&r, TextField::Title);
+            ui.end_row();
+            ui.label("");
+            let mut ruler = data.is_ruler;
+            let r = ui.checkbox(&mut ruler, "Ruler / Succession").on_hover_text(
+                "Marks a ruler: a crown on the card, and part of the succession \
+                     line when Explore → Succession is on",
+            );
+            checkbox = r.rect;
+            if r.changed() {
+                toggled = Some(ruler);
+            }
+            ui.end_row();
+        });
+    (toggled, checkbox)
+}
+
 /// Whether `path` names a GEDCOM file, by its extension (any case).
 /// A button of the inspector's "Name parts" section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4731,6 +5086,8 @@ fn person_field(data: &PersonData, field: TextField) -> Option<&String> {
         TextField::Death => &data.death,
         TextField::DeathPlace => &data.death_place,
         TextField::Notes => &data.notes,
+        TextField::House => &data.house,
+        TextField::Title => &data.title,
         // Name parts also rewrite the name, so they are never copied alone.
         TextField::NamePart(_) | TextField::MarriageDate(_) | TextField::MarriagePlace(_) => {
             return None
@@ -4746,6 +5103,8 @@ fn person_field_mut(data: &mut PersonData, field: TextField) -> Option<&mut Stri
         TextField::Death => &mut data.death,
         TextField::DeathPlace => &mut data.death_place,
         TextField::Notes => &mut data.notes,
+        TextField::House => &mut data.house,
+        TextField::Title => &mut data.title,
         TextField::NamePart(_) | TextField::MarriageDate(_) | TextField::MarriagePlace(_) => {
             return None
         }
@@ -4787,6 +5146,60 @@ fn place_field(
                             PlaceSource::Gazetteer => suggestion,
                         }
                     })
+                    .collect()
+            },
+        );
+    let mut response = output.text_edit.response.response;
+    if output.accepted.is_some() {
+        response.mark_changed();
+    }
+    response
+}
+
+/// Most suggestions shown below the House field.
+const HOUSE_SUGGESTION_LIMIT: usize = 8;
+
+/// Houses of the tree matching `query` for the House field's popup:
+/// prefix matches first, then other substring matches, each in the
+/// tree's (sorted) order; the exact text typed is not suggested. A blank
+/// query lists every house.
+fn suggest_houses(query: &str, houses: &[String], limit: usize) -> Vec<String> {
+    let q = lineage_core::normalize_house(query);
+    let (mut prefix, mut inner) = (Vec::new(), Vec::new());
+    for h in houses {
+        let key = lineage_core::normalize_house(h);
+        if key == q {
+            continue;
+        }
+        if key.starts_with(&q) {
+            prefix.push(h.clone());
+        } else if key.contains(&q) {
+            inner.push(h.clone());
+        }
+    }
+    prefix.extend(inner);
+    prefix.truncate(limit);
+    prefix
+}
+
+/// The House field: a single-line field completing the houses already
+/// used in the tree. Keys and acceptance work as in [`place_field`].
+fn house_field(ui: &mut egui::Ui, text: &mut String, houses: &[String]) -> egui::Response {
+    let output = egui::CompletionPopup::new(TextField::House.widget_id())
+        .word_boundary(|_| false)
+        .align(egui::RectAlign::BOTTOM_START)
+        .show(
+            ui,
+            egui::TextEdit::singleline(text)
+                .hint_text("e.g. House of Wessex")
+                .desired_width(f32::INFINITY),
+            |query| {
+                if query.word_range.end.0 != query.text.chars().count() {
+                    return Vec::new();
+                }
+                suggest_houses(query.text, houses, HOUSE_SUGGESTION_LIMIT)
+                    .into_iter()
+                    .map(egui::Suggestion::new)
                     .collect()
             },
         );
@@ -4939,6 +5352,14 @@ enum RelationshipAction {
     Jump(PersonId),
     FitPath,
     Clear,
+}
+
+/// Rulers, everyone on a succession path, and its parent → child links.
+#[derive(Debug, Default)]
+struct SuccessionHighlight {
+    rulers: BTreeSet<PersonId>,
+    people: BTreeSet<PersonId>,
+    parent_child: BTreeSet<(PersonId, PersonId)>,
 }
 
 /// What the canvas highlights for the active relationship path.
@@ -5246,6 +5667,7 @@ mod tests {
                     let room = card::text_room(r.w) * z;
                     let lines = [(&text.name, card::NAME_SIZE)]
                         .into_iter()
+                        .chain(text.subtitle.iter().map(|l| (l, card::SUBTITLE_SIZE)))
                         .chain(text.dates.iter().map(|l| (l, card::DATE_SIZE)));
                     for (line, size) in lines {
                         let w = drawn_width(&ctx, line, size, z);
@@ -5287,6 +5709,8 @@ mod tests {
                 TextField::Death => data.death.push(ch),
                 TextField::DeathPlace => data.death_place.push(ch),
                 TextField::Notes => data.notes.push(ch),
+                TextField::House => data.house.push(ch),
+                TextField::Title => data.title.push(ch),
                 TextField::NamePart(part) => {
                     let mut text = data.structured_name().get(part).to_owned();
                     text.push(ch);
@@ -8294,6 +8718,7 @@ mod tests {
                             "Expand All",
                         ],
                     ),
+                    ("Dynasty", &["Succession", "House Filter"]),
                     ("Overview", &["Minimap"]),
                 ],
             ),
@@ -8369,7 +8794,10 @@ mod tests {
 
         click_tab(&mut app, &ctx, RibbonTab::Explore);
         assert_eq!(app.ribbon.tab, RibbonTab::Explore);
-        assert_eq!(group_labels(&app), ["Analyze", "Focus", "Overview"]);
+        assert_eq!(
+            group_labels(&app),
+            ["Analyze", "Focus", "Dynasty", "Overview"]
+        );
         assert_eq!(
             item_labels(&app),
             [
@@ -8380,6 +8808,8 @@ mod tests {
                 "Descendants",
                 "Lineage",
                 "Expand All",
+                "Succession",
+                "House Filter",
                 "Minimap"
             ]
         );
@@ -8453,7 +8883,10 @@ mod tests {
         click_collapse(&mut app, &ctx);
         click_tab(&mut app, &ctx, RibbonTab::Explore);
         assert!(app.ribbon.body_visible(), "another tab expands");
-        assert_eq!(group_labels(&app), ["Analyze", "Focus", "Overview"]);
+        assert_eq!(
+            group_labels(&app),
+            ["Analyze", "Focus", "Dynasty", "Overview"]
+        );
     }
 
     #[test]
@@ -9608,7 +10041,10 @@ mod tests {
         app.ribbon.tab = RibbonTab::Explore;
         narrow_frame(&mut app, &ctx, vec![]);
         narrow_frame(&mut app, &ctx, vec![]);
-        assert_eq!(group_labels(&app), ["Analyze", "Focus", "Overview"]);
+        assert_eq!(
+            group_labels(&app),
+            ["Analyze", "Focus", "Dynasty", "Overview"]
+        );
         let window = Rect::from_min_size(Pos2::ZERO, NARROW);
         let labels: Vec<String> = EXPLORE_GROUPS
             .iter()
@@ -9725,6 +10161,401 @@ mod tests {
                 contrast(p.text, p.ribbon_body) >= 4.5,
                 "{name}: banner text"
             );
+        }
+    }
+
+    // ----- houses, titles and succession ----------------------------------
+
+    /// King → Prince → Grandson (ruler) of house Wessex; the prince's
+    /// wife married in from Mercia; a Mercian ruler with no heirs; a
+    /// commoner with no house.
+    struct Dynasty {
+        king: PersonId,
+        prince: PersonId,
+        wife: PersonId,
+        grandson: PersonId,
+        offa: PersonId,
+        commoner: PersonId,
+    }
+
+    fn royal(name: &str, house: &str, ruler: bool) -> PersonData {
+        PersonData {
+            name: name.into(),
+            house: house.into(),
+            is_ruler: ruler,
+            ..PersonData::default()
+        }
+    }
+
+    fn dynasty_app() -> (LineageApp, Dynasty) {
+        let mut d = TreeDocument::new();
+        let king = d.add_person(royal("Alfred", "Wessex", true)).unwrap();
+        let prince = d.add_child(king, royal("Edward", "Wessex", false)).unwrap();
+        let wife = d
+            .add_partner(prince, royal("Ælfflæd", "Mercia", false))
+            .unwrap();
+        let grandson = d
+            .add_child_with(prince, Some(wife), royal("Æthelstan", "Wessex", true))
+            .unwrap();
+        let offa = d.add_person(royal("Offa", "Mercia", true)).unwrap();
+        let commoner = d.add_person(PersonData::named("Commoner")).unwrap();
+        d.person_data_mut(king).unwrap().title = "King of Wessex".into();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        (
+            app,
+            Dynasty {
+                king,
+                prince,
+                wife,
+                grandson,
+                offa,
+                commoner,
+            },
+        )
+    }
+
+    fn data_of(app: &LineageApp, id: PersonId) -> PersonData {
+        app.doc.person(id).unwrap().data.clone()
+    }
+
+    #[test]
+    fn house_and_title_fields_coalesce_and_undo_redo() {
+        let (mut app, a) = app_with_person();
+        let start = app.history.undo_len();
+        type_into(&mut app, a, TextField::House, "Wessex");
+        assert_eq!(app.history.undo_len(), start + 1, "one step per session");
+        type_into(&mut app, a, TextField::Title, "the Great");
+        assert_eq!(app.history.undo_len(), start + 2, "new field, new step");
+        app.end_text_edit();
+        let p = data_of(&app, a);
+        assert_eq!(
+            (p.house.as_str(), p.title.as_str()),
+            ("Wessex", "the Great")
+        );
+        assert_eq!(
+            app.doc.search_people("wessex"),
+            vec![a],
+            "search matches house"
+        );
+        app.undo();
+        assert_eq!(data_of(&app, a).title, "");
+        assert_eq!(data_of(&app, a).house, "Wessex");
+        app.undo();
+        assert_eq!(data_of(&app, a).house, "");
+        app.redo();
+        app.redo();
+        assert_eq!(data_of(&app, a).title, "the Great");
+    }
+
+    #[test]
+    fn ruler_checkbox_is_its_own_undo_step() {
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        let start = app.history.undo_len();
+        let rect = app.ruler_checkbox.expect("inspector shows the ruler box");
+        click_at(&mut app, &ctx, rect.center());
+        assert!(data_of(&app, a).is_ruler, "clicking ticks the box");
+        assert_eq!(app.history.undo_len(), start + 1);
+        app.undo();
+        assert!(!data_of(&app, a).is_ruler);
+        app.redo();
+        assert!(data_of(&app, a).is_ruler);
+        // Setting the same value again records nothing.
+        app.set_ruler(a, true);
+        assert_eq!(app.history.undo_len(), start + 1);
+        // Typing then ticking: two separate steps, typing undone last.
+        type_into(&mut app, a, TextField::Title, "Duke");
+        app.set_ruler(a, false);
+        assert_eq!(app.history.undo_len(), start + 3);
+        app.undo();
+        assert!(data_of(&app, a).is_ruler);
+        assert_eq!(data_of(&app, a).title, "Duke");
+    }
+
+    #[test]
+    fn house_field_completes_houses_of_the_tree() {
+        let (mut app, d) = dynasty_app();
+        app.selected = Some(d.commoner);
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::House, "mer");
+        assert!(popup_rect(&ctx, TextField::House).is_some(), "popup open");
+        let start = app.history.undo_len();
+        press(&mut app, &ctx, Key::Tab, Modifiers::NONE);
+        assert_eq!(data_of(&app, d.commoner).house, "Mercia");
+        assert_eq!(
+            app.history.undo_len(),
+            start,
+            "accept joins the typing step"
+        );
+        app.end_text_edit();
+        app.undo();
+        assert_eq!(data_of(&app, d.commoner).house, "");
+    }
+
+    #[test]
+    fn house_suggestions_rank_prefix_first_and_skip_exact() {
+        let houses: Vec<String> = ["Mercia", "Normandy", "Wessex", "York of Mercia"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            suggest_houses("mer", &houses, 8),
+            ["Mercia", "York of Mercia"]
+        );
+        assert_eq!(suggest_houses("MERCIA", &houses, 8), ["York of Mercia"]);
+        assert_eq!(suggest_houses("", &houses, 2), ["Mercia", "Normandy"]);
+        assert!(suggest_houses("zzz", &houses, 8).is_empty());
+    }
+
+    #[test]
+    fn cards_draw_house_bars_crowns_and_subtitles() {
+        let (mut app, d) = dynasty_app();
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        let cl = &app.canvas_layout;
+        let barred: BTreeSet<PersonId> = cl.house_bars.iter().map(|(id, _, _)| *id).collect();
+        assert_eq!(
+            barred,
+            ids(&[d.king, d.prince, d.wife, d.grandson, d.offa]),
+            "every housed card, nobody else"
+        );
+        let pal = app.palette();
+        let color = |id: PersonId| cl.house_bars.iter().find(|b| b.0 == id).unwrap().2;
+        assert_eq!(color(d.king), color(d.grandson), "same house, same colour");
+        assert_eq!(
+            color(d.king),
+            pal.house_accents[lineage_core::house_color_index("Wessex").unwrap()]
+        );
+        let crowned: BTreeSet<PersonId> = cl.crowns.iter().map(|(id, _)| *id).collect();
+        assert_eq!(crowned, ids(&[d.king, d.grandson, d.offa]));
+        let z = app.camera.zoom;
+        for (id, bar, _) in &cl.house_bars {
+            let card = app
+                .camera
+                .rect_to_screen(cl.canvas.unwrap(), app.layout.rect(*id).unwrap());
+            assert!(card.expand(0.5).contains_rect(*bar), "bar inside card");
+            assert!(bar.width() <= card::HOUSE_BAR_WIDTH * z + 0.01);
+        }
+        for (id, crown) in &cl.crowns {
+            let card = app
+                .camera
+                .rect_to_screen(cl.canvas.unwrap(), app.layout.rect(*id).unwrap());
+            assert!(card.contains_rect(*crown), "crown inside card");
+            assert!(crown.center().x > card.center().x && crown.center().y < card.center().y);
+        }
+        let sub = |id: PersonId| {
+            cl.subtitles
+                .iter()
+                .find(|s| s.0 == id)
+                .map(|s| (s.1.clone(), s.2))
+        };
+        assert_eq!(sub(d.king).unwrap().0, "King of Wessex · Wessex");
+        assert_eq!(sub(d.prince).unwrap().0, "Wessex");
+        assert!(sub(d.commoner).is_none());
+        for (id, _, rect) in &cl.subtitles {
+            let card = app
+                .camera
+                .rect_to_screen(cl.canvas.unwrap(), app.layout.rect(*id).unwrap());
+            assert!(card.contains_rect(*rect), "subtitle inside card");
+        }
+    }
+
+    #[test]
+    fn succession_toggle_highlights_rulers_and_their_links() {
+        let (mut app, d) = dynasty_app();
+        let ctx = egui::Context::default();
+        app.ribbon.tab = RibbonTab::Explore;
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.canvas_layout.succession_cards.is_empty(),
+            "off by default"
+        );
+        assert_eq!(app.canvas_layout.succession_segments, 0);
+        let before = app.doc.clone();
+        let undo = app.history.undo_len();
+        click_item(&mut app, &ctx, "Succession");
+        assert!(app.succession);
+        run_frame(&mut app, &ctx, vec![]);
+        let cards: BTreeSet<PersonId> =
+            app.canvas_layout.succession_cards.iter().copied().collect();
+        assert_eq!(cards, ids(&[d.king, d.prince, d.grandson, d.offa]));
+        assert!(
+            !cards.contains(&d.wife),
+            "married-in parent is not on the line"
+        );
+        // King → prince and prince → grandson are highlighted.
+        assert!(app.canvas_layout.succession_segments >= 4);
+        assert_eq!(app.doc, before, "a view setting only");
+        assert_eq!(app.history.undo_len(), undo);
+        // The cache follows edits: un-marking the grandson drops the line.
+        app.set_ruler(d.grandson, false);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.canvas_layout.succession_segments, 0);
+        assert!(!app.canvas_layout.succession_cards.contains(&d.prince));
+        click_item(&mut app, &ctx, "Succession");
+        assert!(!app.succession);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.canvas_layout.succession_cards.is_empty());
+    }
+
+    #[test]
+    fn house_filter_shows_one_house_without_touching_the_document() {
+        let (mut app, d) = dynasty_app();
+        let ctx = egui::Context::default();
+        app.ribbon.tab = RibbonTab::Explore;
+        run_frame(&mut app, &ctx, vec![]);
+        let before = app.doc.clone();
+        let undo = app.history.undo_len();
+        click_item(&mut app, &ctx, "House Filter");
+        assert_eq!(
+            *app.tree_houses(),
+            vec!["Mercia".to_string(), "Wessex".to_string()]
+        );
+        app.set_house_filter(Some("Mercia".into()));
+        run_frame(&mut app, &ctx, vec![]);
+        // Mercians plus their partners (the prince married in).
+        assert_eq!(shown(&app), ids(&[d.wife, d.prince, d.offa]));
+        assert!(
+            app.canvas_layout.show_all.is_some(),
+            "banner names the filter"
+        );
+        assert_eq!(app.doc, before);
+        assert_eq!(app.history.undo_len(), undo);
+        app.set_house_filter(Some("wessex".into()));
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(shown(&app), ids(&[d.king, d.prince, d.wife, d.grandson]));
+        // Revealing someone outside the house drops the filter.
+        app.ensure_visible(d.commoner);
+        assert_eq!(app.house_filter, None);
+        assert!(shown(&app).contains(&d.commoner));
+        // A filter whose house disappears is dropped with a note.
+        app.set_house_filter(Some("Mercia".into()));
+        for id in [d.wife, d.offa] {
+            app.mutate(|doc| {
+                doc.person_data_mut(id).unwrap().house.clear();
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        }
+        app.mark_structure_changed();
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.house_filter, None);
+        assert!(app.status.contains("Mercia"), "{}", app.status);
+        assert_eq!(shown(&app).len(), app.doc.len());
+        // Show All clears the filter too.
+        app.set_house_filter(Some("Wessex".into()));
+        run_frame(&mut app, &ctx, vec![]);
+        let button = app.canvas_layout.show_all.expect("banner");
+        click_at(&mut app, &ctx, button.center());
+        assert_eq!(app.house_filter, None);
+    }
+
+    #[test]
+    fn house_filter_menu_picks_a_house() {
+        let (mut app, d) = dynasty_app();
+        let ctx = egui::Context::default();
+        app.ribbon.tab = RibbonTab::Explore;
+        run_frame(&mut app, &ctx, vec![]);
+        click_item(&mut app, &ctx, "House Filter");
+        run_frame(&mut app, &ctx, vec![]);
+        let menu = app.ribbon_layout.house_menu.clone();
+        let labels: Vec<&str> = menu.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(labels, ["Mercia", "Wessex"]);
+        let found = menu.iter().find(|(l, _)| l == "Wessex").map(|(_, r)| *r);
+        let r = found.expect("menu lists Wessex");
+        click_at(&mut app, &ctx, r.center());
+        assert_eq!(app.house_filter.as_deref(), Some("Wessex"));
+        assert!(!shown(&app).contains(&d.offa));
+    }
+
+    #[test]
+    fn dynasty_controls_are_reachable_at_the_minimum_width() {
+        let (mut app, _) = dynasty_app();
+        let ctx = egui::Context::default();
+        app.ribbon.tab = RibbonTab::Explore;
+        narrow_frame(&mut app, &ctx, vec![]);
+        narrow_frame(&mut app, &ctx, vec![]);
+        let window = Rect::from_min_size(Pos2::ZERO, NARROW);
+        for label in ["House Filter", "Succession"] {
+            let r = scroll_ribbon_to(&mut app, &ctx, label);
+            assert!(window.contains_rect(r), "{label} reachable at 640px");
+        }
+        let r = scroll_ribbon_to(&mut app, &ctx, "Succession");
+        narrow_click(&mut app, &ctx, r.center());
+        assert!(app.succession, "works once scrolled to");
+        assert_eq!(item_size(RibbonItem::Succession), ItemSize::Large);
+        assert_eq!(item_size(RibbonItem::HouseFilter), ItemSize::Large);
+    }
+
+    #[test]
+    fn house_filter_is_disabled_without_houses() {
+        let (mut app, _) = family_app();
+        let ctx = egui::Context::default();
+        app.ribbon.tab = RibbonTab::Explore;
+        run_frame(&mut app, &ctx, vec![]);
+        click_item(&mut app, &ctx, "House Filter");
+        assert_eq!(app.house_filter, None);
+        assert!(app.tree_houses().is_empty());
+    }
+
+    #[test]
+    fn view_settings_keep_legacy_files_byte_identical() {
+        let old = r#"{
+  "format": "lineage",
+  "version": 1,
+  "next_id": 1,
+  "people": [
+    {
+      "id": 1,
+      "name": "A",
+      "birth": "1900",
+      "death": "",
+      "notes": ""
+    }
+  ],
+  "parent_child": [],
+  "partners": []
+}"#;
+        let mut app = LineageApp::new(None);
+        app.replace_document(lineage_core::file::from_json(old).unwrap(), None);
+        let ctx = egui::Context::default();
+        app.toggle_succession();
+        app.selected = Some(PersonId(1));
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(lineage_core::file::to_json(&app.doc), old);
+        // Ticking and unticking the ruler box leaves it identical too.
+        app.set_ruler(PersonId(1), true);
+        assert!(lineage_core::file::to_json(&app.doc).contains("is_ruler"));
+        app.set_ruler(PersonId(1), false);
+        assert_eq!(lineage_core::file::to_json(&app.doc), old);
+    }
+
+    #[test]
+    fn dynasty_marks_render_in_both_themes() {
+        for theme in [Theme::Light, Theme::Dark] {
+            let (mut app, d) = dynasty_app();
+            app.theme = theme;
+            app.succession = true;
+            let ctx = egui::Context::default();
+            run_frame(&mut app, &ctx, vec![]);
+            run_frame(&mut app, &ctx, vec![]);
+            let pal = theme.palette();
+            let bar = app
+                .canvas_layout
+                .house_bars
+                .iter()
+                .find(|b| b.0 == d.king)
+                .unwrap()
+                .2;
+            assert!(pal.house_accents.contains(&bar), "{theme:?} palette used");
+            assert!(crate::theme::contrast(bar, pal.card_fill) >= 3.0);
+            assert!(crate::theme::contrast(pal.crown, pal.card_fill) >= 3.0);
+            assert!(!app.canvas_layout.succession_cards.is_empty());
         }
     }
 }

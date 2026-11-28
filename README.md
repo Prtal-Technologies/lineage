@@ -109,6 +109,18 @@ them partners. Names, dates or places GEDCOM cannot hold verbatim (a literal `/`
 odd whitespace) are written in normalised form plus `_FULLNAME`/`_FULLDATE`/`_FULLPLACE`
 extensions so Lineage
 reads them back exactly; the export lists them, as other programs see only the normalised form.
+Titles / epithets are written as the standard `TITL` (with a `_FULLTITLE` extension when the
+text needs it), and houses and rulers as the Lineage `_HOUSE` / `_RULER Y` extension tags.
+
+Houses, titles and succession: the Inspector's **Dynasty & Title** section holds a **House**
+(completing the houses already in the tree), a **Title / Epithet**, and a **Ruler / Succession**
+box. Cards of people with a house get a colour-coded accent bar (the same house always gets the
+same colour), rulers get a crown badge, and title and house appear on a line under the name, in
+the canvas and in image exports alike. On the **Explore** tab, **Succession** highlights rulers
+and the line of descent linking each ruler to the next, and **House Filter** shows only one house
+and the partners of its members. Both are view settings: they never change the tree, its undo
+history or the saved file. The new fields are left out of `.lineage` files when unused, so older
+files load unchanged and are saved byte-identically.
 
 Image export: the **Export Image / PDF** menu offers **Export PNG…**, **Export SVG…** and
 **Export PDF…**, each saving the whole tree (every person card with name and birth–death dates,

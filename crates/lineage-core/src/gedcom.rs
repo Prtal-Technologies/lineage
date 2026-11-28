@@ -2,7 +2,9 @@
 //!
 //! Import understands the subset of GEDCOM that maps onto the Lineage
 //! model: `INDI` records (name with its `NPFX` / `GIVN` / `SPFX` / `SURN` /
-//! `NSFX` pieces, birth and death date and place, notes),
+//! `NSFX` pieces, birth and death date and place, notes, `TITL` title or
+//! epithet, and the Lineage `_HOUSE` / `_RULER` extensions for house and
+//! ruler status),
 //! `FAM` records (`HUSB`/`WIFE` partners, marriage date and place, `CHIL`
 //! children) and shared `NOTE` / `SNOTE` records. Everything else is skipped and reported as a
 //! non-fatal [`GedcomWarning`]. Data that would violate a
@@ -61,6 +63,17 @@ const FULL_DATE_TAG: &str = "_FULLDATE";
 /// Extension tag under `PLAC` holding the exact Lineage place text when the
 /// standard place value would not read back identically.
 const FULL_PLACE_TAG: &str = "_FULLPLACE";
+
+/// Extension tag under `TITL` holding the exact Lineage title text when the
+/// standard (whitespace-tidied) title would not read back identically.
+const FULL_TITLE_TAG: &str = "_FULLTITLE";
+
+/// Extension tag on `INDI` holding the person's house / dynasty name.
+const HOUSE_TAG: &str = "_HOUSE";
+
+/// Extension tag on `INDI` (value `Y`) marking a ruler for the
+/// succession line.
+const RULER_TAG: &str = "_RULER";
 
 /// Sub-tag of the exact-value extensions naming how their value
 /// is encoded. Without it the value is taken literally.
@@ -639,6 +652,19 @@ impl Importer {
         (name, parts)
     }
 
+    /// Reads a `TITL`: the exact [`FULL_TITLE_TAG`] text if present, else
+    /// the value. Other substructures (`DATE`, `PLAC`, …) are reported.
+    fn read_title(&mut self, node: &Node) -> String {
+        self.extra_children(node, FULL_TITLE_TAG, "INDI.TITL");
+        let full = child(node, FULL_TITLE_TAG).map(|f| self.read_extension(f, "INDI.TITL"));
+        for gc in &node.children {
+            if gc.tag != FULL_TITLE_TAG {
+                self.skip("INDI.TITL", gc);
+            }
+        }
+        full.unwrap_or_else(|| node.text.clone())
+    }
+
     fn read_indi(
         &mut self,
         indi: &Node,
@@ -647,6 +673,7 @@ impl Importer {
         let mut data = PersonData::default();
         let mut memberships = Vec::new();
         let (mut name_seen, mut birt_seen, mut deat_seen) = (false, false, false);
+        let (mut titl_seen, mut house_seen, mut ruler_seen) = (false, false, false);
         let mut note_parts = Vec::new();
         for c in &indi.children {
             match c.tag.as_str() {
@@ -691,6 +718,38 @@ impl Importer {
                     }
                     for gc in &c.children {
                         self.skip(&format!("INDI.{}", c.tag), gc);
+                    }
+                }
+                "TITL" | HOUSE_TAG | RULER_TAG => {
+                    let seen = match c.tag.as_str() {
+                        "TITL" => &mut titl_seen,
+                        HOUSE_TAG => &mut house_seen,
+                        _ => &mut ruler_seen,
+                    };
+                    let path = format!("INDI.{}", c.tag);
+                    if *seen {
+                        self.warnings
+                            .push(GedcomWarning::ExtraValue { line: c.line, path });
+                        continue;
+                    }
+                    *seen = true;
+                    match c.tag.as_str() {
+                        "TITL" => data.title = self.read_title(c),
+                        HOUSE_TAG => data.house = self.read_extension(c, "INDI"),
+                        _ => {
+                            for gc in &c.children {
+                                self.skip(&path, gc);
+                            }
+                            match c.raw.trim().to_ascii_uppercase().as_str() {
+                                "" | "Y" | "YES" | "TRUE" => data.is_ruler = true,
+                                "N" | "NO" | "FALSE" => data.is_ruler = false,
+                                other => self.warnings.push(GedcomWarning::DiscardedValue {
+                                    line: c.line,
+                                    path,
+                                    value: other.to_owned(),
+                                }),
+                            }
+                        }
                     }
                 }
                 // Reconciled with the FAM records after all are read.
@@ -1444,6 +1503,26 @@ pub fn export_gedcom_report(doc: &TreeDocument, version: GedcomVersion) -> Gedco
         ] {
             let subject = format!("{} {label}", p.id);
             w.event(1, tag, &subject, date, place, &mut lossy);
+        }
+        let title = &p.data.title;
+        if !title.trim().is_empty() {
+            let norm = title.split_whitespace().collect::<Vec<_>>().join(" ");
+            w.text(1, "TITL", &norm);
+            if norm != *title {
+                w.extension(2, FULL_TITLE_TAG, title);
+                lossy.push(format!(
+                    "{} title {:?} is written as {:?} for other programs",
+                    p.id, title, norm
+                ));
+            }
+        } else if !title.is_empty() {
+            lossy.push(format!("{} title is only whitespace and is left out", p.id));
+        }
+        if !p.data.house.is_empty() {
+            w.extension(1, HOUSE_TAG, &p.data.house);
+        }
+        if p.data.is_ruler {
+            w.line(1, None, RULER_TAG, "Y");
         }
         if !p.data.notes.is_empty() {
             w.text(1, "NOTE", &p.data.notes);
@@ -2979,5 +3058,91 @@ mod tests {
         assert_eq!(g("AC/DC band"), "AC DC /band/");
         assert_eq!(g("Dr. Ann Lee III"), "Dr. Ann /Lee/ III");
         assert_eq!(g("Jan van der Berg"), "Jan /van der Berg/");
+    }
+
+    fn dynasty() -> TreeDocument {
+        let mut d = TreeDocument::new();
+        let king = d
+            .add_person(PersonData {
+                name: "Alfred".into(),
+                title: "King of Wessex".into(),
+                house: "House of Wessex".into(),
+                is_ruler: true,
+                ..PersonData::default()
+            })
+            .unwrap();
+        d.add_child(
+            king,
+            PersonData {
+                name: "Edward".into(),
+                title: "the  Elder\nII".into(),
+                house: "Wessex \\ @odd\r".into(),
+                ..PersonData::default()
+            },
+        )
+        .unwrap();
+        d.add_person(PersonData::named("Commoner")).unwrap();
+        d
+    }
+
+    #[test]
+    fn titles_houses_and_rulers_round_trip_551_and_70() {
+        let d = dynasty();
+        for version in [GedcomVersion::V551, GedcomVersion::V70] {
+            let export = export_gedcom_report(&d, version);
+            let ged = &export.text;
+            assert!(
+                ged.contains("1 TITL King of Wessex\n1 _HOUSE House of Wessex\n1 _RULER Y\n"),
+                "{ged}"
+            );
+            assert!(
+                ged.contains("1 TITL the Elder II\n2 _FULLTITLE the  Elder\n"),
+                "{ged}"
+            );
+            assert_eq!(ged.matches("_RULER").count(), 1);
+            assert!(export.lossy.iter().any(|l| l.contains("title")));
+            let r = import(ged);
+            assert_eq!(r.warnings, vec![], "{version:?}");
+            assert_eq!(r.document, d, "{version:?}");
+            assert_eq!(export_gedcom_report(&r.document, version), export);
+        }
+    }
+
+    #[test]
+    fn people_without_dynasty_fields_export_no_new_tags() {
+        let d = sample();
+        let ged = export_gedcom(&d);
+        for tag in ["TITL", "_HOUSE", "_RULER", "_FULLTITLE"] {
+            assert!(!ged.contains(tag), "{tag}");
+        }
+    }
+
+    #[test]
+    fn foreign_titles_and_ruler_values_import() {
+        let ged = format!(
+            "{HEAD551}0 @I1@ INDI\n1 NAME Henry /Tudor/\n1 TITL King of England\n2 DATE 1485\n\
+             1 TITL Lord of Ireland\n1 _RULER\n0 @I2@ INDI\n1 NAME Bess\n1 _RULER N\n\
+             1 _HOUSE Tudor\n0 @I3@ INDI\n1 _RULER maybe\n0 TRLR\n"
+        );
+        let r = import(&ged);
+        let p1 = r.document.person(PersonId(1)).unwrap();
+        assert_eq!(p1.data.title, "King of England");
+        assert!(p1.data.is_ruler);
+        let p2 = r.document.person(PersonId(2)).unwrap();
+        assert!(!p2.data.is_ruler);
+        assert_eq!(p2.data.house, "Tudor");
+        assert!(!r.document.person(PersonId(3)).unwrap().data.is_ruler);
+        assert!(r.warnings.contains(&GedcomWarning::ExtraValue {
+            line: 9,
+            path: "INDI.TITL".into()
+        }));
+        assert!(r.warnings.contains(&GedcomWarning::DiscardedValue {
+            line: 16,
+            path: "INDI._RULER".into(),
+            value: "MAYBE".into()
+        }));
+        assert!(r.warnings.iter().any(
+            |w| matches!(w, GedcomWarning::UnsupportedTag { path, .. } if path == "INDI.TITL.DATE")
+        ));
     }
 }

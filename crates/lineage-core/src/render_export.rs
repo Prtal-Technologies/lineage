@@ -26,9 +26,13 @@ use resvg::tiny_skia;
 use resvg::usvg;
 use thiserror::Error;
 
-use crate::card::{CardText, DATE_SIZE, NAME_SIZE};
+use crate::card::{
+    crown_parts, CardText, CROWN_LIGHT, DATE_SIZE, HOUSE_ACCENTS_LIGHT, HOUSE_BAR_WIDTH, NAME_SIZE,
+    SUBTITLE_SIZE,
+};
 use crate::file::write_atomic;
 use crate::layout::{Rect, TreeLayout, TreeLayoutEngine};
+use crate::model::house_color_index;
 use crate::model::TreeDocument;
 
 /// Blank space around the tree in SVG/PNG output, in layout units.
@@ -354,7 +358,8 @@ pub fn missing_glyphs(doc: &TreeDocument) -> Vec<char> {
         chars.extend(
             text.name
                 .chars()
-                .chain(text.dates.iter().flat_map(|d| d.chars())),
+                .chain(text.dates.iter().flat_map(|d| d.chars()))
+                .chain(text.subtitle.iter().flat_map(|d| d.chars())),
         );
     }
     chars
@@ -597,6 +602,29 @@ fn build_svg(doc: &TreeDocument, layout: &TreeLayout, frame: Frame, font: &str) 
              <clipPath id=\"card-clip-{id}\"><rect {card}/></clipPath>\n\
              <g clip-path=\"url(#card-clip-{id})\">\n"
         ));
+        if let Some(i) = house_color_index(&person.data.house) {
+            s.push_str(&format!(
+                "<rect class=\"house-bar\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"#{:06x}\"/>\n",
+                num(r.x + 0.5),
+                num(r.y + 0.5),
+                num(HOUSE_BAR_WIDTH),
+                num(r.h - 1.0),
+                HOUSE_ACCENTS_LIGHT[i]
+            ));
+        }
+        if person.data.is_ruler {
+            s.push_str(&format!(
+                "<g class=\"ruler-crown\" fill=\"#{CROWN_LIGHT:06x}\">\n"
+            ));
+            for part in crown_parts(r.right(), r.y) {
+                let pts: Vec<String> = part
+                    .iter()
+                    .map(|&(x, y)| format!("{},{}", num(x), num(y)))
+                    .collect();
+                s.push_str(&format!("<polygon points=\"{}\"/>\n", pts.join(" ")));
+            }
+            s.push_str("</g>\n");
+        }
         let text = CardText::new(person, r.w, &mut |t, size| measure.width(t, size));
         // Baselines placed so each line's x-height is centred on its slot.
         s.push_str(&format!(
@@ -606,6 +634,15 @@ fn build_svg(doc: &TreeDocument, layout: &TreeLayout, frame: Frame, font: &str) 
             num(NAME_SIZE),
             xml_escape(&text.name)
         ));
+        if let Some(sub) = &text.subtitle {
+            s.push_str(&format!(
+                "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"{DATE_COLOR}\">{}</text>\n",
+                num(cx),
+                num(cy + text.subtitle_offset() + SUBTITLE_SIZE * 0.35),
+                num(SUBTITLE_SIZE),
+                xml_escape(sub)
+            ));
+        }
         for (line, dy) in text.dates.iter().zip(text.date_offsets()) {
             s.push_str(&format!(
                 "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"{DATE_COLOR}\">{}</text>\n",
@@ -1381,5 +1418,143 @@ mod tests {
         assert_eq!(glyph_counts(&parse_svg(&svg).unwrap()).1, 1);
         assert!(missing_glyphs(&family()).is_empty());
         assert!(missing_glyphs(&TreeDocument::new()).is_empty());
+    }
+
+    fn royal_doc() -> TreeDocument {
+        let mut d = TreeDocument::new();
+        let king = d
+            .add_person(PersonData {
+                name: "W".repeat(30),
+                birth: "February 15, 1944".into(),
+                death: "September 28, 2020".into(),
+                title: "King of Somewhere Rather Far Away".into(),
+                house: "House of Windsor".into(),
+                is_ruler: true,
+                ..PersonData::default()
+            })
+            .unwrap();
+        d.add_child(
+            king,
+            PersonData {
+                name: "Prince".into(),
+                house: "House of Windsor".into(),
+                ..PersonData::default()
+            },
+        )
+        .unwrap();
+        d.add_partner(
+            king,
+            PersonData {
+                name: "Consort".into(),
+                birth: "1950".into(),
+                title: "Queen Consort".into(),
+                ..PersonData::default()
+            },
+        )
+        .unwrap();
+        d.add_person(person("Commoner", "1900", "")).unwrap();
+        d
+    }
+
+    #[test]
+    fn houses_titles_and_rulers_are_drawn_in_exports() {
+        let d = royal_doc();
+        let svg = export_tree_svg(&d);
+        let xml = parses(&svg);
+        let color = format!(
+            "#{:06x}",
+            HOUSE_ACCENTS_LIGHT[house_color_index("House of Windsor").unwrap()]
+        );
+        let bars: Vec<_> = xml
+            .descendants()
+            .filter(|n| n.attribute("class") == Some("house-bar"))
+            .collect();
+        assert_eq!(bars.len(), 2, "one bar per housed person");
+        assert!(bars
+            .iter()
+            .all(|b| b.attribute("fill") == Some(color.as_str())));
+        let crowns: Vec<_> = xml
+            .descendants()
+            .filter(|n| n.attribute("class") == Some("ruler-crown"))
+            .collect();
+        assert_eq!(crowns.len(), 1);
+        assert_eq!(
+            crowns[0]
+                .children()
+                .filter(|n| n.has_tag_name("polygon"))
+                .count(),
+            4
+        );
+        let texts = svg_texts(&svg);
+        assert!(texts.iter().any(|t| t == "House of Windsor"));
+        assert!(texts.iter().any(|t| t == "Queen Consort"));
+        assert!(texts
+            .iter()
+            .any(|t| t.starts_with("King of") && t.ends_with('…')));
+        // Name, subtitle and two dates; name + subtitle; name + subtitle +
+        // date; name + date.
+        assert_text_inside_cards(&d, 4 + 2 + 3 + 2);
+        // PNG and PDF render with the same content.
+        assert_pdf(&export_tree_pdf(&d).unwrap());
+        assert!(!export_tree_png(&d).unwrap().is_empty());
+    }
+
+    #[test]
+    fn plain_trees_export_no_house_or_crown_marks() {
+        let svg = export_tree_svg(&family());
+        assert!(!svg.contains("house-bar"));
+        assert!(!svg.contains("ruler-crown"));
+    }
+
+    #[test]
+    fn ruler_name_stays_left_of_the_crown_when_rendered() {
+        let d = royal_doc();
+        let layout = layout_of(&d);
+        let king = layout.rect(crate::PersonId(1)).unwrap();
+        let crown_left = crown_parts(king.right(), king.y)
+            .iter()
+            .flatten()
+            .map(|p| p.0)
+            .fold(f32::INFINITY, f32::min);
+        let frame = Frame::padded(layout.bounds, PADDING);
+        let (rect, lines) = rendered_cards(&d)
+            .into_iter()
+            .find(|(r, _)| {
+                (r.left() - (king.x + frame.tx)).abs() < 2.0
+                    && (r.top() - (king.y + frame.ty)).abs() < 2.0
+            })
+            .expect("king card");
+        let name = lines.first().unwrap();
+        let crown_left_px = crown_left + frame.tx;
+        assert!(
+            name.right() <= crown_left_px,
+            "{name:?} vs crown at {crown_left_px} in {rect:?}"
+        );
+    }
+
+    #[test]
+    fn export_house_and_crown_colours_contrast_with_cards() {
+        fn lum(rgb: u32) -> f64 {
+            let lin = |v: u32| {
+                let v = f64::from(v & 0xff) / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(rgb >> 16) + 0.7152 * lin(rgb >> 8) + 0.0722 * lin(rgb)
+        }
+        fn contrast(a: u32, b: u32) -> f64 {
+            let (la, lb) = (lum(a), lum(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        }
+        let card = u32::from_str_radix(&CARD_FILL[1..], 16).unwrap();
+        for c in HOUSE_ACCENTS_LIGHT.iter().chain([&CROWN_LIGHT]) {
+            assert!(contrast(*c, card) >= 3.0, "#{c:06x}");
+            assert!(contrast(*c, 0xffffff) >= 3.0, "#{c:06x}");
+        }
+        let unique: std::collections::BTreeSet<_> = HOUSE_ACCENTS_LIGHT.iter().collect();
+        assert_eq!(unique.len(), HOUSE_ACCENTS_LIGHT.len());
     }
 }

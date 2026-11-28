@@ -436,81 +436,136 @@ fn parse_inverted(surname: &str, given: &str, suffixes: &[String]) -> NameParts 
 /// parts implied by its `NAME` value, so a partial structure such as
 /// `NAME John /Smith/` + `NPFX Dr.` gives "Dr." / "John" / "Smith".
 ///
-/// Supplied pieces are kept as they are. The value is split at its
-/// slashes into the text before the surname (prefix and given names), the
-/// surname (particle and surname) and the text after it (suffix); a value
-/// without slashes is split as [`parse_name`] would. Words already covered
-/// by a supplied piece (case-insensitive, whole words) are removed first,
-/// and only the words left over fill the parts that were not supplied.
+/// Supplied pieces always win and are kept verbatim. With slashes, each
+/// piece is looked for only in its own part of the value: `NPFX` / `GIVN`
+/// before the slashes, `SPFX` / `SURN` between them, `NSFX` after them
+/// (whole words, case-insensitive). A supplied piece that is not found
+/// there replaces what the value says for that role: the words it
+/// replaces are dropped, never reclassified — only recognised titles
+/// (before) or particles (between) can still fill the companion prefix
+/// part. So `NAME John /Smith/` + `GIVN Jack` gives "Jack Smith", not
+/// "John Jack Smith". A value without slashes has no explicit roles: the
+/// supplied pieces' words are removed wherever they occur and the rest is
+/// split as [`parse_name`] would, filling only parts not supplied.
 pub fn complete_gedcom_parts(value: &str, supplied: &NameParts) -> NameParts {
     let mut out = supplied.normalized();
-    let mut regions = slash_regions(value);
-    if regions.len() == 1 {
-        regions = slash_regions(&parse_name(&regions[0].join(" ")).gedcom_value());
-    }
-    // Remove each supplied piece from the first region holding it.
-    for part in NamePart::ALL {
-        let needle = piece_keys(out.get(part));
-        if needle.is_empty() {
-            continue;
-        }
-        for region in regions.iter_mut() {
-            let keys: Vec<String> = region.iter().map(|t| token_key(t)).collect();
-            if let Some(i) = keys.windows(needle.len()).position(|w| w == needle) {
-                region.drain(i..i + needle.len());
-                break;
-            }
-        }
-    }
-    let missing = |out: &NameParts, p: NamePart| out.get(p).is_empty();
-    match regions.as_slice() {
+    match slash_regions(value).as_slice() {
         [before, surname, after] => {
-            // Prefix and given names.
-            let (pfx, givn) = (
-                missing(&out, NamePart::Prefix),
-                missing(&out, NamePart::Given),
+            let (p, g) = split_role_pair(before, &out.prefix, &out.given, is_prefix, false);
+            let (sp, sn) = split_role_pair(
+                surname,
+                &out.surname_prefix,
+                &out.surname,
+                is_particle,
+                true,
             );
-            if pfx && givn {
-                let n = before.iter().take_while(|t| is_prefix(t)).count();
-                out.prefix = before[..n].join(" ");
-                out.given = before[n..].join(" ");
-            } else if pfx {
-                out.prefix = before.join(" ");
-            } else if givn {
-                out.given = before.join(" ");
-            }
-            // Surname particle and surname.
-            let (spfx, surn) = (
-                missing(&out, NamePart::SurnamePrefix),
-                missing(&out, NamePart::Surname),
-            );
-            if spfx && surn {
-                let mut n = 0;
-                while n + 1 < surname.len() && is_particle(&surname[n]) {
-                    n += 1;
-                }
-                out.surname_prefix = surname[..n].join(" ");
-                out.surname = surname[n..].join(" ");
-            } else if spfx {
-                out.surname_prefix = surname.join(" ");
-            } else if surn {
-                out.surname = surname.join(" ");
-            }
-            if missing(&out, NamePart::Suffix) {
-                out.suffix = after.join(" ");
-            }
+            let sfx = if out.suffix.is_empty() {
+                after.join(" ")
+            } else {
+                out.suffix.clone()
+            };
+            out = NameParts {
+                prefix: p,
+                given: g,
+                surname_prefix: sp,
+                surname: sn,
+                suffix: sfx,
+            };
         }
         [all] => {
+            // Roles as parse_name gives them for the whole value.
             let parsed = parse_name(&all.join(" "));
-            for p in NamePart::ALL {
-                if missing(&out, p) {
-                    *out.get_mut(p) = parsed.get(p).to_owned();
+            let mut words: Vec<(NamePart, String)> = NamePart::ALL
+                .into_iter()
+                .flat_map(|p| {
+                    parsed
+                        .get(p)
+                        .split_whitespace()
+                        .map(move |w| (p, w.to_owned()))
+                })
+                .collect();
+            for part in NamePart::ALL {
+                let needle = piece_keys(out.get(part));
+                let plain: Vec<String> = words.iter().map(|(_, w)| w.clone()).collect();
+                if let Some(i) = find_run(&plain, &needle) {
+                    words.drain(i..i + needle.len());
+                }
+            }
+            // Words left in a supplied part's role are what it replaced.
+            for part in NamePart::ALL {
+                if out.get(part).is_empty() {
+                    let mine: Vec<&str> = words
+                        .iter()
+                        .filter(|(p, _)| *p == part)
+                        .map(|(_, w)| w.as_str())
+                        .collect();
+                    *out.get_mut(part) = mine.join(" ");
                 }
             }
         }
         _ => unreachable!("slash_regions gives one or three regions"),
     }
     out
+}
+
+/// Position of the first whole-word, case-insensitive run of `needle`.
+fn find_run(words: &[String], needle: &[String]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > words.len() {
+        return None;
+    }
+    let keys: Vec<String> = words.iter().map(|t| token_key(t)).collect();
+    keys.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Fills a (prefix-like, main) pair of parts — `NPFX`/`GIVN` or
+/// `SPFX`/`SURN` — from the words of their region. Supplied values are
+/// returned unchanged; see [`complete_gedcom_parts`] for the rules.
+/// `keep_main` keeps at least one word for the main part when both are
+/// missing (a surname is never all particle).
+fn split_role_pair(
+    region: &[String],
+    lead: &str,
+    main: &str,
+    is_lead: fn(&str) -> bool,
+    keep_main: bool,
+) -> (String, String) {
+    let leading = |words: &[String], keep: bool| {
+        let mut n = words.iter().take_while(|w| is_lead(w)).count();
+        if keep && n == words.len() && n > 0 {
+            n -= 1;
+        }
+        n
+    };
+    let mut words = region;
+    if !lead.is_empty() {
+        let needle = piece_keys(lead);
+        words = match find_run(words, &needle) {
+            Some(i) => &words[i + needle.len()..],
+            // Not in the value: the value's own lead words are replaced.
+            None => &words[leading(words, false)..],
+        };
+    }
+    let lead_out = if !lead.is_empty() {
+        lead.to_owned()
+    } else if !main.is_empty() {
+        // Only words before the supplied main part, and only recognised
+        // lead words, can be the missing lead part.
+        let before = match find_run(words, &piece_keys(main)) {
+            Some(i) => &words[..i],
+            None => words,
+        };
+        before[..leading(before, false)].join(" ")
+    } else {
+        words[..leading(words, keep_main)].join(" ")
+    };
+    let main_out = if !main.is_empty() {
+        main.to_owned()
+    } else if !lead.is_empty() {
+        words.join(" ")
+    } else {
+        words[leading(words, keep_main)..].join(" ")
+    };
+    (lead_out, main_out)
 }
 
 /// Words of a GEDCOM `NAME` value: one region without slashes, else the
@@ -761,6 +816,64 @@ mod tests {
                 parts("", "John", "", "Smith", ""),
             ),
             ("", only(NamePart::Given, "Jo"), parts("", "Jo", "", "", "")),
+            // Pieces match only their own region: a repeated word.
+            (
+                "John /John/",
+                only(NamePart::Surname, "John"),
+                parts("", "John", "", "John", ""),
+            ),
+            (
+                "John /John/",
+                only(NamePart::Given, "John"),
+                parts("", "John", "", "John", ""),
+            ),
+            (
+                "Jr. /Jr./ Jr.",
+                only(NamePart::Suffix, "Jr."),
+                parts("", "Jr.", "", "Jr.", "Jr."),
+            ),
+            // A conflicting explicit piece replaces the value's words for
+            // its role; they are not reclassified.
+            (
+                "John /Smith/",
+                only(NamePart::Given, "Jack"),
+                parts("", "Jack", "", "Smith", ""),
+            ),
+            (
+                "Dr. John /Smith/",
+                only(NamePart::Given, "Jack"),
+                parts("Dr.", "Jack", "", "Smith", ""),
+            ),
+            (
+                "Dr. John /Smith/",
+                only(NamePart::Prefix, "Prof."),
+                parts("Prof.", "John", "", "Smith", ""),
+            ),
+            (
+                "John /van Smith/",
+                only(NamePart::Surname, "Jones"),
+                parts("", "John", "van", "Jones", ""),
+            ),
+            (
+                "John /de Smith/",
+                only(NamePart::SurnamePrefix, "van"),
+                parts("", "John", "van", "Smith", ""),
+            ),
+            (
+                "John /Smith/ Jr.",
+                only(NamePart::Suffix, "Sr."),
+                parts("", "John", "", "Smith", "Sr."),
+            ),
+            (
+                "John Smith",
+                only(NamePart::Given, "Jack"),
+                parts("", "Jack", "", "Smith", ""),
+            ),
+            (
+                "Dr. John Smith",
+                only(NamePart::Surname, "Jones"),
+                parts("Dr.", "John", "", "Jones", ""),
+            ),
         ];
         for (value, supplied, want) in cases {
             assert_eq!(c(value, &supplied), want, "{value:?} + {supplied:?}");
@@ -772,6 +885,12 @@ mod tests {
             parts("", "", "van", "", ""),
             parts("Dr.", "Jan", "van der", "Berg", "Jr."),
             parts("", "Jr.", "", "Smith", ""),
+            parts("Sir", "Isaac Newton", "", "", ""),
+            parts("", "Ada", "", "", "Smith"),
+            parts("", "", "", "", "III"),
+            parts("John", "John", "John", "John", "John"),
+            parts("", "Mary", "van", "", ""),
+            parts("Foo", "", "", "Bar", ""),
         ] {
             assert_eq!(c(&p.gedcom_value(), &p), p, "{p:?}");
         }

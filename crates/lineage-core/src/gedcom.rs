@@ -2160,6 +2160,112 @@ mod tests {
         }
     }
 
+    /// Imports `ged`, checks the parts, re-exports unchanged and after
+    /// `edit`, checking each export reads back identically.
+    fn check_name_cycle(
+        version: GedcomVersion,
+        ged: &str,
+        want_name: &str,
+        want_parts: NameParts,
+        unchanged_export: &str,
+        // The part edited, its new value, and the name and export text
+        // expected afterwards.
+        edit: (NamePart, &str, &str, &str),
+    ) -> String {
+        let (part, value, edited_name, edited_export) = edit;
+        let r = import(ged);
+        assert_eq!(r.warnings, vec![], "{version:?}");
+        let p = r.document.person(PersonId(1)).unwrap();
+        assert_eq!(p.data.name, want_name, "{version:?}");
+        assert_eq!(p.data.name_parts, want_parts, "{version:?}");
+        let text = export_gedcom_as(&r.document, version);
+        assert!(text.contains(unchanged_export), "{version:?}\n{text}");
+        assert_eq!(import(&text).document, r.document, "{version:?}");
+        let mut d = r.document.clone();
+        d.person_data_mut(PersonId(1))
+            .unwrap()
+            .set_name_part(part, value);
+        assert_eq!(d.person(PersonId(1)).unwrap().data.name, edited_name);
+        let text = export_gedcom_as(&d, version);
+        assert!(text.contains(edited_export), "{version:?}\n{text}");
+        let back = import(&text);
+        assert_eq!(back.warnings, vec![]);
+        assert_eq!(back.document, d, "{version:?}");
+        text
+    }
+
+    #[test]
+    fn repeated_name_words_match_only_their_own_role_551_and_70() {
+        for (head, version) in [(HEAD551, GedcomVersion::V551), (HEAD70, GedcomVersion::V70)] {
+            check_name_cycle(
+                version,
+                &format!("{head}0 @I1@ INDI\n1 NAME John /John/\n2 SURN John\n0 TRLR\n"),
+                "John John",
+                np("", "John", "", "John", ""),
+                "1 NAME John /John/\n2 GIVN John\n2 SURN John\n0 ",
+                (
+                    NamePart::Given,
+                    "Johann",
+                    "Johann John",
+                    "1 NAME Johann /John/\n2 GIVN Johann\n2 SURN John\n0 ",
+                ),
+            );
+            check_name_cycle(
+                version,
+                &format!(
+                    "{head}0 @I1@ INDI\n1 NAME Jr. /Jr./ Jr.\n2 NSFX Jr.\n2 GIVN Jr.\n0 TRLR\n"
+                ),
+                "Jr. Jr. Jr.",
+                np("", "Jr.", "", "Jr.", "Jr."),
+                "1 NAME Jr. /Jr./ Jr.\n2 GIVN Jr.\n2 SURN Jr.\n2 NSFX Jr.\n0 ",
+                (
+                    NamePart::Surname,
+                    "Junior",
+                    "Jr. Junior Jr.",
+                    "1 NAME Jr. /Junior/ Jr.\n2 GIVN Jr.\n2 SURN Junior\n2 NSFX Jr.\n0 ",
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn conflicting_name_pieces_replace_rather_than_reclassify_551_and_70() {
+        for (head, version) in [(HEAD551, GedcomVersion::V551), (HEAD70, GedcomVersion::V70)] {
+            let text = check_name_cycle(
+                version,
+                &format!("{head}0 @I1@ INDI\n1 NAME John /Smith/\n2 GIVN Jack\n0 TRLR\n"),
+                // The NAME text stays the display name; GIVN wins in the parts.
+                "John Smith",
+                np("", "Jack", "", "Smith", ""),
+                "1 NAME Jack /Smith/\n2 _FULLNAME John Smith\n2 GIVN Jack\n2 SURN Smith\n0 ",
+                (
+                    NamePart::Suffix,
+                    "Jr.",
+                    "Jack Smith Jr.",
+                    "1 NAME Jack /Smith/ Jr.\n2 GIVN Jack\n2 SURN Smith\n2 NSFX Jr.\n0 ",
+                ),
+            );
+            assert!(!text.contains("John"), "replaced given name is gone");
+            check_name_cycle(
+                version,
+                &format!(
+                    "{head}0 @I1@ INDI\n1 NAME Dr. John /de Smith/ Sr.\n2 NPFX Prof.\n\
+                     2 SPFX van\n2 NSFX Jr.\n0 TRLR\n"
+                ),
+                "Dr. John de Smith Sr.",
+                np("Prof.", "John", "van", "Smith", "Jr."),
+                "1 NAME Prof. John /van Smith/ Jr.\n2 _FULLNAME Dr. John de Smith Sr.\n\
+                 2 NPFX Prof.\n2 GIVN John\n2 SPFX van\n2 SURN Smith\n2 NSFX Jr.\n0 ",
+                (
+                    NamePart::Given,
+                    "Johan",
+                    "Prof. Johan van Smith Jr.",
+                    "1 NAME Prof. Johan /van Smith/ Jr.\n2 NPFX Prof.\n2 GIVN Johan\n",
+                ),
+            );
+        }
+    }
+
     #[test]
     fn repeated_or_nested_name_pieces_are_reported() {
         let ged = format!(

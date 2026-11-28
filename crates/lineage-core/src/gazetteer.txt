@@ -1,0 +1,1767 @@
+# Lineage offline gazetteer.
+#
+# Every place is written in full jurisdictions, most specific first, as
+# professional genealogy software records places:
+#   "Chicago, Cook County, Illinois, United States".
+#
+# Line format (blank lines and lines starting with '#' are ignored):
+#   @Country              a country; also clears the current region
+#   =Region               a state / province / constituent country of the
+#                         current country ("=" alone clears the region)
+#   County: City, City    a county (or similar) of the current region, and
+#                         cities in it; the city list may be empty
+#   : City, City          cities directly in the current region (or the
+#                         country when no region is set)
+# Names never contain commas. Each generated place must be unique.
+
+@United States
+=Alabama
+Jefferson County: Birmingham, Bessemer, Hoover
+Mobile County: Mobile, Prichard
+Montgomery County: Montgomery
+Madison County: Huntsville, Madison
+Tuscaloosa County: Tuscaloosa
+Lee County: Auburn, Opelika
+Morgan County: Decatur
+Calhoun County: Anniston
+Etowah County: Gadsden
+Houston County: Dothan
+Dallas County: Selma
+Baldwin County: Bay Minette, Fairhope
+Lauderdale County: Florence
+Shelby County: Columbiana
+=Alaska
+: Anchorage, Juneau, Sitka
+Fairbanks North Star Borough: Fairbanks
+Kenai Peninsula Borough: Kenai, Homer, Seward
+Ketchikan Gateway Borough: Ketchikan
+Matanuska-Susitna Borough: Palmer, Wasilla
+Nome Census Area: Nome
+=Arizona
+Maricopa County: Phoenix, Mesa, Scottsdale, Tempe, Chandler, Glendale
+Pima County: Tucson
+Coconino County: Flagstaff
+Yavapai County: Prescott
+Yuma County: Yuma
+Cochise County: Bisbee, Tombstone, Douglas
+Pinal County: Florence, Casa Grande
+Gila County: Globe
+Mohave County: Kingman
+Navajo County: Holbrook, Winslow
+Apache County: St. Johns
+Santa Cruz County: Nogales
+=Arkansas
+Pulaski County: Little Rock, North Little Rock
+Sebastian County: Fort Smith
+Washington County: Fayetteville, Springdale
+Benton County: Bentonville, Rogers
+Garland County: Hot Springs
+Jefferson County: Pine Bluff
+Craighead County: Jonesboro
+Faulkner County: Conway
+Miller County: Texarkana
+Union County: El Dorado
+Phillips County: Helena
+=California
+Los Angeles County: Los Angeles, Long Beach, Pasadena, Glendale, Santa Monica, Burbank, Pomona, Torrance
+San Diego County: San Diego, Oceanside, Escondido, Chula Vista
+Orange County: Santa Ana, Anaheim, Irvine, Huntington Beach
+San Francisco County: San Francisco
+Alameda County: Oakland, Berkeley, Alameda, Fremont, Hayward
+Santa Clara County: San Jose, Santa Clara, Palo Alto, Sunnyvale
+Sacramento County: Sacramento
+Fresno County: Fresno
+Kern County: Bakersfield
+San Bernardino County: San Bernardino, Ontario, Redlands
+Riverside County: Riverside, Palm Springs
+San Joaquin County: Stockton, Lodi
+Stanislaus County: Modesto
+Contra Costa County: Richmond, Martinez, Concord
+San Mateo County: San Mateo, Redwood City, Daly City
+Sonoma County: Santa Rosa, Petaluma
+Marin County: San Rafael
+Monterey County: Salinas, Monterey
+Santa Barbara County: Santa Barbara
+Ventura County: Ventura, Oxnard
+Tulare County: Visalia
+Humboldt County: Eureka
+Napa County: Napa
+Solano County: Vallejo, Fairfield
+Butte County: Chico, Oroville
+Shasta County: Redding
+Placer County: Auburn, Roseville
+Yolo County: Davis, Woodland
+Santa Cruz County: Santa Cruz, Watsonville
+San Luis Obispo County: San Luis Obispo
+Merced County: Merced
+El Dorado County: Placerville
+=Colorado
+Denver County: Denver
+El Paso County: Colorado Springs
+Arapahoe County: Aurora, Littleton
+Jefferson County: Golden, Lakewood, Arvada
+Boulder County: Boulder, Longmont
+Larimer County: Fort Collins, Loveland
+Pueblo County: Pueblo
+Weld County: Greeley
+Mesa County: Grand Junction
+Adams County: Brighton, Thornton
+Lake County: Leadville
+Teller County: Cripple Creek
+=Connecticut
+Hartford County: Hartford, New Britain, West Hartford, Bristol
+New Haven County: New Haven, Waterbury, Meriden
+Fairfield County: Bridgeport, Stamford, Norwalk, Danbury, Greenwich
+New London County: New London, Norwich
+Litchfield County: Litchfield, Torrington
+Middlesex County: Middletown
+Tolland County: Tolland, Vernon
+Windham County: Windham, Putnam
+=Delaware
+New Castle County: Wilmington, Newark, New Castle
+Kent County: Dover
+Sussex County: Georgetown, Lewes, Seaford
+=District of Columbia
+: Washington, Georgetown
+=Florida
+Miami-Dade County: Miami, Hialeah, Miami Beach, Coral Gables
+Broward County: Fort Lauderdale, Hollywood
+Palm Beach County: West Palm Beach, Boca Raton
+Hillsborough County: Tampa
+Pinellas County: St. Petersburg, Clearwater
+Orange County: Orlando
+Duval County: Jacksonville
+Leon County: Tallahassee
+Alachua County: Gainesville
+Escambia County: Pensacola
+St. Johns County: St. Augustine
+Monroe County: Key West
+Polk County: Lakeland
+Volusia County: Daytona Beach, DeLand
+Lee County: Fort Myers
+Brevard County: Melbourne, Titusville
+Sarasota County: Sarasota
+Manatee County: Bradenton
+Marion County: Ocala
+Collier County: Naples
+=Georgia
+Fulton County: Atlanta
+DeKalb County: Decatur
+Chatham County: Savannah
+Richmond County: Augusta
+Bibb County: Macon
+Muscogee County: Columbus
+Clarke County: Athens
+Cobb County: Marietta
+Dougherty County: Albany
+Lowndes County: Valdosta
+Glynn County: Brunswick
+Floyd County: Rome
+Whitfield County: Dalton
+Hall County: Gainesville
+Baldwin County: Milledgeville
+Gwinnett County: Lawrenceville
+=Hawaii
+Honolulu County: Honolulu, Pearl City, Kailua
+Hawaii County: Hilo, Kailua-Kona
+Maui County: Wailuku, Lahaina, Kahului
+Kauai County: Lihue
+=Idaho
+Ada County: Boise, Meridian
+Canyon County: Nampa, Caldwell
+Bonneville County: Idaho Falls
+Bannock County: Pocatello
+Twin Falls County: Twin Falls
+Kootenai County: Coeur d'Alene
+Latah County: Moscow
+Nez Perce County: Lewiston
+Bingham County: Blackfoot
+=Illinois
+Cook County: Chicago, Evanston, Cicero, Oak Park, Skokie, Arlington Heights, Chicago Heights
+DuPage County: Wheaton, Naperville, Elmhurst, Downers Grove
+Lake County: Waukegan, Highland Park
+Kane County: Aurora, Elgin, Geneva
+Will County: Joliet
+Winnebago County: Rockford
+Sangamon County: Springfield
+Peoria County: Peoria
+McLean County: Bloomington, Normal
+Champaign County: Champaign, Urbana
+Madison County: Edwardsville, Alton, Granite City
+St. Clair County: Belleville, East St. Louis
+Rock Island County: Rock Island, Moline
+Macon County: Decatur
+Kankakee County: Kankakee
+LaSalle County: Ottawa, Peru
+Adams County: Quincy
+Vermilion County: Danville
+McHenry County: Woodstock
+Jackson County: Carbondale, Murphysboro
+Knox County: Galesburg
+Jo Daviess County: Galena
+Hancock County: Nauvoo, Carthage
+Stephenson County: Freeport
+DeKalb County: DeKalb, Sycamore
+=Indiana
+Marion County: Indianapolis
+Lake County: Gary, Hammond, East Chicago, Crown Point
+Allen County: Fort Wayne
+St. Joseph County: South Bend, Mishawaka
+Vanderburgh County: Evansville
+Tippecanoe County: Lafayette, West Lafayette
+Monroe County: Bloomington
+Delaware County: Muncie
+Vigo County: Terre Haute
+Elkhart County: Elkhart, Goshen
+Madison County: Anderson
+Howard County: Kokomo
+LaPorte County: La Porte, Michigan City
+Porter County: Valparaiso
+Hamilton County: Carmel, Noblesville
+Clark County: Jeffersonville
+Floyd County: New Albany
+Wayne County: Richmond
+Knox County: Vincennes
+Bartholomew County: Columbus
+=Iowa
+Polk County: Des Moines
+Linn County: Cedar Rapids
+Scott County: Davenport
+Johnson County: Iowa City
+Black Hawk County: Waterloo, Cedar Falls
+Woodbury County: Sioux City
+Dubuque County: Dubuque
+Story County: Ames
+Pottawattamie County: Council Bluffs
+Des Moines County: Burlington
+Cerro Gordo County: Mason City
+Webster County: Fort Dodge
+Lee County: Fort Madison, Keokuk
+Muscatine County: Muscatine
+Clinton County: Clinton
+=Kansas
+Sedgwick County: Wichita
+Johnson County: Olathe, Overland Park
+Wyandotte County: Kansas City
+Shawnee County: Topeka
+Douglas County: Lawrence
+Riley County: Manhattan
+Leavenworth County: Leavenworth
+Saline County: Salina
+Reno County: Hutchinson
+Ford County: Dodge City
+Ellis County: Hays
+Crawford County: Pittsburg
+Lyon County: Emporia
+=Kentucky
+Jefferson County: Louisville
+Fayette County: Lexington
+Kenton County: Covington
+Campbell County: Newport
+Warren County: Bowling Green
+Daviess County: Owensboro
+Franklin County: Frankfort
+McCracken County: Paducah
+Hardin County: Elizabethtown
+Madison County: Richmond, Berea
+Boyd County: Ashland
+Christian County: Hopkinsville
+Pike County: Pikeville
+Harlan County: Harlan
+Boyle County: Danville
+Nelson County: Bardstown
+=Louisiana
+Orleans Parish: New Orleans
+East Baton Rouge Parish: Baton Rouge
+Caddo Parish: Shreveport
+Jefferson Parish: Metairie, Kenner, Gretna
+Lafayette Parish: Lafayette
+Calcasieu Parish: Lake Charles
+Ouachita Parish: Monroe
+Rapides Parish: Alexandria
+Terrebonne Parish: Houma
+St. Tammany Parish: Covington, Slidell
+Natchitoches Parish: Natchitoches
+St. Landry Parish: Opelousas
+Iberia Parish: New Iberia
+Lafourche Parish: Thibodaux
+Bossier Parish: Bossier City
+=Maine
+Cumberland County: Portland, Brunswick, Westbrook
+Kennebec County: Augusta, Waterville
+Penobscot County: Bangor
+Androscoggin County: Lewiston, Auburn
+York County: Biddeford, Saco, Kittery, York
+Aroostook County: Presque Isle, Houlton, Caribou
+Knox County: Rockland
+Hancock County: Ellsworth, Bar Harbor
+Sagadahoc County: Bath
+Washington County: Machias, Eastport, Calais
+=Maryland
+: Baltimore
+Baltimore County: Towson, Catonsville, Dundalk
+Montgomery County: Rockville, Bethesda, Silver Spring, Gaithersburg
+Prince George's County: Upper Marlboro, Hyattsville, Bowie, Laurel
+Anne Arundel County: Annapolis
+Frederick County: Frederick
+Washington County: Hagerstown
+Allegany County: Cumberland
+Howard County: Ellicott City, Columbia
+Harford County: Bel Air, Havre de Grace
+Wicomico County: Salisbury
+Carroll County: Westminster
+Talbot County: Easton
+Cecil County: Elkton
+=Massachusetts
+Suffolk County: Boston, Chelsea, Revere
+Middlesex County: Cambridge, Lowell, Somerville, Newton, Framingham, Concord, Lexington, Malden, Waltham
+Worcester County: Worcester, Fitchburg, Leominster
+Essex County: Salem, Lynn, Lawrence, Haverhill, Gloucester, Newburyport, Andover
+Hampden County: Springfield, Holyoke, Chicopee, Westfield
+Bristol County: New Bedford, Fall River, Taunton, Attleboro
+Plymouth County: Plymouth, Brockton
+Norfolk County: Quincy, Dedham, Brookline
+Barnstable County: Barnstable, Falmouth, Provincetown
+Berkshire County: Pittsfield, North Adams
+Hampshire County: Northampton, Amherst
+Franklin County: Greenfield
+Dukes County: Edgartown
+Nantucket County: Nantucket
+=Michigan
+Wayne County: Detroit, Dearborn, Hamtramck, Livonia
+Oakland County: Pontiac, Royal Oak, Troy, Southfield
+Macomb County: Warren, Sterling Heights, Mount Clemens
+Kent County: Grand Rapids
+Ingham County: Lansing, East Lansing
+Washtenaw County: Ann Arbor, Ypsilanti
+Genesee County: Flint
+Kalamazoo County: Kalamazoo
+Saginaw County: Saginaw
+Muskegon County: Muskegon
+Bay County: Bay City
+Jackson County: Jackson
+Calhoun County: Battle Creek, Marshall
+Marquette County: Marquette
+Houghton County: Houghton, Hancock
+Grand Traverse County: Traverse City
+St. Clair County: Port Huron
+Chippewa County: Sault Ste. Marie
+Monroe County: Monroe
+Berrien County: St. Joseph, Benton Harbor, Niles
+Ottawa County: Holland, Grand Haven
+=Minnesota
+Hennepin County: Minneapolis, Bloomington, Edina
+Ramsey County: St. Paul
+St. Louis County: Duluth, Hibbing, Virginia
+Olmsted County: Rochester
+Stearns County: St. Cloud
+Dakota County: Hastings, Eagan
+Anoka County: Anoka
+Blue Earth County: Mankato
+Clay County: Moorhead
+Winona County: Winona
+Rice County: Faribault, Northfield
+Goodhue County: Red Wing
+Washington County: Stillwater
+Otter Tail County: Fergus Falls
+Beltrami County: Bemidji
+=Mississippi
+Hinds County: Jackson
+Harrison County: Gulfport, Biloxi
+Jackson County: Pascagoula
+Lauderdale County: Meridian
+Forrest County: Hattiesburg
+Lee County: Tupelo
+Lowndes County: Columbus
+Washington County: Greenville
+Adams County: Natchez
+Warren County: Vicksburg
+Lafayette County: Oxford
+Oktibbeha County: Starkville
+DeSoto County: Hernando, Southaven
+=Missouri
+: St. Louis
+St. Louis County: Clayton, Florissant, Kirkwood
+Jackson County: Kansas City, Independence
+Greene County: Springfield
+Boone County: Columbia
+Cole County: Jefferson City
+Buchanan County: St. Joseph
+St. Charles County: St. Charles, O'Fallon
+Jasper County: Joplin, Carthage
+Cape Girardeau County: Cape Girardeau, Jackson
+Clay County: Liberty
+Marion County: Hannibal
+Pettis County: Sedalia
+Phelps County: Rolla
+Johnson County: Warrensburg
+Adair County: Kirksville
+Ste. Genevieve County: Ste. Genevieve
+=Montana
+Yellowstone County: Billings
+Missoula County: Missoula
+Cascade County: Great Falls
+Lewis and Clark County: Helena
+Gallatin County: Bozeman
+Silver Bow County: Butte
+Flathead County: Kalispell
+Hill County: Havre
+Deer Lodge County: Anaconda
+Custer County: Miles City
+=Nebraska
+Douglas County: Omaha
+Lancaster County: Lincoln
+Sarpy County: Bellevue, Papillion
+Hall County: Grand Island
+Buffalo County: Kearney
+Lincoln County: North Platte
+Scotts Bluff County: Scottsbluff, Gering
+Dodge County: Fremont
+Platte County: Columbus
+Madison County: Norfolk
+Adams County: Hastings
+Otoe County: Nebraska City
+=Nevada
+: Carson City
+Clark County: Las Vegas, Henderson, North Las Vegas
+Washoe County: Reno, Sparks
+Elko County: Elko
+Storey County: Virginia City
+Nye County: Tonopah
+White Pine County: Ely
+Humboldt County: Winnemucca
+Churchill County: Fallon
+=New Hampshire
+Hillsborough County: Manchester, Nashua
+Merrimack County: Concord
+Rockingham County: Portsmouth, Exeter, Derry
+Strafford County: Dover, Rochester
+Cheshire County: Keene
+Grafton County: Hanover, Lebanon
+Coos County: Berlin
+Belknap County: Laconia
+Sullivan County: Claremont, Newport
+Carroll County: Conway
+=New Jersey
+Essex County: Newark, East Orange, Montclair, Orange
+Hudson County: Jersey City, Hoboken, Bayonne, Union City
+Passaic County: Paterson, Passaic, Clifton
+Bergen County: Hackensack, Englewood, Teaneck
+Union County: Elizabeth, Plainfield, Union
+Mercer County: Trenton, Princeton
+Camden County: Camden, Cherry Hill
+Middlesex County: New Brunswick, Perth Amboy, Edison
+Monmouth County: Freehold, Long Branch, Asbury Park
+Atlantic County: Atlantic City
+Morris County: Morristown
+Burlington County: Mount Holly, Burlington
+Ocean County: Toms River
+Cumberland County: Bridgeton, Vineland
+Somerset County: Somerville
+Gloucester County: Woodbury
+Cape May County: Cape May
+Sussex County: Newton
+Warren County: Belvidere, Phillipsburg
+Salem County: Salem
+Hunterdon County: Flemington
+=New Mexico
+Bernalillo County: Albuquerque
+Santa Fe County: Santa Fe
+Doña Ana County: Las Cruces
+San Juan County: Farmington
+Chaves County: Roswell
+Los Alamos County: Los Alamos
+Taos County: Taos
+Lea County: Hobbs
+Curry County: Clovis
+McKinley County: Gallup
+Grant County: Silver City
+Otero County: Alamogordo
+San Miguel County: Las Vegas
+=New York
+: New York City
+New York County: Manhattan
+Kings County: Brooklyn
+Queens County: Queens, Flushing, Jamaica
+Bronx County: Bronx
+Richmond County: Staten Island
+Erie County: Buffalo, Tonawanda, Lackawanna
+Monroe County: Rochester
+Onondaga County: Syracuse
+Albany County: Albany, Cohoes
+Westchester County: Yonkers, White Plains, New Rochelle, Mount Vernon
+Nassau County: Hempstead, Mineola, Long Beach
+Suffolk County: Riverhead, Southampton, Huntington
+Schenectady County: Schenectady
+Rensselaer County: Troy
+Oneida County: Utica, Rome
+Broome County: Binghamton
+Niagara County: Niagara Falls, Lockport
+Dutchess County: Poughkeepsie
+Orange County: Newburgh, Goshen, Middletown
+Chemung County: Elmira
+Tompkins County: Ithaca
+Jefferson County: Watertown
+Ulster County: Kingston
+Saratoga County: Saratoga Springs
+Chautauqua County: Jamestown
+Clinton County: Plattsburgh
+Ontario County: Canandaigua, Geneva
+Cayuga County: Auburn
+Otsego County: Cooperstown
+St. Lawrence County: Canton, Ogdensburg
+Steuben County: Bath, Corning
+=North Carolina
+Mecklenburg County: Charlotte
+Wake County: Raleigh, Cary
+Guilford County: Greensboro, High Point
+Forsyth County: Winston-Salem
+Durham County: Durham
+Cumberland County: Fayetteville
+Buncombe County: Asheville
+New Hanover County: Wilmington
+Pitt County: Greenville
+Orange County: Chapel Hill, Hillsborough
+Gaston County: Gastonia
+Catawba County: Hickory
+Craven County: New Bern
+Rowan County: Salisbury
+Cabarrus County: Concord
+Wayne County: Goldsboro
+Rockingham County: Reidsville
+Pasquotank County: Elizabeth City
+Edgecombe County: Tarboro
+Nash County: Rocky Mount
+=North Dakota
+Cass County: Fargo
+Burleigh County: Bismarck
+Grand Forks County: Grand Forks
+Ward County: Minot
+Stark County: Dickinson
+Stutsman County: Jamestown
+Williams County: Williston
+Morton County: Mandan
+=Ohio
+Cuyahoga County: Cleveland, Lakewood, Parma, Cleveland Heights
+Franklin County: Columbus
+Hamilton County: Cincinnati
+Lucas County: Toledo
+Summit County: Akron
+Montgomery County: Dayton
+Stark County: Canton, Massillon
+Mahoning County: Youngstown
+Lorain County: Lorain, Elyria, Oberlin
+Butler County: Hamilton, Middletown
+Clark County: Springfield
+Trumbull County: Warren
+Lake County: Painesville, Mentor
+Allen County: Lima
+Richland County: Mansfield
+Muskingum County: Zanesville
+Ross County: Chillicothe
+Washington County: Marietta
+Wood County: Bowling Green
+Athens County: Athens
+Erie County: Sandusky
+Licking County: Newark
+Belmont County: St. Clairsville
+Scioto County: Portsmouth
+Wayne County: Wooster
+Tuscarawas County: New Philadelphia
+Marion County: Marion
+Hancock County: Findlay
+Jefferson County: Steubenville
+=Oklahoma
+Oklahoma County: Oklahoma City, Edmond
+Tulsa County: Tulsa, Broken Arrow
+Cleveland County: Norman, Moore
+Comanche County: Lawton
+Garfield County: Enid
+Muskogee County: Muskogee
+Payne County: Stillwater
+Logan County: Guthrie
+Pittsburg County: McAlester
+Washington County: Bartlesville
+Kay County: Ponca City
+Pottawatomie County: Shawnee
+Carter County: Ardmore
+Cherokee County: Tahlequah
+=Oregon
+Multnomah County: Portland, Gresham
+Lane County: Eugene, Springfield
+Marion County: Salem
+Washington County: Hillsboro, Beaverton
+Clackamas County: Oregon City, Lake Oswego
+Jackson County: Medford, Ashland, Jacksonville
+Deschutes County: Bend
+Benton County: Corvallis
+Linn County: Albany
+Douglas County: Roseburg
+Klamath County: Klamath Falls
+Clatsop County: Astoria
+Coos County: Coos Bay
+Umatilla County: Pendleton
+Yamhill County: McMinnville
+Wasco County: The Dalles
+=Pennsylvania
+Philadelphia County: Philadelphia
+Allegheny County: Pittsburgh, McKeesport
+Dauphin County: Harrisburg
+Lancaster County: Lancaster
+Erie County: Erie
+Lehigh County: Allentown
+Northampton County: Bethlehem, Easton
+Berks County: Reading
+Lackawanna County: Scranton
+Luzerne County: Wilkes-Barre, Hazleton
+York County: York
+Montgomery County: Norristown
+Delaware County: Chester, Media
+Chester County: West Chester
+Bucks County: Doylestown, Bristol
+Cambria County: Johnstown
+Westmoreland County: Greensburg
+Blair County: Altoona
+Centre County: State College, Bellefonte
+Cumberland County: Carlisle
+Adams County: Gettysburg
+Lycoming County: Williamsport
+Schuylkill County: Pottsville
+Beaver County: Beaver
+Washington County: Washington
+Butler County: Butler
+Lebanon County: Lebanon
+Mercer County: Sharon
+Franklin County: Chambersburg
+Fayette County: Uniontown
+Somerset County: Somerset
+=Puerto Rico
+: San Juan, Ponce, Mayagüez, Bayamón, Arecibo, Caguas
+=Rhode Island
+Providence County: Providence, Pawtucket, Cranston, Woonsocket, East Providence
+Kent County: Warwick, Coventry
+Newport County: Newport, Tiverton
+Washington County: South Kingstown, Westerly
+Bristol County: Bristol
+=South Carolina
+Charleston County: Charleston, North Charleston, Mount Pleasant
+Richland County: Columbia
+Greenville County: Greenville
+Spartanburg County: Spartanburg
+Horry County: Myrtle Beach, Conway
+York County: Rock Hill
+Anderson County: Anderson
+Florence County: Florence
+Beaufort County: Beaufort, Hilton Head Island
+Aiken County: Aiken
+Sumter County: Sumter
+Orangeburg County: Orangeburg
+Georgetown County: Georgetown
+Lexington County: Lexington
+=South Dakota
+Minnehaha County: Sioux Falls
+Pennington County: Rapid City
+Hughes County: Pierre
+Brown County: Aberdeen
+Brookings County: Brookings
+Codington County: Watertown
+Lawrence County: Deadwood, Spearfish
+Clay County: Vermillion
+Yankton County: Yankton
+Beadle County: Huron
+=Tennessee
+Shelby County: Memphis
+Davidson County: Nashville
+Knox County: Knoxville
+Hamilton County: Chattanooga
+Rutherford County: Murfreesboro
+Montgomery County: Clarksville
+Madison County: Jackson
+Sullivan County: Kingsport, Bristol
+Washington County: Johnson City, Jonesborough
+Williamson County: Franklin
+Maury County: Columbia
+Blount County: Maryville
+Sumner County: Gallatin
+Greene County: Greeneville
+Anderson County: Oak Ridge, Clinton
+Bradley County: Cleveland
+Putnam County: Cookeville
+=Texas
+Harris County: Houston, Pasadena, Baytown
+Dallas County: Dallas, Irving, Garland, Mesquite
+Bexar County: San Antonio
+Travis County: Austin
+Tarrant County: Fort Worth, Arlington
+El Paso County: El Paso
+Galveston County: Galveston, Texas City
+Nueces County: Corpus Christi
+Jefferson County: Beaumont, Port Arthur
+Lubbock County: Lubbock
+McLennan County: Waco
+Potter County: Amarillo
+Collin County: Plano, McKinney, Frisco
+Denton County: Denton
+Hidalgo County: McAllen, Edinburg
+Cameron County: Brownsville, Harlingen
+Webb County: Laredo
+Brazos County: Bryan, College Station
+Bell County: Killeen, Temple, Belton
+Smith County: Tyler
+Midland County: Midland
+Ector County: Odessa
+Taylor County: Abilene
+Tom Green County: San Angelo
+Wichita County: Wichita Falls
+Gregg County: Longview
+Grayson County: Sherman, Denison
+Victoria County: Victoria
+Comal County: New Braunfels
+Gillespie County: Fredericksburg
+Fort Bend County: Richmond, Sugar Land
+Williamson County: Georgetown, Round Rock
+Guadalupe County: Seguin
+Hays County: San Marcos
+Montgomery County: Conroe
+Washington County: Brenham
+Fayette County: La Grange
+Nacogdoches County: Nacogdoches
+=Utah
+Salt Lake County: Salt Lake City, West Valley City, Sandy
+Utah County: Provo, Orem
+Weber County: Ogden
+Davis County: Farmington, Layton, Bountiful
+Cache County: Logan
+Washington County: St. George
+Iron County: Cedar City
+Sanpete County: Manti
+Box Elder County: Brigham City
+Summit County: Park City
+Tooele County: Tooele
+Uintah County: Vernal
+Sevier County: Richfield
+Millard County: Fillmore
+=Vermont
+Chittenden County: Burlington, South Burlington, Winooski
+Washington County: Montpelier, Barre
+Rutland County: Rutland
+Windham County: Brattleboro
+Bennington County: Bennington
+Windsor County: Windsor, Woodstock
+Franklin County: St. Albans
+Caledonia County: St. Johnsbury
+Addison County: Middlebury
+Orleans County: Newport
+=Virginia
+: Richmond, Norfolk, Virginia Beach, Alexandria, Roanoke, Lynchburg, Newport News, Hampton, Portsmouth, Petersburg, Fredericksburg, Charlottesville, Danville, Winchester, Staunton, Williamsburg, Chesapeake, Suffolk, Bristol, Harrisonburg, Manassas
+Arlington County: Arlington
+Fairfax County: McLean, Reston, Annandale, Vienna
+Henrico County: Glen Allen
+Chesterfield County: Chesterfield
+Loudoun County: Leesburg
+Prince William County: Woodbridge
+Albemarle County:
+Augusta County:
+Rockingham County:
+Accomack County: Accomac
+Pittsylvania County: Chatham
+Wise County: Wise, Big Stone Gap
+Montgomery County: Blacksburg, Christiansburg
+Washington County: Abingdon
+Shenandoah County: Woodstock
+Culpeper County: Culpeper
+Orange County: Orange
+Halifax County: South Boston
+=Washington
+King County: Seattle, Bellevue, Kent, Renton, Redmond
+Pierce County: Tacoma, Puyallup
+Spokane County: Spokane
+Snohomish County: Everett
+Thurston County: Olympia
+Clark County: Vancouver
+Whatcom County: Bellingham
+Yakima County: Yakima
+Kitsap County: Bremerton
+Benton County: Kennewick, Richland
+Franklin County: Pasco
+Walla Walla County: Walla Walla
+Whitman County: Pullman
+Chelan County: Wenatchee
+Grays Harbor County: Aberdeen
+Skagit County: Mount Vernon
+Cowlitz County: Longview, Kelso
+Jefferson County: Port Townsend
+Kittitas County: Ellensburg
+=West Virginia
+Kanawha County: Charleston
+Cabell County: Huntington
+Monongalia County: Morgantown
+Wood County: Parkersburg
+Ohio County: Wheeling
+Harrison County: Clarksburg
+Raleigh County: Beckley
+Mercer County: Bluefield, Princeton
+Berkeley County: Martinsburg
+Jefferson County: Charles Town, Harpers Ferry
+Marion County: Fairmont
+Logan County: Logan
+McDowell County: Welch
+Greenbrier County: Lewisburg
+=Wisconsin
+Milwaukee County: Milwaukee, West Allis, Wauwatosa
+Dane County: Madison
+Brown County: Green Bay, De Pere
+Racine County: Racine
+Kenosha County: Kenosha
+Rock County: Janesville, Beloit
+Winnebago County: Oshkosh, Neenah
+Outagamie County: Appleton
+Marathon County: Wausau
+La Crosse County: La Crosse
+Eau Claire County: Eau Claire
+Waukesha County: Waukesha
+Sheboygan County: Sheboygan
+Fond du Lac County: Fond du Lac
+Manitowoc County: Manitowoc
+Douglas County: Superior
+Portage County: Stevens Point
+Wood County: Wisconsin Rapids, Marshfield
+Sauk County: Baraboo
+Jefferson County: Watertown, Jefferson
+=Wyoming
+Laramie County: Cheyenne
+Natrona County: Casper
+Albany County: Laramie
+Sweetwater County: Rock Springs, Green River
+Sheridan County: Sheridan
+Fremont County: Lander, Riverton
+Park County: Cody
+Campbell County: Gillette
+Uinta County: Evanston
+Teton County: Jackson
+
+@United Kingdom
+=England
+: Bristol
+Greater London: London, Westminster, Croydon, Islington, Hackney, Stepney, Lambeth, Southwark, Camden, Greenwich, Woolwich, Hampstead, Chelsea, Kensington, Bethnal Green, Whitechapel, Shoreditch, Ealing, Enfield, Barnet, Bromley, Harrow
+Middlesex:
+Greater Manchester: Manchester, Salford, Bolton, Oldham, Rochdale, Stockport, Wigan, Bury
+Merseyside: Liverpool, Birkenhead, St Helens, Southport, Bootle
+Yorkshire:
+West Yorkshire: Leeds, Bradford, Wakefield, Huddersfield, Halifax, Dewsbury
+South Yorkshire: Sheffield, Doncaster, Rotherham, Barnsley
+North Yorkshire: York, Scarborough, Harrogate, Whitby
+East Riding of Yorkshire: Hull, Beverley, Bridlington
+West Midlands: Birmingham, Coventry, Wolverhampton, Dudley, Walsall, West Bromwich
+Tyne and Wear: Newcastle upon Tyne, Sunderland, Gateshead, South Shields
+Lancashire: Preston, Blackburn, Blackpool, Burnley, Lancaster
+Kent: Canterbury, Maidstone, Dover, Rochester, Chatham, Margate
+Essex: Chelmsford, Colchester, Southend-on-Sea
+Surrey: Guildford, Woking
+East Sussex: Brighton, Hastings, Eastbourne
+West Sussex: Chichester, Crawley, Worthing
+Hampshire: Southampton, Portsmouth, Winchester
+Devon: Plymouth, Exeter, Torquay, Barnstaple
+Cornwall: Truro, Penzance, St Ives, Falmouth, Bodmin
+Somerset: Bath, Taunton, Wells
+Gloucestershire: Gloucester, Cheltenham
+Oxfordshire: Oxford, Banbury
+Cambridgeshire: Cambridge, Peterborough, Ely
+Norfolk: Norwich, King's Lynn, Great Yarmouth
+Suffolk: Ipswich, Bury St Edmunds, Lowestoft
+Nottinghamshire: Nottingham, Mansfield, Newark-on-Trent
+Derbyshire: Derby, Chesterfield
+Leicestershire: Leicester, Loughborough
+Lincolnshire: Lincoln, Grimsby, Boston
+Northamptonshire: Northampton, Kettering
+Staffordshire: Stoke-on-Trent, Stafford, Lichfield, Burton upon Trent
+Warwickshire: Warwick, Stratford-upon-Avon, Rugby, Nuneaton
+Worcestershire: Worcester, Kidderminster
+Shropshire: Shrewsbury, Telford
+Herefordshire: Hereford
+Cheshire: Chester, Crewe, Macclesfield, Warrington
+Cumbria: Carlisle, Kendal, Barrow-in-Furness, Whitehaven
+County Durham: Durham, Darlington, Hartlepool
+Northumberland: Hexham, Morpeth, Berwick-upon-Tweed
+Berkshire: Reading, Windsor, Newbury
+Buckinghamshire: Aylesbury, High Wycombe
+Bedfordshire: Bedford, Luton
+Hertfordshire: Hertford, St Albans, Watford
+Dorset: Dorchester, Poole, Bournemouth, Weymouth
+Wiltshire: Salisbury, Swindon, Trowbridge
+Isle of Wight: Newport
+Rutland: Oakham
+=Scotland
+Midlothian: Edinburgh, Leith, Dalkeith
+Lanarkshire: Glasgow, Hamilton, Motherwell, Airdrie
+Aberdeenshire: Aberdeen, Peterhead
+Angus: Dundee, Arbroath, Forfar
+Fife: Dunfermline, Kirkcaldy, St Andrews
+Renfrewshire: Paisley, Greenock
+Ayrshire: Ayr, Kilmarnock, Irvine
+Perthshire: Perth
+Stirlingshire: Stirling, Falkirk
+Inverness-shire: Inverness, Fort William
+Dumfriesshire: Dumfries
+Argyll: Oban, Campbeltown
+Ross and Cromarty: Dingwall, Stornoway
+Caithness: Wick, Thurso
+Orkney: Kirkwall
+Shetland: Lerwick
+Banffshire: Banff
+Moray: Elgin
+Roxburghshire: Hawick, Jedburgh
+Dunbartonshire: Dumbarton, Clydebank
+West Lothian: Linlithgow, Bathgate
+East Lothian: Haddington, North Berwick
+Berwickshire: Duns
+Kirkcudbrightshire: Kirkcudbright
+Wigtownshire: Stranraer
+Sutherland: Dornoch
+=Wales
+Glamorgan: Cardiff, Swansea, Merthyr Tydfil, Pontypridd, Neath, Bridgend
+Monmouthshire: Newport, Monmouth, Abergavenny
+Carmarthenshire: Carmarthen, Llanelli
+Pembrokeshire: Pembroke, Haverfordwest, Tenby
+Cardiganshire: Aberystwyth, Cardigan
+Caernarfonshire: Caernarfon, Bangor, Llandudno
+Anglesey: Holyhead, Beaumaris
+Denbighshire: Denbigh, Wrexham, Ruthin
+Flintshire: Flint, Mold
+Merionethshire: Dolgellau, Bala
+Montgomeryshire: Welshpool, Newtown
+Breconshire: Brecon
+Radnorshire: Llandrindod Wells
+=Northern Ireland
+County Antrim: Belfast, Lisburn, Ballymena, Larne, Carrickfergus
+County Down: Newry, Bangor, Downpatrick, Newtownards
+County Londonderry: Derry, Coleraine, Limavady
+County Armagh: Armagh, Lurgan, Portadown
+County Tyrone: Omagh, Dungannon, Strabane, Cookstown
+County Fermanagh: Enniskillen
+
+@Ireland
+County Dublin: Dublin, Dún Laoghaire, Swords
+County Cork: Cork, Cobh, Mallow, Youghal, Bandon, Skibbereen
+County Galway: Galway, Tuam, Ballinasloe
+County Limerick: Limerick
+County Kerry: Tralee, Killarney, Listowel
+County Mayo: Castlebar, Westport, Ballina
+County Clare: Ennis, Kilrush
+County Tipperary: Clonmel, Nenagh, Thurles, Tipperary, Cashel
+County Waterford: Waterford, Dungarvan
+County Wexford: Wexford, Enniscorthy, New Ross
+County Kilkenny: Kilkenny
+County Donegal: Letterkenny, Donegal
+County Sligo: Sligo
+County Roscommon: Roscommon, Boyle
+County Leitrim: Carrick-on-Shannon
+County Louth: Drogheda, Dundalk
+County Meath: Navan, Trim, Kells
+County Westmeath: Mullingar, Athlone
+County Offaly: Tullamore, Birr
+County Laois: Portlaoise
+County Kildare: Naas, Newbridge, Maynooth
+County Wicklow: Wicklow, Bray, Arklow
+County Carlow: Carlow
+County Cavan: Cavan
+County Monaghan: Monaghan, Clones
+County Longford: Longford
+
+@Canada
+=Ontario
+: Toronto, Ottawa, Hamilton, London, Kingston, Windsor, Kitchener, Waterloo, Guelph, Sudbury, Thunder Bay, Sault Ste. Marie, Brantford, St. Catharines, Niagara Falls, Oshawa, Peterborough, Barrie, Belleville, Cornwall, Mississauga, Brampton, Markham, Sarnia, Chatham, Stratford, Owen Sound, North Bay, Timmins
+=Quebec
+: Montreal, Quebec City, Laval, Gatineau, Sherbrooke, Trois-Rivières, Saguenay, Lévis, Longueuil, Rimouski, Drummondville, Saint-Jean-sur-Richelieu, Granby
+=British Columbia
+: Vancouver, Victoria, Surrey, Burnaby, Richmond, Kelowna, Kamloops, Nanaimo, Prince George, New Westminster, Abbotsford, Chilliwack, Nelson
+=Alberta
+: Calgary, Edmonton, Red Deer, Lethbridge, Medicine Hat, Grande Prairie, Fort McMurray, Banff
+=Manitoba
+: Winnipeg, Brandon, Portage la Prairie, Steinbach, Selkirk, Thompson, Dauphin
+=Saskatchewan
+: Regina, Saskatoon, Moose Jaw, Prince Albert, Swift Current, Yorkton, North Battleford
+=Nova Scotia
+: Halifax, Dartmouth, Sydney, Truro, Yarmouth, Lunenburg, New Glasgow, Antigonish, Pictou, Glace Bay
+=New Brunswick
+: Fredericton, Saint John, Moncton, Bathurst, Miramichi, Edmundston, Saint Andrews
+=Newfoundland and Labrador
+: St. John's, Corner Brook, Gander, Grand Falls-Windsor, Happy Valley-Goose Bay
+=Prince Edward Island
+: Charlottetown, Summerside
+=Yukon
+: Whitehorse, Dawson City
+=Northwest Territories
+: Yellowknife, Inuvik
+=Nunavut
+: Iqaluit
+
+@Mexico
+: Mexico City
+=Jalisco
+: Guadalajara, Puerto Vallarta
+=Nuevo León
+: Monterrey
+=Puebla
+: Puebla
+=Baja California
+: Tijuana, Mexicali, Ensenada
+=Baja California Sur
+: La Paz
+=Chihuahua
+: Chihuahua, Ciudad Juárez
+=Guanajuato
+: León, Guanajuato
+=Veracruz
+: Veracruz, Xalapa
+=Yucatán
+: Mérida
+=Oaxaca
+: Oaxaca
+=Guerrero
+: Acapulco
+=San Luis Potosí
+: San Luis Potosí
+=Querétaro
+: Querétaro
+=Michoacán
+: Morelia
+=Aguascalientes
+: Aguascalientes
+=Coahuila
+: Saltillo, Torreón
+=Sonora
+: Hermosillo
+=Durango
+: Durango
+=Zacatecas
+: Zacatecas
+=Sinaloa
+: Culiacán, Mazatlán
+=Tamaulipas
+: Tampico, Matamoros, Nuevo Laredo
+=Quintana Roo
+: Cancún, Chetumal
+=State of Mexico
+: Toluca
+=Morelos
+: Cuernavaca
+=Chiapas
+: Tuxtla Gutiérrez
+=Tabasco
+: Villahermosa
+=Hidalgo
+: Pachuca
+=Tlaxcala
+: Tlaxcala
+=Colima
+: Colima
+=Nayarit
+: Tepic
+=Campeche
+: Campeche
+
+@Germany
+: Berlin, Hamburg
+=Bavaria
+: Munich, Nuremberg, Augsburg, Regensburg, Würzburg, Bamberg, Ingolstadt, Bayreuth, Passau
+=Bremen
+: Bremen, Bremerhaven
+=Baden-Württemberg
+: Stuttgart, Mannheim, Karlsruhe, Freiburg im Breisgau, Heidelberg, Ulm, Heilbronn, Pforzheim, Tübingen
+=Hesse
+: Frankfurt am Main, Wiesbaden, Kassel, Darmstadt, Offenbach am Main, Marburg, Giessen
+=North Rhine-Westphalia
+: Cologne, Düsseldorf, Dortmund, Essen, Duisburg, Bochum, Wuppertal, Bielefeld, Bonn, Münster, Aachen, Gelsenkirchen, Krefeld
+=Lower Saxony
+: Hanover, Brunswick, Oldenburg, Osnabrück, Göttingen, Hildesheim, Wolfsburg, Lüneburg
+=Saxony
+: Dresden, Leipzig, Chemnitz, Zwickau, Plauen, Görlitz
+=Thuringia
+: Erfurt, Jena, Weimar, Gera, Eisenach
+=Saxony-Anhalt
+: Magdeburg, Halle, Dessau
+=Brandenburg
+: Potsdam, Cottbus, Frankfurt an der Oder
+=Schleswig-Holstein
+: Kiel, Lübeck, Flensburg
+=Mecklenburg-Vorpommern
+: Rostock, Schwerin, Stralsund, Greifswald
+=Rhineland-Palatinate
+: Mainz, Koblenz, Trier, Ludwigshafen am Rhein, Kaiserslautern, Worms, Speyer
+=Saarland
+: Saarbrücken
+
+@France
+=Île-de-France
+: Paris, Versailles, Saint-Denis
+=Auvergne-Rhône-Alpes
+: Lyon, Grenoble, Saint-Étienne, Clermont-Ferrand
+=Provence-Alpes-Côte d'Azur
+: Marseille, Nice, Toulon, Avignon, Cannes, Aix-en-Provence
+=Occitanie
+: Toulouse, Montpellier, Nîmes, Perpignan
+=Nouvelle-Aquitaine
+: Bordeaux, Limoges, Poitiers, La Rochelle, Bayonne
+=Hauts-de-France
+: Lille, Amiens, Roubaix, Calais, Dunkirk
+=Grand Est
+: Strasbourg, Reims, Metz, Nancy, Mulhouse, Colmar
+=Pays de la Loire
+: Nantes, Angers, Le Mans
+=Brittany
+: Rennes, Brest, Quimper, Saint-Malo, Lorient
+=Normandy
+: Rouen, Caen, Le Havre, Cherbourg
+=Bourgogne-Franche-Comté
+: Dijon, Besançon
+=Centre-Val de Loire
+: Orléans, Tours, Bourges, Chartres
+=Corsica
+: Ajaccio, Bastia
+
+@Italy
+=Lazio
+: Rome
+=Lombardy
+: Milan, Bergamo, Brescia, Como, Mantua, Cremona, Pavia
+=Campania
+: Naples, Salerno, Caserta, Avellino
+=Sicily
+: Palermo, Catania, Messina, Syracuse, Agrigento, Trapani, Ragusa
+=Veneto
+: Venice, Verona, Padua, Vicenza, Treviso, Belluno
+=Piedmont
+: Turin, Novara, Asti, Alessandria, Cuneo
+=Liguria
+: Genoa, La Spezia, Savona
+=Tuscany
+: Florence, Pisa, Siena, Lucca, Livorno, Arezzo
+=Emilia-Romagna
+: Bologna, Parma, Modena, Ravenna, Ferrara, Reggio Emilia, Piacenza
+=Apulia
+: Bari, Taranto, Foggia, Lecce, Brindisi
+=Calabria
+: Reggio Calabria, Cosenza, Catanzaro
+=Sardinia
+: Cagliari, Sassari
+=Abruzzo
+: L'Aquila, Pescara, Chieti, Teramo
+=Friuli-Venezia Giulia
+: Trieste, Udine
+=Trentino-Alto Adige
+: Trento, Bolzano
+=Marche
+: Ancona, Pesaro
+=Umbria
+: Perugia, Terni, Assisi
+=Basilicata
+: Potenza, Matera
+=Molise
+: Campobasso, Isernia
+
+@Spain
+=Community of Madrid
+: Madrid
+=Catalonia
+: Barcelona, Girona, Tarragona, Lleida
+=Andalusia
+: Seville, Málaga, Granada, Córdoba, Cádiz, Almería, Huelva, Jaén
+=Valencian Community
+: Valencia, Alicante, Castellón de la Plana
+=Galicia
+: A Coruña, Vigo, Santiago de Compostela, Lugo, Ourense, Pontevedra
+=Basque Country
+: Bilbao, San Sebastián, Vitoria-Gasteiz
+=Castile and León
+: Valladolid, Salamanca, León, Burgos, Segovia
+=Aragon
+: Zaragoza, Huesca, Teruel
+=Asturias
+: Oviedo, Gijón
+=Canary Islands
+: Las Palmas de Gran Canaria, Santa Cruz de Tenerife
+=Balearic Islands
+: Palma
+=Navarre
+: Pamplona
+=Region of Murcia
+: Murcia, Cartagena
+=Cantabria
+: Santander
+=Extremadura
+: Badajoz, Cáceres, Mérida
+=Castilla-La Mancha
+: Toledo, Albacete
+=La Rioja
+: Logroño
+
+@Netherlands
+=North Holland
+: Amsterdam, Haarlem, Zaandam, Alkmaar
+=South Holland
+: Rotterdam, The Hague, Leiden, Delft, Dordrecht
+=Utrecht
+: Utrecht, Amersfoort
+=North Brabant
+: Eindhoven, Tilburg, Breda, 's-Hertogenbosch
+=Gelderland
+: Arnhem, Nijmegen, Apeldoorn
+=Groningen
+: Groningen
+=Friesland
+: Leeuwarden
+=Overijssel
+: Zwolle, Enschede, Deventer
+=Limburg
+: Maastricht, Venlo, Heerlen
+=Zeeland
+: Middelburg, Vlissingen
+=Drenthe
+: Assen, Emmen
+=Flevoland
+: Almere, Lelystad
+
+@Belgium
+=Brussels-Capital Region
+: Brussels
+=Flanders
+: Antwerp, Ghent, Bruges, Leuven, Mechelen, Ostend, Kortrijk
+=Wallonia
+: Liège, Charleroi, Namur, Mons, Tournai
+
+@Switzerland
+=Zürich
+: Zürich, Winterthur
+=Geneva
+: Geneva
+=Bern
+: Bern, Thun, Biel/Bienne
+=Basel-Stadt
+: Basel
+=Vaud
+: Lausanne, Montreux
+=Lucerne
+: Lucerne
+=Ticino
+: Lugano, Bellinzona
+=St. Gallen
+: St. Gallen
+=Graubünden
+: Chur, Davos
+=Valais
+: Sion, Zermatt
+
+@Austria
+=Vienna
+: Vienna
+=Upper Austria
+: Linz, Wels, Steyr
+=Styria
+: Graz, Leoben
+=Salzburg
+: Salzburg
+=Tyrol
+: Innsbruck
+=Carinthia
+: Klagenfurt, Villach
+=Lower Austria
+: St. Pölten, Wiener Neustadt
+=Vorarlberg
+: Bregenz, Dornbirn
+=Burgenland
+: Eisenstadt
+
+@Poland
+=Masovian Voivodeship
+: Warsaw, Radom, Płock
+=Lesser Poland Voivodeship
+: Kraków, Tarnów, Nowy Sącz
+=Silesian Voivodeship
+: Katowice, Częstochowa, Gliwice, Bytom, Sosnowiec
+=Łódź Voivodeship
+: Łódź
+=Greater Poland Voivodeship
+: Poznań, Kalisz
+=Lower Silesian Voivodeship
+: Wrocław, Legnica, Wałbrzych
+=Pomeranian Voivodeship
+: Gdańsk, Gdynia, Sopot
+=West Pomeranian Voivodeship
+: Szczecin
+=Lublin Voivodeship
+: Lublin, Zamość
+=Podlaskie Voivodeship
+: Białystok
+=Subcarpathian Voivodeship
+: Rzeszów, Przemyśl
+=Kuyavian-Pomeranian Voivodeship
+: Bydgoszcz, Toruń
+=Warmian-Masurian Voivodeship
+: Olsztyn, Elbląg
+=Świętokrzyskie Voivodeship
+: Kielce
+=Opole Voivodeship
+: Opole
+=Lubusz Voivodeship
+: Zielona Góra, Gorzów Wielkopolski
+
+@Sweden
+Stockholm County: Stockholm, Södertälje
+Västra Götaland County: Gothenburg, Borås, Trollhättan
+Skåne County: Malmö, Lund, Helsingborg
+Uppsala County: Uppsala
+Östergötland County: Linköping, Norrköping
+Jönköping County: Jönköping
+Västerbotten County: Umeå
+Norrbotten County: Luleå, Kiruna
+Västernorrland County: Sundsvall
+Gävleborg County: Gävle
+Värmland County: Karlstad
+Örebro County: Örebro
+Kalmar County: Kalmar
+Dalarna County: Falun
+Gotland County: Visby
+Halland County: Halmstad
+Kronoberg County: Växjö
+Blekinge County: Karlskrona
+Södermanland County: Eskilstuna
+Västmanland County: Västerås
+Jämtland County: Östersund
+
+@Norway
+: Oslo, Bergen, Trondheim, Stavanger, Kristiansand, Tromsø, Bodø, Drammen, Fredrikstad, Ålesund, Tønsberg, Hamar, Lillehammer
+
+@Denmark
+: Copenhagen, Aarhus, Odense, Aalborg, Esbjerg, Randers, Roskilde, Helsingør, Viborg, Ribe
+
+@Finland
+: Helsinki, Espoo, Tampere, Turku, Oulu, Vaasa, Jyväskylä, Lahti, Kuopio, Pori
+
+@Iceland
+: Reykjavík, Akureyri
+
+@Czech Republic
+: Prague, Brno, Ostrava, Plzeň, Olomouc, Liberec, České Budějovice, Hradec Králové, Pardubice, Karlovy Vary
+
+@Slovakia
+: Bratislava, Košice, Prešov, Žilina, Nitra
+
+@Hungary
+: Budapest, Debrecen, Szeged, Miskolc, Pécs, Győr
+
+@Romania
+: Bucharest, Cluj-Napoca, Iași, Timișoara, Constanța, Brașov, Sibiu, Oradea
+
+@Bulgaria
+: Sofia, Plovdiv, Varna, Burgas
+
+@Greece
+: Athens, Thessaloniki, Patras, Heraklion, Piraeus, Ioannina, Larissa
+
+@Portugal
+: Lisbon, Porto, Coimbra, Braga, Funchal, Ponta Delgada, Faro, Aveiro
+
+@Croatia
+: Zagreb, Split, Rijeka, Dubrovnik, Osijek, Zadar
+
+@Serbia
+: Belgrade, Novi Sad, Niš, Subotica
+
+@Slovenia
+: Ljubljana, Maribor
+
+@Bosnia and Herzegovina
+: Sarajevo, Mostar, Banja Luka
+
+@North Macedonia
+: Skopje
+
+@Albania
+: Tirana
+
+@Montenegro
+: Podgorica
+
+@Ukraine
+: Kyiv, Lviv, Odesa, Kharkiv, Dnipro, Zaporizhzhia, Chernivtsi, Ivano-Frankivsk, Ternopil, Zhytomyr, Vinnytsia, Berdychiv, Uzhhorod, Poltava
+
+@Belarus
+: Minsk, Brest, Grodno, Vitebsk, Gomel, Mogilev, Pinsk
+
+@Russia
+: Moscow, Saint Petersburg, Novosibirsk, Yekaterinburg, Kazan, Nizhny Novgorod, Samara, Rostov-on-Don, Volgograd, Vladivostok, Kaliningrad, Omsk, Irkutsk, Smolensk, Saratov
+
+@Lithuania
+: Vilnius, Kaunas, Klaipėda, Šiauliai
+
+@Latvia
+: Riga, Daugavpils, Liepāja
+
+@Estonia
+: Tallinn, Tartu, Narva
+
+@Moldova
+: Chișinău
+
+@Luxembourg
+: Luxembourg, Esch-sur-Alzette
+
+@Malta
+: Valletta
+
+@Cyprus
+: Nicosia, Limassol
+
+@Monaco
+@Liechtenstein
+@Andorra
+@San Marino
+@Vatican City
+
+# Historical jurisdictions often found in records.
+@Prussia
+@Bohemia
+@Austria-Hungary
+@Russian Empire
+@Ottoman Empire
+@Czechoslovakia
+@Yugoslavia
+@Soviet Union
+@West Germany
+@East Germany
+
+@Turkey
+: Istanbul, Ankara, Izmir, Bursa, Antalya, Adana, Trabzon
+
+@Israel
+: Jerusalem, Tel Aviv, Haifa, Beersheba
+
+@Lebanon
+: Beirut, Tripoli, Sidon
+
+@Syria
+: Damascus, Aleppo, Homs
+
+@Jordan
+: Amman
+
+@Iraq
+: Baghdad, Basra, Mosul
+
+@Iran
+: Tehran, Isfahan, Tabriz, Shiraz, Mashhad
+
+@Saudi Arabia
+: Riyadh, Jeddah, Mecca, Medina
+
+@United Arab Emirates
+: Dubai, Abu Dhabi
+
+@Egypt
+: Cairo, Alexandria, Giza, Port Said, Luxor, Aswan
+
+@Armenia
+: Yerevan, Gyumri
+
+@Georgia
+: Tbilisi, Batumi, Kutaisi
+
+@Azerbaijan
+: Baku
+
+@Kazakhstan
+: Almaty, Astana
+
+@China
+: Beijing, Shanghai, Guangzhou, Shenzhen, Tianjin, Chongqing, Wuhan, Chengdu, Nanjing, Xi'an, Hangzhou, Harbin, Shenyang, Qingdao, Xiamen, Hong Kong, Macau
+
+@Taiwan
+: Taipei, Kaohsiung, Taichung, Tainan
+
+@Japan
+: Tokyo, Osaka, Kyoto, Yokohama, Nagoya, Kobe, Sapporo, Fukuoka, Hiroshima, Nagasaki, Sendai
+
+@South Korea
+: Seoul, Busan, Incheon, Daegu, Daejeon, Gwangju
+
+@North Korea
+: Pyongyang
+
+@India
+: Mumbai, Delhi, Kolkata, Chennai, Bangalore, Hyderabad, Ahmedabad, Pune, Jaipur, Lucknow, Amritsar, Kochi, Varanasi, Agra
+
+@Pakistan
+: Karachi, Lahore, Islamabad, Rawalpindi, Peshawar, Faisalabad, Multan
+
+@Bangladesh
+: Dhaka, Chittagong
+
+@Sri Lanka
+: Colombo, Kandy
+
+@Nepal
+: Kathmandu
+
+@Afghanistan
+: Kabul
+
+@Philippines
+: Manila, Quezon City, Cebu City, Davao City, Iloilo City, Baguio
+
+@Vietnam
+: Hanoi, Ho Chi Minh City, Da Nang, Huế, Haiphong
+
+@Thailand
+: Bangkok, Chiang Mai, Phuket
+
+@Cambodia
+: Phnom Penh
+
+@Laos
+: Vientiane
+
+@Myanmar
+: Yangon, Mandalay
+
+@Malaysia
+: Kuala Lumpur, George Town, Ipoh, Malacca, Kuching, Kota Kinabalu
+
+@Singapore
+
+@Indonesia
+: Jakarta, Surabaya, Bandung, Medan, Semarang, Yogyakarta, Denpasar
+
+@Mongolia
+: Ulaanbaatar
+
+@Nigeria
+: Lagos, Abuja, Kano, Ibadan, Port Harcourt, Enugu
+
+@Ghana
+: Accra, Kumasi, Cape Coast
+
+@Kenya
+: Nairobi, Mombasa, Kisumu
+
+@Ethiopia
+: Addis Ababa
+
+@South Africa
+=Gauteng
+: Johannesburg, Pretoria, Soweto
+=Western Cape
+: Cape Town, Stellenbosch
+=KwaZulu-Natal
+: Durban, Pietermaritzburg
+=Eastern Cape
+: Port Elizabeth, East London
+=Free State
+: Bloemfontein
+=Northern Cape
+: Kimberley
+
+@Morocco
+: Casablanca, Rabat, Marrakesh, Fez, Tangier
+
+@Algeria
+: Algiers, Oran
+
+@Tunisia
+: Tunis
+
+@Libya
+: Tripoli
+
+@Senegal
+: Dakar
+
+@Tanzania
+: Dar es Salaam, Zanzibar City
+
+@Uganda
+: Kampala
+
+@Zimbabwe
+: Harare, Bulawayo
+
+@Zambia
+: Lusaka
+
+@Democratic Republic of the Congo
+: Kinshasa
+
+@Angola
+: Luanda
+
+@Mozambique
+: Maputo
+
+@Cameroon
+: Douala, Yaoundé
+
+@Côte d'Ivoire
+: Abidjan
+
+@Sudan
+: Khartoum
+
+@Liberia
+: Monrovia
+
+@Sierra Leone
+: Freetown
+
+@Rwanda
+: Kigali
+
+@Namibia
+: Windhoek
+
+@Botswana
+: Gaborone
+
+@Madagascar
+: Antananarivo
+
+@Cape Verde
+: Praia
+
+@Mauritius
+: Port Louis
+
+@Cuba
+: Havana, Santiago de Cuba, Camagüey, Holguín, Matanzas, Cienfuegos
+
+@Dominican Republic
+: Santo Domingo, Santiago de los Caballeros
+
+@Haiti
+: Port-au-Prince, Cap-Haïtien
+
+@Jamaica
+: Kingston, Montego Bay, Spanish Town
+
+@Trinidad and Tobago
+: Port of Spain, San Fernando
+
+@Barbados
+: Bridgetown
+
+@Bahamas
+: Nassau
+
+@Bermuda
+: Hamilton
+
+@Guatemala
+: Guatemala City
+
+@El Salvador
+: San Salvador
+
+@Honduras
+: Tegucigalpa, San Pedro Sula
+
+@Nicaragua
+: Managua, León
+
+@Costa Rica
+: San José
+
+@Panama
+: Panama City
+
+@Belize
+: Belize City
+
+@Brazil
+=São Paulo
+: São Paulo, Campinas, Santos
+=Rio de Janeiro
+: Rio de Janeiro, Niterói, Petrópolis
+=Minas Gerais
+: Belo Horizonte, Juiz de Fora, Ouro Preto
+=Bahia
+: Salvador
+=Pernambuco
+: Recife, Olinda
+=Ceará
+: Fortaleza
+=Rio Grande do Sul
+: Porto Alegre, Pelotas
+=Paraná
+: Curitiba, Londrina
+=Santa Catarina
+: Florianópolis, Blumenau, Joinville
+=Pará
+: Belém
+=Amazonas
+: Manaus
+=Federal District
+: Brasília
+=Goiás
+: Goiânia
+
+@Argentina
+: Buenos Aires, Córdoba, Rosario, Mendoza, La Plata, Mar del Plata, San Miguel de Tucumán, Salta, Santa Fe, Bahía Blanca
+
+@Chile
+: Santiago, Valparaíso, Concepción, Antofagasta, Punta Arenas
+
+@Peru
+: Lima, Arequipa, Cusco, Trujillo
+
+@Colombia
+: Bogotá, Medellín, Cali, Barranquilla, Cartagena
+
+@Venezuela
+: Caracas, Maracaibo, Valencia
+
+@Ecuador
+: Quito, Guayaquil
+
+@Bolivia
+: La Paz, Sucre, Santa Cruz de la Sierra
+
+@Paraguay
+: Asunción
+
+@Uruguay
+: Montevideo
+
+@Guyana
+: Georgetown
+
+@Suriname
+: Paramaribo
+
+@Australia
+=New South Wales
+: Sydney, Newcastle, Wollongong, Parramatta, Bathurst, Broken Hill
+=Victoria
+: Melbourne, Geelong, Ballarat, Bendigo
+=Queensland
+: Brisbane, Gold Coast, Townsville, Cairns, Toowoomba, Rockhampton
+=South Australia
+: Adelaide, Mount Gambier
+=Western Australia
+: Perth, Fremantle, Kalgoorlie, Geraldton
+=Tasmania
+: Hobart, Launceston
+=Australian Capital Territory
+: Canberra
+=Northern Territory
+: Darwin, Alice Springs
+
+@New Zealand
+: Auckland, Wellington, Christchurch, Dunedin, Hamilton, Napier, Nelson, Invercargill
+
+@Fiji
+: Suva
+
+@Papua New Guinea
+: Port Moresby
+
+@Samoa
+: Apia

@@ -1194,8 +1194,11 @@ impl Writer {
     /// [`FULL_DATE_TAG`] extension).
     fn date(&mut self, level: usize, date: &str) -> Option<String> {
         let norm = date.split_whitespace().collect::<Vec<_>>().join(" ");
-        let (value, phrase) = if is_gedcom_date(&norm) {
-            (norm.clone(), None)
+        // Lineage's standard forms ("Abt 1920", "15 Feb 1944") are GEDCOM
+        // dates once upper-cased; the exact text is kept in the extension.
+        let upper = norm.to_ascii_uppercase();
+        let (value, phrase) = if is_gedcom_date(&upper) {
+            (upper, None)
         } else {
             match self.version {
                 GedcomVersion::V551 => (format!("({norm})"), None),
@@ -1215,6 +1218,11 @@ impl Writer {
             return None;
         }
         self.extension(level + 1, FULL_DATE_TAG, date);
+        // Only the letter case differs ("Abt 1920" → "ABT 1920"): other
+        // programs read the same date, so it is not worth reporting.
+        if read_back == date.to_ascii_uppercase() {
+            return None;
+        }
         Some(read_back)
     }
 
@@ -2291,6 +2299,37 @@ mod tests {
             ged.contains("2 DATE (10/12/1850)\n1 NAME") || ged.contains("2 DATE (10/12/1850)\n0 ")
         );
         assert!(!ged.contains("_FULLNAME Plain"));
+    }
+
+    #[test]
+    fn standard_mixed_case_dates_export_as_gedcom_dates() {
+        let mut d = TreeDocument::new();
+        d.add_person(PersonData {
+            birth: "Abt 1920".into(),
+            death: "15 Feb 1944".into(),
+            ..PersonData::named("A")
+        })
+        .unwrap();
+        for version in [GedcomVersion::V551, GedcomVersion::V70] {
+            let export = export_gedcom_report(&d, version);
+            assert!(
+                export
+                    .text
+                    .contains("2 DATE ABT 1920\n3 _FULLDATE Abt 1920\n"),
+                "{}",
+                export.text
+            );
+            assert!(export
+                .text
+                .contains("2 DATE 15 FEB 1944\n3 _FULLDATE 15 Feb 1944\n"));
+            assert_eq!(export.lossy, Vec::<String>::new(), "case-only: not lossy");
+            let back = import(&export.text).document;
+            let p = back.people().next().unwrap();
+            assert_eq!(
+                (p.data.birth.as_str(), p.data.death.as_str()),
+                ("Abt 1920", "15 Feb 1944")
+            );
+        }
     }
 
     /// People with places and couples with marriage details, including

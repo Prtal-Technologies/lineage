@@ -67,10 +67,26 @@ The inspector also edits birth and death places and, under each partner, the mar
 and place (each an undoable step; cards on the canvas still show only name and dates).
 While typing a place, a popup suggests places already used in the tree first (best match —
 start of the place, then start of a word, then anywhere — then most frequent, with spelling
-variants merged), followed by matches from a small built-in offline gazetteer; Up/Down select, Enter/Tab or a click
-accepts, Escape hides it. Leaving a place field tidies its spacing and capitalises
-all-lower-case parts (`chicago ,il` → `Chicago, IL`) as part of the same undo step; turn this
-off with Settings → Auto-format places in the toolbar or View → Auto-format Places on macOS.
+variants merged), followed by matches from a built-in offline gazetteer of about 3,800 places written in full
+genealogical jurisdictions (`Chicago, Cook County, Illinois, United States`, `London, Greater
+London, England, United Kingdom`, `Toronto, Ontario, Canada`): every US state, DC and Puerto
+Rico with major counties and cities, the UK and Ireland by county, Canadian provinces, and
+countries, regions and cities worldwide. Parts can be typed separately and US / Canadian postal
+codes are understood (`springfield, il`). Up/Down select, Enter/Tab or a click accepts, Escape
+hides it. Leaving a place field tidies its spacing and capitalises all-lower-case parts
+(`chicago ,il` → `Chicago, IL`) as part of the same undo step.
+
+Date fields (born, died, married) suggest the standard form of what you type (`feb 15 1944` →
+`15 Feb 1944`), **both** readings of an ambiguous numeric date (`2/3/1944` → `3 Feb 1944`
+month/day (US) or `2 Mar 1944` day/month), and the qualifier templates `Abt`, `Bef`, `Aft` and
+`Bet … and …`. Leaving a date field rewrites an unambiguous date in standard form, in the same
+undo step: `1944-02-15`, `February 15, 1944` and `2/15/1944` → `15 Feb 1944`; `c. 1920`,
+`circa 1920`, `~1920` → `Abt 1920`; `before 1890` → `Bef 1890`; `after 1910` → `Aft 1910`;
+`between 1880 and 1890` → `Bet 1880 and 1890`. Ambiguous (`2/3/1944`, two-digit years),
+invalid, free-form (`spring 1920`) and non-Gregorian (`@#DJULIAN@ …`, `1750/51`) dates are left
+exactly as typed. On GEDCOM export these standard dates are written in GEDCOM's upper case
+(`ABT 1920`). Turn place and date formatting off with Settings → Auto-format places and dates in
+the toolbar or View → Auto-format Places and Dates on macOS.
 
 GEDCOM: **Import GEDCOM…** replaces the tree with a GEDCOM 5.5.1 or 7.0 file (names,
 birth/death dates and places (`BIRT`/`DEAT` `DATE`/`PLAC`), notes including shared

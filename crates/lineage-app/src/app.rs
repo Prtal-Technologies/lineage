@@ -23,8 +23,37 @@ enum PendingAction {
     Quit,
 }
 
-/// Most import warnings listed in the status-bar hover text.
-const MAX_WARNINGS_SHOWN: usize = 20;
+/// Zoom step for the canvas +/- keys.
+const KEY_ZOOM_STEP: f32 = 1.25;
+
+/// Keyboard movement of the selection on the canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nav {
+    Next,
+    Prev,
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// A pending "add relative" choice: which co-parent a new child gets, or
+/// whether a new second parent partners the existing one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AddChoice {
+    Child {
+        parent: PersonId,
+        /// Partners and existing co-parents of `parent`, ascending by id.
+        options: Vec<PersonId>,
+        co_parent: Option<PersonId>,
+        link_partners: bool,
+    },
+    Parent {
+        child: PersonId,
+        existing: PersonId,
+        link_partners: bool,
+    },
+}
 
 /// Relationship kind for linking an existing person to the selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,12 +74,31 @@ impl LinkKind {
 }
 
 /// Inspector text field, used to coalesce typing into one undo step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum TextField {
     Name,
     Birth,
     Death,
     Notes,
+}
+
+impl TextField {
+    const ALL: [TextField; 4] = [
+        TextField::Name,
+        TextField::Birth,
+        TextField::Death,
+        TextField::Notes,
+    ];
+
+    /// Stable widget id, so its egui text-undo state can be reset.
+    fn widget_id(self) -> egui::Id {
+        egui::Id::unique(("inspector_field", self))
+    }
+}
+
+/// Widget id of the toolbar search field.
+fn search_id() -> egui::Id {
+    egui::Id::unique("toolbar_search")
 }
 
 /// Cache key for link candidates: (revision, selected, kind, query).
@@ -73,6 +121,12 @@ pub struct LineageApp {
     text_edit: Option<(PersonId, TextField)>,
     /// Inspector text field holding keyboard focus this frame.
     text_focus: Option<(PersonId, TextField)>,
+    /// Bumped whenever the document changes outside inspector typing
+    /// (undo, redo, replacement); with the selection it keys the egui
+    /// text-undo state, which is cleared whenever the key changes so text
+    /// undo can never resurrect text that History has since replaced.
+    text_undo_epoch: u64,
+    text_undo_seen: Option<(PersonId, u64)>,
     title_shown: String,
 
     selected: Option<PersonId>,
@@ -80,6 +134,9 @@ pub struct LineageApp {
     fit_requested: bool,
     center_requested: Option<PersonId>,
     focus_name: bool,
+    focus_search: bool,
+    /// Person to scroll into view without changing zoom.
+    reveal_requested: Option<PersonId>,
 
     search: String,
     search_results: Vec<PersonId>,
@@ -89,6 +146,15 @@ pub struct LineageApp {
     /// Warnings from the last GEDCOM import, shown in the status bar until
     /// the document is replaced.
     import_warnings: Vec<String>,
+    /// Notes from the last GEDCOM export about values other programs will
+    /// read in a normalised form.
+    export_notes: Vec<String>,
+    /// Whether the warnings panel is open.
+    show_warnings: bool,
+    /// The GEDCOM file the current tree was imported from, kept only so
+    /// Save As can refuse to overwrite it with a .lineage file.
+    import_source: Option<PathBuf>,
+    add_choice: Option<AddChoice>,
     error: Option<String>,
     confirm_delete: Option<PersonId>,
     confirm_discard: Option<PendingAction>,
@@ -113,17 +179,25 @@ impl LineageApp {
             history: History::default(),
             text_edit: None,
             text_focus: None,
+            text_undo_epoch: 0,
+            text_undo_seen: None,
             title_shown: String::new(),
             selected: None,
             camera: Camera::default(),
             fit_requested: true,
             center_requested: None,
             focus_name: false,
+            focus_search: false,
+            reveal_requested: None,
             search: String::new(),
             search_results: Vec::new(),
             search_index: 0,
             status: "Ready".into(),
             import_warnings: Vec::new(),
+            export_notes: Vec::new(),
+            show_warnings: false,
+            import_source: None,
+            add_choice: None,
             error: None,
             confirm_delete: None,
             confirm_discard: None,
@@ -152,7 +226,12 @@ impl LineageApp {
         self.layout_dirty = true;
         self.fit_requested = true;
         self.confirm_delete = None;
+        self.add_choice = None;
         self.import_warnings.clear();
+        self.export_notes.clear();
+        self.show_warnings = false;
+        self.import_source = None;
+        self.text_undo_epoch += 1;
         self.refresh_search();
     }
 
@@ -161,9 +240,17 @@ impl LineageApp {
         self.status = "New tree".into();
     }
 
+    /// Folder of the open tree, else of the GEDCOM it was imported from.
+    fn current_dir(&self) -> Option<&Path> {
+        self.path
+            .as_deref()
+            .or(self.import_source.as_deref())
+            .and_then(Path::parent)
+    }
+
     fn file_dialog(&self) -> rfd::FileDialog {
         let mut d = rfd::FileDialog::new().add_filter("Lineage tree", &[FILE_EXTENSION]);
-        if let Some(dir) = self.path.as_deref().and_then(Path::parent) {
+        if let Some(dir) = self.current_dir() {
             d = d.set_directory(dir);
         }
         d
@@ -188,7 +275,7 @@ impl LineageApp {
 
     fn gedcom_dialog(&self) -> rfd::FileDialog {
         let mut d = rfd::FileDialog::new().add_filter("GEDCOM", &[GEDCOM_EXTENSION, "GED"]);
-        if let Some(dir) = self.path.as_deref().and_then(Path::parent) {
+        if let Some(dir) = self.current_dir() {
             d = d.set_directory(dir);
         }
         d
@@ -211,11 +298,13 @@ impl LineageApp {
                 let n = document.len();
                 self.replace_document(document, None);
                 self.history.mark_unsaved();
+                self.import_source = Some(path.to_path_buf());
                 self.import_warnings = warnings.iter().map(ToString::to_string).collect();
                 self.status = format!("Imported {} ({n} people)", display_file(path));
                 if !warnings.is_empty() {
                     self.status
                         .push_str(&format!(" with {} warning(s)", warnings.len()));
+                    self.show_warnings = true;
                 }
             }
             Err(e) => self.error = Some(format!("Could not import {}:\n{e}", path.display())),
@@ -255,8 +344,15 @@ impl LineageApp {
             return false;
         }
         match lineage_core::save_gedcom_file(&self.doc, path) {
-            Ok(()) => {
+            Ok(lossy) => {
                 self.status = format!("Exported {}", display_file(path));
+                if !lossy.is_empty() {
+                    self.status.push_str(&format!(
+                        "; {} value(s) only round-trip exactly in Lineage",
+                        lossy.len()
+                    ));
+                }
+                self.export_notes = lossy;
                 true
             }
             Err(e) => {
@@ -280,6 +376,10 @@ impl LineageApp {
             .as_deref()
             .and_then(Path::file_name)
             .map(|n| n.to_string_lossy().into_owned())
+            .or_else(|| {
+                let stem = self.import_source.as_deref()?.file_stem()?;
+                Some(format!("{}.{FILE_EXTENSION}", stem.to_string_lossy()))
+            })
             .unwrap_or_else(|| format!("Family.{FILE_EXTENSION}"));
         let Some(mut path) = self
             .file_dialog()
@@ -296,6 +396,19 @@ impl LineageApp {
     }
 
     fn save_to(&mut self, path: &Path) -> bool {
+        if self
+            .import_source
+            .as_deref()
+            .is_some_and(|src| same_file(path, src))
+        {
+            self.error = Some(format!(
+                "Could not save {}:\nthat is the GEDCOM file this tree was imported from. \
+                 Saving would replace it with a .lineage file; choose a different name \
+                 (or use Export GEDCOM… for a GEDCOM copy).",
+                path.display()
+            ));
+            return false;
+        }
         match lineage_core::save(&self.doc, path) {
             Ok(()) => {
                 self.path = Some(path.to_path_buf());
@@ -402,9 +515,11 @@ impl LineageApp {
     fn apply_restored(&mut self, r: Restored, what: &str) {
         self.doc = r.doc;
         self.selected = r.selection;
+        self.text_undo_epoch += 1;
         if self.confirm_delete.is_some_and(|id| !self.doc.contains(id)) {
             self.confirm_delete = None;
         }
+        self.add_choice = None;
         self.status = what.into();
         self.mark_structure_changed();
     }
@@ -426,6 +541,91 @@ impl LineageApp {
             Ok(id) => self.select_new(id),
             Err(e) => self.status = format!("Cannot add: {e}"),
         }
+    }
+
+    /// Starts adding a child to `parent`. With no partners or co-parents
+    /// the child is added at once; otherwise the user picks the other
+    /// parent (or none) first.
+    fn begin_add_child(&mut self, parent: PersonId) {
+        let partners = self.doc.partners_of(parent);
+        let mut options = partners.clone();
+        for child in self.doc.children_of(parent) {
+            options.extend(
+                self.doc
+                    .parents_of(child)
+                    .into_iter()
+                    .filter(|&p| p != parent),
+            );
+        }
+        options.sort();
+        options.dedup();
+        if options.is_empty() {
+            let r = self.mutate(|d| d.add_child_with(parent, None, PersonData::named("New child")));
+            self.apply_add(r);
+            return;
+        }
+        let co_parent = match partners.as_slice() {
+            [only] => Some(*only),
+            _ => None,
+        };
+        self.add_choice = Some(AddChoice::Child {
+            parent,
+            options,
+            co_parent,
+            link_partners: false,
+        });
+    }
+
+    /// Starts adding a parent to `child`. A second parent asks whether to
+    /// also partner the existing one.
+    fn begin_add_parent(&mut self, child: PersonId) {
+        match self.doc.parents_of(child).as_slice() {
+            [existing] => {
+                self.add_choice = Some(AddChoice::Parent {
+                    child,
+                    existing: *existing,
+                    link_partners: false,
+                });
+            }
+            _ => {
+                let r = self
+                    .mutate(|d| d.add_parent_with(child, PersonData::named("New parent"), false));
+                self.apply_add(r);
+            }
+        }
+    }
+
+    /// Carries out a confirmed [`AddChoice`] as one undo step.
+    fn finish_add(&mut self, choice: AddChoice) {
+        let r = self.mutate(|d| {
+            // Work on a copy so a failure part-way leaves `d` untouched.
+            let mut next = d.clone();
+            let id = match choice {
+                AddChoice::Child {
+                    parent,
+                    co_parent,
+                    link_partners,
+                    ..
+                } => {
+                    let id =
+                        next.add_child_with(parent, co_parent, PersonData::named("New child"))?;
+                    if let (Some(cp), true) = (co_parent, link_partners) {
+                        if !next.are_partners(parent, cp) {
+                            next.link_partners(parent, cp)?;
+                        }
+                    }
+                    id
+                }
+                AddChoice::Parent {
+                    child,
+                    link_partners,
+                    ..
+                } => next.add_parent_with(child, PersonData::named("New parent"), link_partners)?,
+            };
+            *d = next;
+            Ok(id)
+        });
+        self.apply_add(r);
     }
 
     /// Checks whether `other` can be linked to `id` as `kind`.
@@ -531,6 +731,26 @@ impl LineageApp {
         self.center_requested = Some(id);
     }
 
+    /// Whether the inspector's egui text-undo stacks must be cleared before
+    /// showing `id`: true once after every selection change and every
+    /// document change that did not come from typing.
+    fn take_text_undo_reset(&mut self, id: PersonId) -> bool {
+        let key = (id, self.text_undo_epoch);
+        if self.text_undo_seen == Some(key) {
+            return false;
+        }
+        self.text_undo_seen = Some(key);
+        true
+    }
+
+    /// Moves the selection by keyboard; returns the newly selected person.
+    fn navigate(&mut self, nav: Nav) -> Option<PersonId> {
+        let next = navigate(&self.doc, &self.layout, self.selected, nav)?;
+        self.selected = Some(next);
+        self.reveal_requested = Some(next);
+        Some(next)
+    }
+
     // ----- UI ------------------------------------------------------------
 
     fn update_title(&mut self, ctx: &egui::Context) {
@@ -567,6 +787,9 @@ impl LineageApp {
         }
         if ctx.input_mut(|i| i.consume_shortcut(&sc(Modifiers::COMMAND, Key::Num0))) {
             self.fit_requested = true;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&sc(Modifiers::COMMAND, Key::F))) {
+            self.focus_search = true;
         }
         // A focused text field keeps Cmd/Ctrl+Z for its own text undo.
         if !ctx.text_edit_focused() {
@@ -675,9 +898,13 @@ impl LineageApp {
 
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("Search people…")
+                    .id(search_id())
+                    .hint_text("Search people… (Ctrl/Cmd+F)")
                     .desired_width(180.0),
             );
+            if std::mem::take(&mut self.focus_search) {
+                resp.request_focus();
+            }
             if resp.changed() {
                 self.search_index = 0;
                 self.refresh_search();
@@ -717,6 +944,10 @@ impl LineageApp {
             return;
         };
 
+        if self.take_text_undo_reset(id) {
+            clear_text_undo(ui.ctx());
+        }
+
         // Edit a copy so the pre-edit document is still intact when the
         // first keystroke of a session records its undo step.
         if let Some(mut data) = self.doc.person(id).map(|p| p.data.clone()) {
@@ -736,7 +967,9 @@ impl LineageApp {
                 .show(ui, |ui| {
                     ui.label("Name");
                     let r = ui.add(
-                        egui::TextEdit::singleline(&mut data.name).desired_width(f32::INFINITY),
+                        egui::TextEdit::singleline(&mut data.name)
+                            .id(TextField::Name.widget_id())
+                            .desired_width(f32::INFINITY),
                     );
                     if focus_name {
                         r.request_focus();
@@ -746,6 +979,7 @@ impl LineageApp {
                     ui.label("Born");
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut data.birth)
+                            .id(TextField::Birth.widget_id())
                             .hint_text("e.g. 1850")
                             .desired_width(f32::INFINITY),
                     );
@@ -753,7 +987,9 @@ impl LineageApp {
                     ui.end_row();
                     ui.label("Died");
                     let r = ui.add(
-                        egui::TextEdit::singleline(&mut data.death).desired_width(f32::INFINITY),
+                        egui::TextEdit::singleline(&mut data.death)
+                            .id(TextField::Death.widget_id())
+                            .desired_width(f32::INFINITY),
                     );
                     track(&r, TextField::Death);
                     ui.end_row();
@@ -761,6 +997,7 @@ impl LineageApp {
             ui.label("Notes");
             let r = ui.add(
                 egui::TextEdit::multiline(&mut data.notes)
+                    .id(TextField::Notes.widget_id())
                     .desired_rows(5)
                     .desired_width(f32::INFINITY),
             );
@@ -779,8 +1016,7 @@ impl LineageApp {
                 .on_disabled_hover_text("Already has two parents")
                 .clicked()
             {
-                let r = self.mutate(|d| d.add_parent(id, PersonData::named("New parent")));
-                self.apply_add(r);
+                self.begin_add_parent(id);
             }
             if ui.button("+ Add Partner").clicked() {
                 let r = self.mutate(|d| d.add_partner(id, PersonData::named("New partner")));
@@ -788,13 +1024,10 @@ impl LineageApp {
             }
             if ui
                 .button("+ Add Child")
-                .on_hover_text(
-                    "If this person has exactly one partner, they become the other parent",
-                )
+                .on_hover_text("If this person has partners, you choose the other parent")
                 .clicked()
             {
-                let r = self.mutate(|d| d.add_child(id, PersonData::named("New child")));
-                self.apply_add(r);
+                self.begin_add_child(id);
             }
         });
         ui.add_space(4.0);
@@ -935,10 +1168,35 @@ impl LineageApp {
                 self.camera.pan_screen(scroll);
             }
         }
+        if resp.clicked() || resp.drag_started() {
+            resp.request_focus();
+        }
         if resp.clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let w = self.camera.to_world(canvas, pos);
                 self.selected = self.layout.hit_test(w.x, w.y);
+            }
+        }
+        if resp.has_focus() && !self.modal_open() {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    resp.id,
+                    egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: false,
+                    },
+                )
+            });
+            self.canvas_keys(ui, canvas);
+        }
+        if let Some(id) = self.reveal_requested.take() {
+            if let Some(r) = self.layout.rect(id) {
+                if !canvas.contains_rect(self.camera.rect_to_screen(canvas, r)) {
+                    let (cx, cy) = r.center();
+                    self.camera.center = pos2(cx, cy);
+                }
             }
         }
 
@@ -985,36 +1243,34 @@ impl LineageApp {
             }
         }
 
-        // --- edges: parent → child elbows, drawn from a couple's midpoint
-        let half_gap = self.engine.config.generation_gap * 0.5 * z;
-        for child in self.doc.person_ids() {
-            let Some(rc) = self.layout.rect(child).map(to_s) else {
+        // --- edges: parent → child buses, one lane per junction
+        let to_p = |(x, y): (f32, f32)| cam.to_screen(canvas, pos2(x, y));
+        for j in &self.layout.junctions {
+            let bus_y = cam.to_screen(canvas, pos2(0.0, j.bus_y)).y;
+            let tops: Vec<Pos2> = j
+                .children
+                .iter()
+                .filter_map(|c| self.layout.rect(*c).map(to_s))
+                .map(|r| r.center_top())
+                .collect();
+            let drops: Vec<Pos2> = j.drops.iter().copied().map(to_p).collect();
+            let (lo, hi) = drops
+                .iter()
+                .chain(&tops)
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| {
+                    (lo.min(p.x), hi.max(p.x))
+                });
+            if !lo.is_finite() {
                 continue;
-            };
-            let parents = self.doc.parents_of(child);
-            let couple = match parents.as_slice() {
-                [a, b] if self.doc.are_partners(*a, *b) => {
-                    match (self.layout.rect(*a), self.layout.rect(*b)) {
-                        (Some(ra), Some(rb)) if ra.y == rb.y => Some((to_s(ra), to_s(rb))),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            };
-            let starts: Vec<Pos2> = if let Some((sa, sb)) = couple {
-                vec![pos2((sa.center().x + sb.center().x) / 2.0, sa.center().y)]
-            } else {
-                parents
-                    .iter()
-                    .filter_map(|p| self.layout.rect(*p).map(to_s))
-                    .map(|r| r.center_bottom())
-                    .collect()
-            };
-            let end = rc.center_top();
-            for s in starts {
-                let mid_y = end.y - half_gap;
-                let pts = [s, pos2(s.x, mid_y), pos2(end.x, mid_y), end];
-                painter.add(egui::Shape::line(pts.to_vec(), line));
+            }
+            for d in &drops {
+                painter.line_segment([*d, pos2(d.x, bus_y)], line);
+            }
+            if hi > lo {
+                painter.line_segment([pos2(lo, bus_y), pos2(hi, bus_y)], line);
+            }
+            for t in &tops {
+                painter.line_segment([pos2(t.x, bus_y), *t], line);
             }
         }
 
@@ -1089,7 +1345,202 @@ impl LineageApp {
         }
     }
 
+    /// Keys that act on the canvas while it has keyboard focus.
+    fn canvas_keys(&mut self, ui: &egui::Ui, canvas: Rect) {
+        let (navs, delete, zoom_in, zoom_out, fit) = ui.input(|i| {
+            let plain = !i.modifiers.command && !i.modifiers.alt;
+            let pressed = |k| plain && i.key_pressed(k);
+            let mut navs = Vec::new();
+            if pressed(Key::Tab) {
+                navs.push(if i.modifiers.shift {
+                    Nav::Prev
+                } else {
+                    Nav::Next
+                });
+            }
+            for (k, n) in [
+                (Key::ArrowLeft, Nav::Left),
+                (Key::ArrowRight, Nav::Right),
+                (Key::ArrowUp, Nav::Up),
+                (Key::ArrowDown, Nav::Down),
+            ] {
+                if pressed(k) {
+                    navs.push(n);
+                }
+            }
+            (
+                navs,
+                pressed(Key::Delete) || pressed(Key::Backspace),
+                pressed(Key::Plus) || pressed(Key::Equals),
+                pressed(Key::Minus),
+                pressed(Key::Num0),
+            )
+        });
+        for n in navs {
+            self.navigate(n);
+        }
+        if delete {
+            if let Some(id) = self.selected.filter(|id| self.doc.contains(*id)) {
+                self.confirm_delete = Some(id);
+            }
+        }
+        if zoom_in {
+            self.camera.zoom_at(canvas, canvas.center(), KEY_ZOOM_STEP);
+        }
+        if zoom_out {
+            self.camera
+                .zoom_at(canvas, canvas.center(), 1.0 / KEY_ZOOM_STEP);
+        }
+        if fit {
+            self.fit_requested = true;
+        }
+    }
+
+    fn warnings_panel(&mut self, ctx: &egui::Context) {
+        if !self.show_warnings || !self.has_warnings() {
+            self.show_warnings = false;
+            return;
+        }
+        let text = warnings_text(&self.import_warnings, &self.export_notes);
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::unique("warnings_panel")).show(ctx, |ui| {
+            ui.set_width(ctx.content_rect().width().min(640.0) - 48.0);
+            ui.heading(if self.import_warnings.is_empty() {
+                "Export notes"
+            } else {
+                "Import warnings"
+            });
+            ui.label(
+                "Parts of the file Lineage skipped or changed. Everything else was kept. \
+                 Select text to copy it, or copy the whole list.",
+            );
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 220.0).max(120.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut text.as_str())
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("Copy all").clicked() {
+                    ui.ctx().copy_text(text.clone());
+                    self.status = "Copied warnings".into();
+                }
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close || modal.should_close() {
+            self.show_warnings = false;
+        }
+    }
+
+    /// Whether a modal dialog is showing (global and canvas keys pause).
+    fn modal_open(&self) -> bool {
+        self.confirm_delete.is_some()
+            || self.confirm_discard.is_some()
+            || self.error.is_some()
+            || self.add_choice.is_some()
+            || self.show_warnings
+    }
+
+    fn has_warnings(&self) -> bool {
+        !self.import_warnings.is_empty() || !self.export_notes.is_empty()
+    }
+
+    fn add_choice_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut choice) = self.add_choice.clone() else {
+            return;
+        };
+        let mut decision = None;
+        let modal = egui::Modal::new(egui::Id::unique("add_choice")).show(ctx, |ui| {
+            match &mut choice {
+                AddChoice::Child {
+                    parent,
+                    options,
+                    co_parent,
+                    link_partners,
+                } => {
+                    ui.heading("Add child");
+                    ui.label(format!(
+                        "Other parent of the new child of “{}”:",
+                        self.name_of(*parent)
+                    ));
+                    egui::ScrollArea::vertical()
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            for &o in options.iter() {
+                                let tag = if self.doc.are_partners(*parent, o) {
+                                    "partner"
+                                } else {
+                                    "co-parent"
+                                };
+                                ui.radio_value(
+                                    co_parent,
+                                    Some(o),
+                                    format!("{} {} ({tag})", o, self.name_of(o)),
+                                );
+                            }
+                            ui.radio_value(co_parent, None, "None (single parent)");
+                        });
+                    if let Some(cp) = *co_parent {
+                        if !self.doc.are_partners(*parent, cp) {
+                            ui.checkbox(link_partners, "Also link the parents as partners");
+                        }
+                    }
+                }
+                AddChoice::Parent {
+                    child,
+                    existing,
+                    link_partners,
+                } => {
+                    ui.heading("Add second parent");
+                    ui.label(format!(
+                        "“{}” already has one parent, “{}”.",
+                        self.name_of(*child),
+                        self.name_of(*existing)
+                    ));
+                    ui.checkbox(
+                        link_partners,
+                        format!(
+                            "Also link the new parent as a partner of “{}”",
+                            self.name_of(*existing)
+                        ),
+                    );
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Add").clicked() {
+                    decision = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    decision = Some(false);
+                }
+            });
+        });
+        if modal.should_close() && decision.is_none() {
+            decision = Some(false);
+        }
+        match decision {
+            Some(true) => {
+                self.add_choice = None;
+                self.finish_add(choice);
+            }
+            Some(false) => self.add_choice = None,
+            None => self.add_choice = Some(choice),
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
+        self.warnings_panel(ctx);
+        self.add_choice_dialog(ctx);
         if let Some(id) = self.confirm_delete {
             let name = self
                 .doc
@@ -1176,10 +1627,15 @@ impl LineageApp {
 
 impl eframe::App for LineageApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.frame_ui(ui);
+    }
+}
+
+impl LineageApp {
+    /// One UI frame (separate from [`eframe::App::ui`] so tests can drive it).
+    fn frame_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let modal_open =
-            self.confirm_delete.is_some() || self.confirm_discard.is_some() || self.error.is_some();
-        if !modal_open {
+        if !self.modal_open() {
             self.handle_shortcuts(&ctx);
         }
         self.handle_close(&ctx);
@@ -1193,18 +1649,25 @@ impl eframe::App for LineageApp {
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(&self.status);
-                if !self.import_warnings.is_empty() {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "⚠ {} import warning(s)",
-                            self.import_warnings.len()
-                        ))
-                        .color(Color32::from_rgb(230, 170, 40)),
-                    )
-                    .on_hover_text(warnings_summary(&self.import_warnings));
+                if self.has_warnings() {
+                    let label = if self.import_warnings.is_empty() {
+                        format!("⚠ {} export note(s)…", self.export_notes.len())
+                    } else {
+                        format!("⚠ {} import warning(s)…", self.import_warnings.len())
+                    };
+                    if ui
+                        .button(egui::RichText::new(label).color(Color32::from_rgb(230, 170, 40)))
+                        .on_hover_text("Show the full, copyable list")
+                        .clicked()
+                    {
+                        self.show_warnings = true;
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak("Drag to pan · Ctrl/Cmd+scroll or pinch to zoom");
+                    ui.weak(
+                        "Drag to pan · Ctrl/Cmd+scroll to zoom · click canvas, then \
+                         Tab/arrows to move, +/−/0 to zoom, Delete to remove",
+                    );
                 });
             });
         });
@@ -1237,17 +1700,96 @@ fn candidate_label(p: &lineage_core::Person) -> String {
     }
 }
 
-/// Hover text listing import warnings, capped at [`MAX_WARNINGS_SHOWN`].
-fn warnings_summary(warnings: &[String]) -> String {
-    let mut lines: Vec<String> = warnings
-        .iter()
-        .take(MAX_WARNINGS_SHOWN)
-        .map(|w| format!("• {w}"))
-        .collect();
-    if warnings.len() > MAX_WARNINGS_SHOWN {
-        lines.push(format!("…and {} more", warnings.len() - MAX_WARNINGS_SHOWN));
+/// Empties the egui text-undo stacks of every inspector field.
+fn clear_text_undo(ctx: &egui::Context) {
+    for field in TextField::ALL {
+        let wid = field.widget_id();
+        if let Some(mut state) = egui::TextEdit::load_state(ctx, wid) {
+            state.clear_undoer();
+            state.store(ctx, wid);
+        }
     }
-    lines.join("\n")
+}
+
+/// Full, uncapped text of the warnings panel.
+fn warnings_text(import: &[String], export: &[String]) -> String {
+    let mut out = String::new();
+    for (title, items) in [("Import warnings", import), ("Export notes", export)] {
+        if items.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!("{title} ({}):\n", items.len()));
+        for w in items {
+            out.push_str(&format!("• {w}\n"));
+        }
+    }
+    out
+}
+
+/// The person keyboard navigation moves to from `from`. Tab order is
+/// reading order (row by row, left to right, wrapping); arrows move along
+/// a row, or up/down to the nearest parent/child (else the nearest person
+/// in the adjacent row). With nothing selected, any key picks the first
+/// person in reading order.
+fn navigate(
+    doc: &TreeDocument,
+    layout: &TreeLayout,
+    from: Option<PersonId>,
+    nav: Nav,
+) -> Option<PersonId> {
+    let mut order: Vec<(PersonId, lineage_core::Rect)> =
+        layout.nodes.iter().map(|(id, n)| (*id, n.rect)).collect();
+    order.sort_by(|a, b| a.1.y.total_cmp(&b.1.y).then(a.1.x.total_cmp(&b.1.x)));
+    let Some((cur, cur_rect)) = from.and_then(|id| layout.rect(id).map(|r| (id, r))) else {
+        return order.first().map(|(id, _)| *id);
+    };
+    let idx = order.iter().position(|(id, _)| *id == cur)?;
+    let n = order.len();
+    let cx = cur_rect.center().0;
+    let nearest = |cands: &mut dyn Iterator<Item = (PersonId, lineage_core::Rect)>| {
+        cands
+            .min_by(|a, b| {
+                (a.1.center().0 - cx)
+                    .abs()
+                    .total_cmp(&(b.1.center().0 - cx).abs())
+                    .then(a.0.cmp(&b.0))
+            })
+            .map(|(id, _)| id)
+    };
+    let row = |pick: &dyn Fn(f32) -> bool| -> Option<PersonId> {
+        // The adjacent row in the chosen direction.
+        let y = order
+            .iter()
+            .map(|(_, r)| r.y)
+            .filter(|y| pick(*y))
+            .min_by(|a, b| (a - cur_rect.y).abs().total_cmp(&(b - cur_rect.y).abs()))?;
+        nearest(&mut order.iter().copied().filter(|(_, r)| r.y == y))
+    };
+    let relatives = |ids: Vec<PersonId>| -> Option<PersonId> {
+        nearest(
+            &mut ids
+                .into_iter()
+                .filter_map(|id| layout.rect(id).map(|r| (id, r))),
+        )
+    };
+    match nav {
+        Nav::Next => Some(order[(idx + 1) % n].0),
+        Nav::Prev => Some(order[(idx + n - 1) % n].0),
+        Nav::Left => order[..idx]
+            .iter()
+            .rev()
+            .find(|(_, r)| r.y == cur_rect.y)
+            .map(|(id, _)| *id),
+        Nav::Right => order[idx + 1..]
+            .iter()
+            .find(|(_, r)| r.y == cur_rect.y)
+            .map(|(id, _)| *id),
+        Nav::Up => relatives(doc.parents_of(cur)).or_else(|| row(&|y| y < cur_rect.y)),
+        Nav::Down => relatives(doc.children_of(cur)).or_else(|| row(&|y| y > cur_rect.y)),
+    }
 }
 
 /// Whether `a` and `b` name the same file, comparing canonical paths (a
@@ -1749,12 +2291,355 @@ mod tests {
     }
 
     #[test]
-    fn warnings_summary_is_capped() {
-        let w: Vec<String> = (0..25).map(|i| format!("w{i}")).collect();
-        let s = warnings_summary(&w);
-        assert_eq!(s.lines().count(), MAX_WARNINGS_SHOWN + 1);
-        assert!(s.ends_with("…and 5 more"));
-        assert_eq!(warnings_summary(&w[..1]), "• w0");
+    fn warnings_text_lists_everything() {
+        let w: Vec<String> = (0..250).map(|i| format!("w{i}")).collect();
+        let s = warnings_text(&w, &[]);
+        assert_eq!(s.lines().count(), 251, "no cap");
+        assert!(s.starts_with("Import warnings (250):\n• w0\n"));
+        assert!(s.ends_with("• w249\n"));
+        let both = warnings_text(&w[..1], &["e".to_string()]);
+        assert_eq!(
+            both,
+            "Import warnings (1):\n• w0\n\nExport notes (1):\n• e\n"
+        );
+        assert_eq!(warnings_text(&[], &[]), "");
+    }
+
+    #[test]
+    fn import_with_warnings_opens_panel_and_save_as_refuses_source() {
+        let ged = write_ged("source", SAMPLE_GED);
+        let mut app = LineageApp::new(None);
+        app.import_path(&ged);
+        assert!(app.show_warnings, "panel opens when there are warnings");
+        assert_eq!(app.import_source.as_deref(), Some(ged.as_path()));
+        let original = std::fs::read(&ged).unwrap();
+        assert!(!app.save_to(&ged));
+        assert!(app.error.as_deref().unwrap().contains("imported from"));
+        assert_eq!(std::fs::read(&ged).unwrap(), original, "GEDCOM untouched");
+        assert!(app.is_modified());
+
+        // Other targets still save; the source stays protected afterwards.
+        let saved = temp_path("from-import");
+        app.error = None;
+        assert!(app.save_to(&saved));
+        assert!(!app.save_to(&ged));
+        app.new_document();
+        assert_eq!(app.import_source, None);
+        assert!(!app.show_warnings);
+        let _ = std::fs::remove_file(&saved);
+        let _ = std::fs::remove_file(&ged);
+    }
+
+    #[test]
+    fn clean_import_does_not_open_panel() {
+        let ged = write_ged(
+            "clean",
+            "0 HEAD\n1 GEDC\n2 VERS 5.5.1\n0 @I1@ INDI\n1 NAME A\n0 TRLR\n",
+        );
+        let mut app = LineageApp::new(None);
+        app.import_path(&ged);
+        assert!(app.import_warnings.is_empty());
+        assert!(!app.show_warnings);
+        let _ = std::fs::remove_file(&ged);
+    }
+
+    #[test]
+    fn text_undo_resets_on_selection_and_history_changes() {
+        let (mut app, a) = app_with_person();
+        assert!(app.take_text_undo_reset(a), "first show");
+        assert!(!app.take_text_undo_reset(a), "steady state");
+        type_into(&mut app, a, TextField::Name, "x");
+        assert!(!app.take_text_undo_reset(a), "own typing keeps text undo");
+        app.end_text_edit();
+        app.undo();
+        assert!(app.take_text_undo_reset(a), "after undo");
+        app.redo();
+        assert!(app.take_text_undo_reset(a), "after redo");
+        let b = app
+            .mutate(|d| d.add_person(PersonData::named("B")))
+            .unwrap();
+        assert!(app.take_text_undo_reset(b), "selection changed");
+        assert!(app.take_text_undo_reset(a), "and back");
+    }
+
+    #[test]
+    fn text_undo_state_is_cleared_in_egui_memory() {
+        let ctx = egui::Context::default();
+        let wid = TextField::Name.widget_id();
+        let mut state = egui::text_edit::TextEditState::default();
+        let mut undoer = state.undoer();
+        undoer.add_undo(&(Default::default(), "stale".to_string()));
+        state.set_undoer(undoer);
+        state.store(&ctx, wid);
+        assert!(egui::TextEdit::load_state(&ctx, wid)
+            .unwrap()
+            .undoer()
+            .has_undo(&(Default::default(), "now".to_string())));
+
+        clear_text_undo(&ctx);
+        assert!(!egui::TextEdit::load_state(&ctx, wid)
+            .unwrap()
+            .undoer()
+            .has_undo(&(Default::default(), "now".to_string())));
+
+        // The inspector clears it when the selection changes.
+        state = egui::TextEdit::load_state(&ctx, wid).unwrap();
+        let mut undoer = state.undoer();
+        undoer.add_undo(&(Default::default(), "stale".to_string()));
+        undoer.add_undo(&(Default::default(), "staler".to_string()));
+        state.set_undoer(undoer);
+        state.store(&ctx, wid);
+        let (mut app, _) = app_with_person();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.inspector(ui));
+        out.textures_delta.clear();
+        // Walk the whole undo stack: nothing from before the reset is left.
+        let mut undoer = egui::TextEdit::load_state(&ctx, wid).unwrap().undoer();
+        let mut cur = (Default::default(), "zzz".to_string());
+        let mut seen = Vec::new();
+        while let Some(prev) = undoer.undo(&cur).cloned() {
+            seen.push(prev.1.clone());
+            cur = prev;
+        }
+        assert!(!seen.iter().any(|t| t.starts_with("stale")), "{seen:?}");
+    }
+
+    #[test]
+    fn add_child_with_one_partner_defaults_to_that_partner() {
+        let (mut app, a) = app_with_person();
+        let b = app
+            .mutate(|d| d.add_partner(a, PersonData::named("B")))
+            .unwrap();
+        app.begin_add_child(a);
+        let Some(AddChoice::Child {
+            options, co_parent, ..
+        }) = app.add_choice.clone()
+        else {
+            panic!("dialog expected");
+        };
+        assert_eq!(options, vec![b]);
+        assert_eq!(co_parent, Some(b));
+        let steps = app.history.undo_len();
+        let choice = app.add_choice.take().unwrap();
+        app.finish_add(choice);
+        let kid = app.selected.unwrap();
+        assert_eq!(app.doc.parents_of(kid), vec![a, b]);
+        assert_eq!(app.history.undo_len(), steps + 1);
+    }
+
+    #[test]
+    fn add_child_can_choose_single_parent_or_link_co_parent() {
+        let (mut app, a) = app_with_person();
+        let b = app
+            .mutate(|d| d.add_partner(a, PersonData::named("B")))
+            .unwrap();
+        let c = app
+            .mutate(|d| d.add_person(PersonData::named("C")))
+            .unwrap();
+        app.mutate(|d| d.add_child_with(a, Some(c), PersonData::named("AC")))
+            .unwrap();
+
+        // A partner and a non-partner co-parent to choose from.
+        app.begin_add_child(a);
+        let Some(AddChoice::Child {
+            options, co_parent, ..
+        }) = app.add_choice.clone()
+        else {
+            panic!("dialog expected");
+        };
+        assert_eq!(options, vec![b, c]);
+        assert_eq!(co_parent, Some(b), "the only partner is preselected");
+        app.add_choice = None;
+
+        app.finish_add(AddChoice::Child {
+            parent: a,
+            options: vec![b, c],
+            co_parent: None,
+            link_partners: true,
+        });
+        let solo = app.selected.unwrap();
+        assert_eq!(app.doc.parents_of(solo), vec![a]);
+
+        app.finish_add(AddChoice::Child {
+            parent: a,
+            options: vec![b, c],
+            co_parent: Some(c),
+            link_partners: true,
+        });
+        let kid = app.selected.unwrap();
+        assert_eq!(app.doc.parents_of(kid), vec![a, c]);
+        assert!(app.doc.are_partners(a, c), "opted in");
+        app.undo();
+        assert!(!app.doc.contains(kid));
+        assert!(!app.doc.are_partners(a, c), "one undo step reverts both");
+    }
+
+    #[test]
+    fn add_child_without_partners_is_immediate() {
+        let (mut app, a) = app_with_person();
+        app.begin_add_child(a);
+        assert_eq!(app.add_choice, None);
+        let kid = app.selected.unwrap();
+        assert_eq!(app.doc.parents_of(kid), vec![a]);
+    }
+
+    #[test]
+    fn second_parent_partnership_is_opt_in() {
+        let (mut app, kid) = app_with_person();
+        app.begin_add_parent(kid);
+        assert_eq!(app.add_choice, None, "first parent: no question");
+        let p1 = app.doc.parents_of(kid)[0];
+        app.selected = Some(kid);
+        app.begin_add_parent(kid);
+        let Some(AddChoice::Parent {
+            existing,
+            link_partners,
+            ..
+        }) = app.add_choice.clone()
+        else {
+            panic!("dialog expected");
+        };
+        assert_eq!(existing, p1);
+        assert!(!link_partners, "never forced");
+        let choice = app.add_choice.take().unwrap();
+        app.finish_add(choice);
+        let p2 = app.selected.unwrap();
+        assert_eq!(app.doc.parents_of(kid), vec![p1, p2]);
+        assert!(!app.doc.are_partners(p1, p2));
+
+        app.undo();
+        app.finish_add(AddChoice::Parent {
+            child: kid,
+            existing: p1,
+            link_partners: true,
+        });
+        let p2 = app.selected.unwrap();
+        assert!(app.doc.are_partners(p1, p2));
+    }
+
+    #[test]
+    fn keyboard_navigation_moves_through_the_tree() {
+        let mut d = TreeDocument::new();
+        let mom = d.add_person(PersonData::named("Mom")).unwrap();
+        let dad = d.add_partner(mom, PersonData::named("Dad")).unwrap();
+        let k1 = d.add_child(mom, PersonData::named("K1")).unwrap();
+        let k2 = d.add_child(mom, PersonData::named("K2")).unwrap();
+        let l = TreeLayoutEngine::default().layout(&d);
+        let (left, right) = if l.rect(mom).unwrap().x < l.rect(dad).unwrap().x {
+            (mom, dad)
+        } else {
+            (dad, mom)
+        };
+        let go = |from, nav| navigate(&d, &l, from, nav);
+        assert_eq!(go(None, Nav::Down), Some(left), "nothing selected: first");
+        assert_eq!(go(Some(left), Nav::Right), Some(right));
+        assert_eq!(go(Some(right), Nav::Right), None, "row end");
+        assert_eq!(go(Some(right), Nav::Left), Some(left));
+        assert_eq!(go(Some(left), Nav::Next), Some(right));
+        assert_eq!(go(Some(right), Nav::Next), Some(k1));
+        assert_eq!(go(Some(k2), Nav::Next), Some(left), "wraps");
+        assert_eq!(go(Some(left), Nav::Prev), Some(k2));
+        assert!(matches!(go(Some(left), Nav::Down), Some(k) if k == k1 || k == k2));
+        assert!(matches!(go(Some(k1), Nav::Up), Some(p) if p == mom || p == dad));
+        assert_eq!(go(Some(k1), Nav::Down), None, "no row below");
+        assert_eq!(go(Some(left), Nav::Up), None, "no row above");
+    }
+
+    fn run_frame(app: &mut LineageApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.frame_ui(ui));
+        out.textures_delta.clear();
+    }
+
+    /// Clicks empty canvas space so the canvas takes keyboard focus.
+    fn focus_canvas(app: &mut LineageApp, ctx: &egui::Context) {
+        let at = pos2(3.0, 400.0);
+        run_frame(app, ctx, vec![]);
+        for pressed in [true, false] {
+            run_frame(
+                app,
+                ctx,
+                vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        // One more frame so the focus lock (Tab/arrows) is in effect.
+        run_frame(app, ctx, vec![egui::Event::PointerGone]);
+    }
+
+    fn press(app: &mut LineageApp, ctx: &egui::Context, key: Key, modifiers: Modifiers) {
+        run_frame(
+            app,
+            ctx,
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+        );
+    }
+
+    #[test]
+    fn canvas_keyboard_shortcuts() {
+        let mut d = TreeDocument::new();
+        let mom = d.add_person(PersonData::named("Mom")).unwrap();
+        let dad = d.add_partner(mom, PersonData::named("Dad")).unwrap();
+        d.add_child(mom, PersonData::named("K1")).unwrap();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        let ctx = egui::Context::default();
+        focus_canvas(&mut app, &ctx);
+        app.selected = None;
+
+        press(&mut app, &ctx, Key::Tab, Modifiers::NONE);
+        let first = app.selected.expect("Tab selects the first person");
+        assert!(first == mom || first == dad);
+        press(&mut app, &ctx, Key::ArrowRight, Modifiers::NONE);
+        assert_ne!(app.selected, Some(first), "arrow moved along the row");
+        press(&mut app, &ctx, Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(
+            app.doc.person(app.selected.unwrap()).unwrap().data.name,
+            "K1"
+        );
+
+        let z = app.camera.zoom;
+        press(&mut app, &ctx, Key::Equals, Modifiers::NONE);
+        assert!((app.camera.zoom - z * KEY_ZOOM_STEP).abs() < 1e-4);
+        press(&mut app, &ctx, Key::Minus, Modifiers::NONE);
+        assert!((app.camera.zoom - z).abs() < 1e-4);
+        app.camera.zoom = 3.0;
+        press(&mut app, &ctx, Key::Num0, Modifiers::NONE);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!((app.camera.zoom - z).abs() < 1e-3, "0 fits all again");
+
+        press(&mut app, &ctx, Key::Backspace, Modifiers::NONE);
+        assert_eq!(app.confirm_delete, app.selected, "asks before deleting");
+        assert_eq!(app.doc.len(), 3, "nothing deleted yet");
+        app.confirm_delete = None;
+
+        press(&mut app, &ctx, Key::F, Modifiers::COMMAND);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(
+            ctx.memory(|m| m.has_focus(search_id())),
+            "Cmd+F focuses search"
+        );
+        // With the search field focused, canvas keys no longer apply.
+        let sel = app.selected;
+        press(&mut app, &ctx, Key::Delete, Modifiers::NONE);
+        assert_eq!(app.confirm_delete, None);
+        assert_eq!(app.selected, sel);
     }
 
     #[test]

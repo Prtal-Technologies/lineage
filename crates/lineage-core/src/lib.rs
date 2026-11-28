@@ -13,9 +13,10 @@ pub mod model;
 
 pub use file::{load, save, FileError, FILE_EXTENSION};
 pub use gedcom::{
-    export_gedcom, export_gedcom_as, import_gedcom, load_gedcom_file, save_gedcom_file,
-    GedcomError, GedcomImportResult, GedcomVersion, GedcomWarning, GEDCOM_EXTENSION,
+    export_gedcom, export_gedcom_as, export_gedcom_report, import_gedcom, load_gedcom_file,
+    save_gedcom_file, GedcomError, GedcomExport, GedcomImportResult, GedcomVersion, GedcomWarning,
+    GEDCOM_EXTENSION,
 };
 pub use history::{resolve_selection, History, Restored, DEFAULT_HISTORY_CAPACITY};
-pub use layout::{LayoutConfig, NodeLayout, Rect, TreeLayout, TreeLayoutEngine};
+pub use layout::{Junction, LayoutConfig, NodeLayout, Rect, TreeLayout, TreeLayoutEngine};
 pub use model::{Person, PersonData, PersonId, TreeDocument, TreeError, MAX_PARENTS};

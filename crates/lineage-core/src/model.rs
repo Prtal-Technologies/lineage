@@ -394,6 +394,18 @@ impl TreeDocument {
     /// one parent, the new parent becomes that parent's partner too (unless
     /// they already have a different partner relationship that forbids it).
     pub fn add_parent(&mut self, child: PersonId, data: PersonData) -> Result<PersonId, TreeError> {
+        self.add_parent_with(child, data, true)
+    }
+
+    /// Creates a new person as a parent of `child`. If `child` already has
+    /// one parent, the two parents become partners only when
+    /// `partner_with_existing` is true.
+    pub fn add_parent_with(
+        &mut self,
+        child: PersonId,
+        data: PersonData,
+        partner_with_existing: bool,
+    ) -> Result<PersonId, TreeError> {
         self.require(child)?;
         let existing = self.parents_of(child);
         if existing.len() >= MAX_PARENTS {
@@ -401,7 +413,7 @@ impl TreeDocument {
         }
         let id = self.add_person(data)?;
         self.parent_child.insert((id, child));
-        if let [other] = existing.as_slice() {
+        if let ([other], true) = (existing.as_slice(), partner_with_existing) {
             // A brand-new person can never be a relative of `other`.
             self.partners.insert(partner_key(id, *other));
         }
@@ -532,6 +544,20 @@ mod tests {
         d.delete_person(b).unwrap();
         let c = d.add_person(named("C")).unwrap();
         assert_eq!(c, PersonId(3));
+    }
+
+    #[test]
+    fn add_parent_with_can_skip_the_partnership() {
+        let mut d = TreeDocument::new();
+        let kid = d.add_person(named("Kid")).unwrap();
+        let mom = d.add_parent_with(kid, named("Mom"), false).unwrap();
+        let dad = d.add_parent_with(kid, named("Dad"), false).unwrap();
+        assert_eq!(d.parents_of(kid), vec![mom, dad]);
+        assert!(!d.are_partners(mom, dad));
+        assert_eq!(
+            d.add_parent_with(kid, named("Third"), true),
+            Err(TreeError::TooManyParents(kid))
+        );
     }
 
     #[test]

@@ -44,16 +44,23 @@ On Windows, extract `lineage-<version>-windows-x64.zip` and run `lineage.exe` (S
 Canvas: drag to pan, Ctrl/Cmd+scroll or pinch to zoom, click to select.
 Shortcuts: Ctrl/Cmd+N new, +O open, +S save, Shift+Ctrl/Cmd+S save as, +0 fit all,
 +Z undo, Shift+Ctrl/Cmd+Z or Ctrl/Cmd+Y redo (when no text field is focused; up to
-100 steps, and typing in one inspector field counts as a single step).
+100 steps, and typing in one inspector field counts as a single step). Ctrl/Cmd+F focuses
+search. With the canvas focused (click it): Tab/Shift+Tab and the arrow keys move the
+selection, `+`/`=` and `-` zoom, `0` fits all, Delete/Backspace asks to delete the selection.
+Adding a child to someone with partners or co-parents, or adding a second parent, asks which
+co-parent to use (or none) and whether to also link the parents as partners.
 
 GEDCOM: **Import GEDCOM…** replaces the tree with a GEDCOM 5.5.1 or 7.0 file (names,
 birth/death dates, notes including shared `NOTE`/`SNOTE` records, `FAM` partners and
 children). The result is an unsaved tree with a fresh undo history, and any skipped tags or
-relationships appear as warnings in the status bar. Files with ancestry cycles or partners who
+relationships are listed in a scrollable, copyable warnings panel (reopen it from the status
+bar). Save As refuses to overwrite the imported `.ged` file with a `.lineage` file. Files with ancestry cycles or partners who
 are ancestor and descendant are rejected; a child listed in families with more than two
 parents keeps the first two. **Export GEDCOM…** writes a UTF-8 GEDCOM 5.5.1 copy (`.ged`)
 without changing the current file or its saved state (it refuses to overwrite the open
 `.lineage` file). Children of the same two parents share one `FAM`; a child with only one known
 parent gets a `FAM` of their own (so half-siblings are not shown as full siblings); two co-parents
 who are not partners are marked with the `_NOPARTNER` extension tag so re-importing does not make
-them partners.
+them partners. Names or dates GEDCOM cannot hold verbatim (a literal `/`, line breaks, odd
+whitespace) are written in normalised form plus `_FULLNAME`/`_FULLDATE` extensions so Lineage
+reads them back exactly; the export lists them, as other programs see only the normalised form.

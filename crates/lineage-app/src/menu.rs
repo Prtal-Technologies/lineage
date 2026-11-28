@@ -226,7 +226,6 @@ mod native {
                 ],
             )?;
             menu.append(&window)?;
-            window.set_as_windows_menu_for_nsapp();
 
             let (tx, rx) = mpsc::channel();
             let ctx = ctx.clone();
@@ -237,6 +236,8 @@ mod native {
                 }
             }));
             menu.init_for_nsapp();
+            // NSApp must own the main menu before it can adopt a Windows menu.
+            window.set_as_windows_menu_for_nsapp();
             Ok(Self {
                 _menu: menu,
                 undo: undo.expect("Edit menu has Undo"),

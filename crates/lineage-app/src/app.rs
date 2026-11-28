@@ -238,9 +238,20 @@ impl LineageApp {
             native_menu: None,
         };
         if let Some(path) = initial {
-            app.open_path(&path);
+            app.open_startup_path(&path);
         }
         app
+    }
+
+    /// Opens a path given on the command line or by a desktop launcher:
+    /// GEDCOM files (`.ged`, `.gedcom`) are imported, anything else is
+    /// loaded as a `.lineage` tree.
+    fn open_startup_path(&mut self, path: &Path) {
+        if is_gedcom_path(path) {
+            self.import_path(path);
+        } else {
+            self.open_path(path);
+        }
     }
 
     // ----- document lifecycle -------------------------------------------
@@ -2076,6 +2087,13 @@ impl LineageApp {
     }
 }
 
+/// Whether `path` names a GEDCOM file, by its extension (any case).
+fn is_gedcom_path(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case(GEDCOM_EXTENSION) || e.eq_ignore_ascii_case("gedcom")
+    })
+}
+
 /// Label for a link candidate: id first so duplicate names are distinguishable.
 fn candidate_label(p: &lineage_core::Person) -> String {
     let span = p.lifespan();
@@ -2729,6 +2747,40 @@ mod tests {
         ));
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    #[test]
+    fn startup_path_imports_gedcom_and_opens_lineage() {
+        let ged = write_ged("startup", SAMPLE_GED);
+        let app = LineageApp::new(Some(ged.clone()));
+        assert_eq!(app.error, None, "GEDCOM is imported, not parsed as JSON");
+        assert_eq!(app.doc.len(), 2);
+        assert_eq!(app.path, None, "imported tree has no .lineage file yet");
+        assert_eq!(app.import_source.as_deref(), Some(ged.as_path()));
+        assert!(app.is_modified(), "imported tree is unsaved");
+
+        // Upper-case and long-form extensions are GEDCOM too.
+        let upper = ged.with_extension("GEDCOM");
+        std::fs::copy(&ged, &upper).unwrap();
+        let app = LineageApp::new(Some(upper.clone()));
+        assert_eq!((app.error.as_deref(), app.doc.len()), (None, 2));
+
+        // A .lineage path still goes through the tree loader.
+        let saved = temp_path("startup-lineage");
+        let (mut src, _) = app_with_person();
+        assert!(src.save_to(&saved));
+        let app = LineageApp::new(Some(saved.clone()));
+        assert_eq!(app.error, None);
+        assert_eq!(app.path.as_deref(), Some(saved.as_path()));
+        assert_eq!(app.doc.len(), 1);
+        assert!(!app.is_modified());
+
+        assert!(is_gedcom_path(Path::new("a/b.Ged")));
+        assert!(!is_gedcom_path(Path::new("a/b.lineage")));
+        assert!(!is_gedcom_path(Path::new("ged")));
+        for p in [ged, upper, saved] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     #[test]

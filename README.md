@@ -40,8 +40,8 @@ xattr -dr com.apple.quarantine Lineage.app                          # macOS, if 
 ```
 
 macOS archives contain a `Lineage.app` bundle (`packaging/macos/Info.plist`, bundle id
-`com.prtaltechnologies.lineage`, icon `packaging/icons/lineage.icns`, `.lineage`/`.ged`
-document types). Linux archives add `lineage.desktop` and `lineage.png`; copy them to
+`com.prtaltechnologies.lineage`, icon `packaging/icons/lineage.icns`; no document types are declared
+until Finder open-document events are handled, so open files from inside the app). Linux archives add `lineage.desktop` and `lineage.png`; copy them to
 `~/.local/share/applications/` and `~/.local/share/icons/hicolor/512x512/apps/` with
 `lineage` on your `PATH`. Icons are generated from `packaging/icons/lineage.svg` by
 `packaging/icons/build-icons.sh`.

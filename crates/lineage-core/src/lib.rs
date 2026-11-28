@@ -25,12 +25,13 @@ pub mod gedcom;
 pub mod history;
 pub mod layout;
 pub mod model;
+pub mod modules;
 pub mod names;
 pub mod places;
 pub mod relationships;
 pub mod render_export;
 
-pub use card::CardText;
+pub use card::{CardFeatures, CardText};
 pub use dates::{normalize_date, suggest_dates, DateHint, DateSuggestion};
 pub use duplicates::{
     find_duplicate_candidates, scan_duplicates, scan_duplicates_with, Confidence,
@@ -54,6 +55,10 @@ pub use model::{
     house_color_index, normalize_house, Extensions, MarriageData, Person, PersonData, PersonId,
     TreeDocument, TreeError, HOUSE_PALETTE_LEN, MAX_PARENTS,
 };
+pub use modules::{
+    Capability, ModuleDescriptor, ModuleError, ModuleRegistry, ModuleSet, Resolution,
+    MODULE_API_VERSION,
+};
 pub use names::{complete_gedcom_parts, parse_name, NamePart, NameParts};
 pub use places::{gazetteer, normalize_place, suggest_places, PlaceSource, PlaceSuggestion};
 pub use relationships::{
@@ -61,6 +66,7 @@ pub use relationships::{
     RelationshipSummary, StepKind, MAX_RELATIONSHIP_PATHS,
 };
 pub use render_export::{
-    export_tree, export_tree_pdf, export_tree_png, export_tree_svg, missing_glyphs,
-    save_tree_export, ExportError, ExportFormat,
+    export_tree, export_tree_pdf, export_tree_png, export_tree_svg, export_tree_with,
+    missing_glyphs, missing_glyphs_with, save_tree_export, save_tree_export_with, ExportError,
+    ExportFormat, ExportOptions,
 };

@@ -50,6 +50,9 @@ fn main() -> eframe::Result {
             {
                 app.set_show_minimap(on);
             }
+            if let Some(ids) = cc.storage.and_then(|s| s.get_string(app::MODULES_KEY)) {
+                app.set_enabled_modules_from_storage(&ids);
+            }
             #[cfg(target_os = "macos")]
             app.install_native_menu(&cc.egui_ctx);
             Ok(Box::new(app))

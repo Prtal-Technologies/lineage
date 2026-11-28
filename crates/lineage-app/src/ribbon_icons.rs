@@ -51,12 +51,14 @@ pub enum RibbonIcon {
     Succession,
     /// House filter: a heraldic shield.
     HouseFilter,
+    /// Optional modules: four blocks, one picked out.
+    Modules,
 }
 
 impl RibbonIcon {
     /// Every icon, for tests and previews.
     #[cfg(test)]
-    pub const ALL: [RibbonIcon; 27] = [
+    pub const ALL: [RibbonIcon; 28] = [
         RibbonIcon::New,
         RibbonIcon::Open,
         RibbonIcon::Save,
@@ -84,6 +86,7 @@ impl RibbonIcon {
         RibbonIcon::Minimap,
         RibbonIcon::Succession,
         RibbonIcon::HouseFilter,
+        RibbonIcon::Modules,
     ];
 }
 
@@ -481,6 +484,25 @@ pub fn paint(painter: &Painter, rect: Rect, icon: RibbonIcon, colors: IconColors
             ));
             closed(&outline, ink);
             line(&[(12.0, 3.5), (12.0, 20.5)], accent);
+        }
+        RibbonIcon::Modules => {
+            // A 2 × 2 grid of rounded blocks; the top-right one is the
+            // accent (an added module).
+            for (x0, y0) in [(3.5, 3.5), (3.5, 13.0), (13.0, 13.0)] {
+                painter.rect_stroke(
+                    g.rect(x0, y0, x0 + 7.5, y0 + 7.5),
+                    g.len(1.5),
+                    ink,
+                    egui::StrokeKind::Middle,
+                );
+            }
+            painter.rect(
+                g.rect(13.0, 3.5, 20.5, 11.0),
+                g.len(1.5),
+                soft(colors.accent).gamma_multiply(2.5),
+                accent,
+                egui::StrokeKind::Middle,
+            );
         }
     }
 }

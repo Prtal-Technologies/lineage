@@ -344,6 +344,8 @@ struct RibbonLayout {
     group_labels: Vec<(&'static str, Rect)>,
     /// The slots of the vertical lines between groups.
     dividers: Vec<Rect>,
+    /// The ribbon button with keyboard focus, if any.
+    focused: Option<(String, Rect)>,
     items: Vec<(String, Rect)>,
     body_scroll: Option<RibbonScroll>,
     /// Search match navigation: next, then previous.
@@ -2200,7 +2202,12 @@ impl LineageApp {
         };
         let resp = ribbon_button(ui, id, rect, size, icon, text, &label, enabled, pal);
         #[cfg(test)]
-        self.ribbon_layout.items.push((label.clone(), resp.rect));
+        {
+            self.ribbon_layout.items.push((label.clone(), resp.rect));
+            if resp.has_focus() {
+                self.ribbon_layout.focused = Some((label.clone(), resp.rect));
+            }
+        }
         match item {
             RibbonItem::Action(action) => {
                 let resp = resp.on_hover_text(ribbon_action_hint(action, self.theme));
@@ -3831,6 +3838,11 @@ fn ribbon_icon_colors(pal: &Palette) -> IconColors {
     }
 }
 
+/// Outline of the keyboard-focused ribbon button.
+fn ribbon_focus_stroke(pal: &Palette) -> Stroke {
+    Stroke::new(2.0, pal.ribbon_accent)
+}
+
 /// A flat Office-style ribbon button with a painted icon: frameless until
 /// hovered. `text` is the visible label (none for icon-only buttons);
 /// `name` is what screen readers announce.
@@ -3874,6 +3886,15 @@ fn ribbon_button(
             CornerRadius::same(4),
             widgets.hovered.weak_bg_fill,
             widgets.hovered.bg_stroke,
+            StrokeKind::Inside,
+        );
+    }
+    // Keyboard focus gets its own accent ring, hovered or not.
+    if enabled && resp.has_focus() {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            ribbon_focus_stroke(pal),
             StrokeKind::Inside,
         );
     }
@@ -8359,6 +8380,92 @@ mod tests {
         assert!((r("−").center().y - r("+").center().y).abs() < 0.5);
         assert!(r("−").right() <= r("100%").left() + 0.5);
         assert!(r("100%").right() <= r("+").left() + 0.5);
+    }
+
+    #[test]
+    fn keyboard_focused_ribbon_button_shows_a_focus_ring() {
+        for theme in [Theme::Light, Theme::Dark] {
+            let mut app = LineageApp::new(None);
+            app.set_theme(theme);
+            let ctx = egui::Context::default();
+            run_frame(&mut app, &ctx, vec![]);
+            // Tab through the window until a ribbon button has focus.
+            let mut shapes = Vec::new();
+            for _ in 0..60 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
+                    events: vec![
+                        egui::Event::PointerGone,
+                        egui::Event::Key {
+                            key: Key::Tab,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| app.frame_ui(ui));
+                out.textures_delta.clear();
+                if app.ribbon_layout.focused.is_some() {
+                    // Repaint once more: focus moves after this frame drew.
+                    let input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(input, |ui| app.frame_ui(ui));
+                    out.textures_delta.clear();
+                    shapes = out.shapes;
+                    break;
+                }
+            }
+            let (label, rect) = app
+                .ribbon_layout
+                .focused
+                .clone()
+                .expect("Tab reaches a ribbon button");
+            assert!(
+                ctx.input(|i| i.pointer.hover_pos()).is_none(),
+                "{label}: focused without hovering"
+            );
+            let ring = ribbon_focus_stroke(theme.palette());
+            let painted = shapes.iter().any(|c| match &c.shape {
+                egui::Shape::Rect(r) => {
+                    r.stroke == ring
+                        && r.rect.expand(0.5).contains_rect(rect)
+                        && rect.expand(0.5).contains_rect(r.rect)
+                }
+                _ => false,
+            });
+            assert!(painted, "{}: focus ring around {label}", theme.label());
+            assert!(
+                crate::theme::contrast(ring.color, theme.palette().ribbon_body) >= 3.0,
+                "{}: focus ring visible on the ribbon",
+                theme.label()
+            );
+
+            // Unfocused buttons get no ring.
+            ctx.memory_mut(|m| m.stop_text_input());
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.frame_ui(ui));
+            out.textures_delta.clear();
+            assert!(app.ribbon_layout.focused.is_none());
+            let rings = out
+                .shapes
+                .iter()
+                .filter(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.stroke == ring))
+                .count();
+            assert_eq!(rings, 0, "{}: no ring without focus", theme.label());
+        }
     }
 
     #[test]

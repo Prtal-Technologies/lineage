@@ -4361,6 +4361,108 @@ mod tests {
         assert_eq!(data.notes, "n");
     }
 
+    // ----- typo tolerance ------------------------------------------------
+
+    #[test]
+    fn blur_fixes_unambiguous_month_typos_in_one_step() {
+        let (mut app, a) = app_with_person();
+        let start = app.history.undo_len();
+        type_into(&mut app, a, TextField::Birth, "Febuary 15, 1944");
+        app.end_text_edit_on_blur();
+        assert_eq!(birth(&app, a), "15 Feb 1944");
+        assert_eq!(app.history.undo_len(), start + 1, "typing + fix = one step");
+        app.undo();
+        assert_eq!(birth(&app, a), "", "one undo reverts typing and fix");
+
+        type_into(&mut app, a, TextField::Death, "Septmeber 6, 1977");
+        app.end_text_edit_on_blur();
+        assert_eq!(app.doc.person(a).unwrap().data.death, "6 Sep 1977");
+
+        let b = app
+            .mutate(|d| d.add_partner(a, PersonData::named("B")))
+            .unwrap();
+        type_marriage(
+            &mut app,
+            a,
+            TextField::MarriageDate(b),
+            "abotu Januray 1920",
+        );
+        app.end_text_edit_on_blur();
+        assert_eq!(app.doc.marriage(a, b).unwrap().date, "Abt Jan 1920");
+    }
+
+    #[test]
+    fn ambiguous_typos_and_disabled_setting_keep_dates_as_typed() {
+        let (mut app, a) = app_with_person();
+        for raw in [
+            "Juny 1920",
+            "Mary 1920",
+            "Mai 1920",
+            "junk 1920",
+            "spring 1920",
+        ] {
+            let mut data = app.doc.person(a).unwrap().data.clone();
+            data.birth.clear();
+            app.mutate(|d| d.update_person(a, data)).unwrap();
+            type_into(&mut app, a, TextField::Birth, raw);
+            app.end_text_edit_on_blur();
+            assert_eq!(birth(&app, a), raw);
+        }
+
+        app.toggle_auto_format_places();
+        type_into(&mut app, a, TextField::Death, "Febuary 15, 1944");
+        app.end_text_edit_on_blur();
+        assert_eq!(app.doc.person(a).unwrap().data.death, "Febuary 15, 1944");
+    }
+
+    #[test]
+    fn date_popup_suggests_the_corrected_month() {
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::Birth, "Januray 1920");
+        assert!(popup_rect(&ctx, TextField::Birth).is_some(), "popup shown");
+        press(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(birth(&app, a), "Jan 1920");
+
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::Birth, "Febuary 15, 1944");
+        press(&mut app, &ctx, Key::Tab, Modifiers::NONE);
+        assert_eq!(birth(&app, a), "15 Feb 1944");
+    }
+
+    #[test]
+    fn place_popup_tolerates_typos() {
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::BirthPlace, "Chicgao");
+        assert!(
+            popup_rect(&ctx, TextField::BirthPlace).is_some(),
+            "popup shown"
+        );
+        press(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(
+            birth_place(&app, a),
+            "Chicago, Cook County, Illinois, United States"
+        );
+
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        typed_place(&mut app, &ctx, TextField::BirthPlace, "Springfeild, il");
+        press(&mut app, &ctx, Key::Tab, Modifiers::NONE);
+        assert_eq!(
+            birth_place(&app, a),
+            "Springfield, Sangamon County, Illinois, United States"
+        );
+
+        // Fuzzy suggestions come straight from the core.
+        assert_eq!(
+            suggest_places("Illnois", &[], 1)[0].text,
+            "Illinois, United States"
+        );
+        assert!(suggest_places("chix", &[], PLACE_SUGGESTION_LIMIT).is_empty());
+    }
+
     #[test]
     fn display_file_uses_file_name() {
         assert_eq!(

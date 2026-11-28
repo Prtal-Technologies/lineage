@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
+use crate::fuzzy;
 use crate::model::TreeDocument;
 
 /// Cleans up a free-text place without changing what it names.
@@ -316,6 +317,98 @@ fn expand_abbreviation(part: &str) -> Option<&'static str> {
         .map(|&(_, full)| full)
 }
 
+/// How the first part of a fuzzy query matched; lower is better.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FuzzyHit {
+    /// The place's own name (`"chicgao"` → Chicago).
+    Name,
+    /// A word of the place's own name (`"chicgao"` → East Chicago).
+    NameWord,
+    /// The start of the place's own name or one of its words.
+    NamePrefix,
+    /// A later, broader part (`"illnois"` → a county of Illinois).
+    Jurisdiction,
+}
+
+/// Typos, then how the first part matched: the leading sort key of a
+/// fuzzy suggestion.
+type FuzzyRank = (usize, FuzzyHit);
+
+/// The number of typos with which every part of `query` matches a distinct
+/// part of `candidate` (both match keys), in order, and how the first
+/// part matched, when at least one part only matches with typos:
+/// `"chicgao"` and `"springfeild, il"` find Chicago and Springfield,
+/// Illinois.
+///
+/// A query part matches exactly as in a part-by-part match (prefix or
+/// abbreviation), or fuzzily against the candidate part or one of its
+/// words; from six letters also against their starts (so a typo still
+/// matches while the rest is being typed). Fuzzy parts need at least
+/// four letters, the right first letter, and at most one typo (two from
+/// six letters); see [`fuzzy::max_typos`].
+fn fuzzy_match(candidate: &str, query: &str) -> Option<FuzzyRank> {
+    let mut parts = candidate.split(", ").enumerate();
+    let mut total = 0;
+    let mut hit = None;
+    for q in query.split(", ") {
+        let full = expand_abbreviation(q);
+        let q_chars: Vec<char> = q.chars().collect();
+        let budget = fuzzy::max_typos(q_chars.len());
+        let (index, typos, how) = parts.find_map(|(i, c)| {
+            if c.starts_with(q) || full == Some(c) {
+                Some((i, 0, FuzzyHit::Name))
+            } else if budget > 0 {
+                part_typos(c, &q_chars)
+                    .filter(|&(d, _)| d <= budget)
+                    .map(|(d, how)| (i, d, how))
+            } else {
+                None
+            }
+        })?;
+        hit.get_or_insert(if index == 0 {
+            how
+        } else {
+            FuzzyHit::Jurisdiction
+        });
+        total += typos;
+    }
+    (total > 0).then_some((total, hit?))
+}
+
+/// The fewest typos between `query` and the candidate part `part` or one
+/// of its words (from six query letters, also their starts about as long
+/// as the query), with how it matched. Only words of at least four
+/// letters starting with the query's first character are compared.
+fn part_typos(part: &str, query: &[char]) -> Option<(usize, FuzzyHit)> {
+    let first = *query.first()?;
+    let words = std::iter::once((part, FuzzyHit::Name)).chain(
+        part.split([' ', '-'])
+            .filter(|w| *w != part)
+            .map(|w| (w, FuzzyHit::NameWord)),
+    );
+    let mut best: Option<(usize, FuzzyHit)> = None;
+    let mut consider = |d: usize, how: FuzzyHit| {
+        if best.is_none_or(|b| (d, how) < b) {
+            best = Some((d, how));
+        }
+    };
+    for (word, how) in words {
+        let chars: Vec<char> = word.chars().collect();
+        if chars.len() < fuzzy::MIN_FUZZY_LEN || chars.first() != Some(&first) {
+            continue;
+        }
+        consider(fuzzy::distance(query, &chars), how);
+        if query.len() >= 6 {
+            for len in query.len()..=query.len() + 1 {
+                if len < chars.len() {
+                    consider(fuzzy::distance(query, &chars[..len]), FuzzyHit::NamePrefix);
+                }
+            }
+        }
+    }
+    best
+}
+
 /// Up to `limit` suggestions for a place field containing `query`.
 ///
 /// Places already in the tree (`tree_places`, as from
@@ -330,6 +423,14 @@ fn expand_abbreviation(part: &str) -> Option<&'static str> {
 /// as the most frequent spelling, and a gazetteer entry matching a tree
 /// place is dropped. An entry equal to the query itself is left out. An
 /// empty query suggests nothing.
+///
+/// When those matches number fewer than `limit`, places that match with a
+/// few typos ([`fuzzy_match`]: `"chicgao"`, `"springfeild, il"`,
+/// `"illnois"`) fill the remaining slots, after every other match: tree
+/// places first, each group ranked by fewest typos, then by a hit on the
+/// place's own name over a word of it, its start, or a broader part, then
+/// as above (frequency for tree places; for the gazetteer, broader
+/// jurisdictions first when a broader part matched, then name).
 pub fn suggest_places(
     query: &str,
     tree_places: &[(String, usize)],
@@ -359,9 +460,9 @@ pub fn suggest_places(
         }
     }
     let mut tree: Vec<(MatchKind, usize, &str)> = Vec::new();
-    for (key, (total, _, place)) in grouped {
-        if let Some(kind) = match_kind(&key, &query) {
-            if seen.insert(key) {
+    for (key, &(total, _, place)) in &grouped {
+        if let Some(kind) = match_kind(key, &query) {
+            if seen.insert(key.clone()) {
                 tree.push((kind, total, place));
             }
         }
@@ -385,6 +486,38 @@ pub fn suggest_places(
     }
     gazetteer.sort_unstable();
 
+    // Typo-tolerant fallback, only when the exact matches leave room.
+    // (typos and hit, count, text) and (typos and hit, depth, name,
+    // curation index, text), like the exact groups above.
+    let mut fuzzy_tree: Vec<(FuzzyRank, usize, &str)> = Vec::new();
+    let mut fuzzy_gazetteer: Vec<(FuzzyRank, usize, &str, usize, &str)> = Vec::new();
+    if tree.len() + gazetteer.len() < limit {
+        for (key, &(total, _, place)) in &grouped {
+            if seen.contains(key.as_str()) {
+                continue;
+            }
+            if let Some(rank) = fuzzy_match(key, &query) {
+                fuzzy_tree.push((rank, total, place));
+                seen.insert(key.clone());
+            }
+        }
+        fuzzy_tree.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(b.2)));
+        for (index, entry) in gazetteer_entries().iter().enumerate() {
+            if seen.contains(&entry.key) || match_kind(&entry.key, &query).is_some() {
+                continue;
+            }
+            if let Some(rank) = fuzzy_match(&entry.key, &query) {
+                let depth = if rank.1 == FuzzyHit::Jurisdiction {
+                    entry.depth
+                } else {
+                    0
+                };
+                fuzzy_gazetteer.push((rank, depth, entry.name(), index, &entry.text));
+            }
+        }
+        fuzzy_gazetteer.sort_unstable();
+    }
+
     tree.into_iter()
         .map(|(_, count, text)| PlaceSuggestion {
             text: text.to_owned(),
@@ -394,6 +527,22 @@ pub fn suggest_places(
             text: text.to_owned(),
             source: PlaceSource::Gazetteer,
         }))
+        .chain(
+            fuzzy_tree
+                .into_iter()
+                .map(|(_, count, text)| PlaceSuggestion {
+                    text: text.to_owned(),
+                    source: PlaceSource::Tree { count },
+                }),
+        )
+        .chain(
+            fuzzy_gazetteer
+                .into_iter()
+                .map(|(.., text)| PlaceSuggestion {
+                    text: text.to_owned(),
+                    source: PlaceSource::Gazetteer,
+                }),
+        )
         .take(limit)
         .collect()
 }
@@ -893,6 +1042,138 @@ mod tests {
         assert_eq!(
             suggest_places("gary, in", &tree, 1)[0].text,
             "Gary, Lake, Indiana, USA"
+        );
+    }
+
+    #[test]
+    fn misspelled_places_fall_back_to_fuzzy_matches() {
+        let first = |q: &str| suggest_places(q, &[], 1)[0].text.clone();
+        let s = suggest_places("Chicgao", &[], 4);
+        assert_eq!(
+            texts(&s),
+            [
+                "Chicago, Cook County, Illinois, United States",
+                "Chicago Heights, Cook County, Illinois, United States",
+                "East Chicago, Lake County, Indiana, United States",
+                "Chico, Butte County, California, United States",
+            ],
+            "own name first, then a word of it, then two typos"
+        );
+        assert!(s.iter().all(|s| s.source == PlaceSource::Gazetteer));
+        assert_eq!(
+            texts(&suggest_places("Springfeild, il", &[], 5)),
+            ["Springfield, Sangamon County, Illinois, United States"]
+        );
+        assert_eq!(
+            first("springfeild, mass"),
+            "Springfield, Hampden County, Massachusetts, United States"
+        );
+        // A broader part: the state itself, then its counties.
+        let s = suggest_places("Illnois", &[], 3);
+        assert_eq!(
+            texts(&s),
+            [
+                "Illinois, United States",
+                "Adams County, Illinois, United States",
+                "Champaign County, Illinois, United States",
+            ]
+        );
+        assert_eq!(first("toronot, on"), "Toronto, Ontario, Canada");
+        assert_eq!(
+            first("londno"),
+            "London, Greater London, England, United Kingdom"
+        );
+        // From six letters a mistyped start matches while typing on.
+        assert_eq!(
+            first("chicgo"),
+            "Chicago, Cook County, Illinois, United States"
+        );
+        assert_eq!(
+            first("philadelpia, pa"),
+            "Philadelphia, Philadelphia County, Pennsylvania, United States"
+        );
+    }
+
+    #[test]
+    fn fuzzy_matches_rank_after_exact_ones_and_only_fill_free_slots() {
+        // Every exact match of "chica" comes before the first fuzzy one
+        // ("Chico" is one typo away).
+        let s = suggest_places("chica", &[], 50);
+        let exact = s
+            .iter()
+            .take_while(|s| s.text.to_lowercase().contains("chica"))
+            .count();
+        assert!(exact > 0 && exact < s.len(), "{s:?}");
+        assert!(s[exact..]
+            .iter()
+            .all(|s| !s.text.to_lowercase().contains("chica")));
+        assert!(texts(&s[exact..]).contains(&"Chico, Butte County, California, United States"));
+        // A query with a few exact matches keeps them first, then typos.
+        let tree = vec![
+            ("Chicgao Ridge, Illinois".to_owned(), 1),
+            ("Chicago, Illinois".to_owned(), 3),
+        ];
+        let s = suggest_places("chicgao", &tree, 10);
+        assert_eq!(s[0].text, "Chicgao Ridge, Illinois", "exact tree match");
+        assert_eq!(s[0].source, PlaceSource::Tree { count: 1 });
+        assert_eq!(s[1].text, "Chicago, Illinois", "fuzzy tree match");
+        assert_eq!(s[1].source, PlaceSource::Tree { count: 3 });
+        assert_eq!(
+            s[2].text, "Chicago, Cook County, Illinois, United States",
+            "then fuzzy gazetteer matches"
+        );
+        // A full list of exact matches leaves no room for fuzzy ones.
+        let s = suggest_places("chicgao", &tree, 1);
+        assert_eq!(texts(&s), ["Chicgao Ridge, Illinois"]);
+        // Fuzzy tree places dedupe with the gazetteer too.
+        let tree = vec![(
+            "chicago, cook county, illinois, united states".to_owned(),
+            2,
+        )];
+        let s = suggest_places("chicgao", &tree, 10);
+        assert_eq!(s[0].source, PlaceSource::Tree { count: 2 });
+        assert!(!texts(&s).contains(&"Chicago, Cook County, Illinois, United States"));
+    }
+
+    #[test]
+    fn fuzzy_place_matching_stays_conservative() {
+        for q in ["chix", "zzqx", "xhicago", "chcgo", "abc", "lnd"] {
+            assert!(
+                suggest_places(q, &[], 5).is_empty(),
+                "{q:?}: {:?}",
+                suggest_places(q, &[], 5)
+            );
+        }
+        // Too many typos.
+        assert!(suggest_places("chxyzgo", &[], 5).is_empty());
+        // Short parts must still match exactly: "xx" is no abbreviation.
+        assert!(suggest_places("springfeild, xx", &[], 5).is_empty());
+        // Parts must match in order, even with typos.
+        assert!(suggest_places("illnois, chicgao", &[], 5).is_empty());
+        assert_eq!(fuzzy_match("chicago, illinois", "chicago"), None, "exact");
+        assert_eq!(
+            fuzzy_match("chicago, cook county, illinois", "chicgao, il"),
+            Some((1, FuzzyHit::Name))
+        );
+        assert_eq!(
+            fuzzy_match("east chicago, indiana", "chicgao"),
+            Some((1, FuzzyHit::NameWord))
+        );
+        assert_eq!(
+            fuzzy_match("chicago, illinois", "chicagx"),
+            Some((1, FuzzyHit::Name))
+        );
+        assert_eq!(
+            fuzzy_match("chicago heights, illinois", "chicagx"),
+            Some((1, FuzzyHit::NameWord))
+        );
+        assert_eq!(
+            fuzzy_match("chicopee, massachusetts", "chicoep"),
+            Some((1, FuzzyHit::NamePrefix))
+        );
+        assert_eq!(
+            fuzzy_match("cook county, illinois", "illnois"),
+            Some((1, FuzzyHit::Jurisdiction))
         );
     }
 }

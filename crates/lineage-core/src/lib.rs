@@ -9,6 +9,7 @@
 pub mod card;
 pub mod dates;
 pub mod file;
+mod fuzzy;
 pub mod gedcom;
 pub mod history;
 pub mod layout;

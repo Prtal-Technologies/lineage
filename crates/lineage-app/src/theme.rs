@@ -31,6 +31,16 @@ pub struct Palette {
     pub path_highlight: Color32,
     pub danger: Color32,
     pub warning: Color32,
+    /// Ribbon tab bar background (always visible).
+    pub ribbon_bar: Color32,
+    /// Ribbon body background; the active tab shares it.
+    pub ribbon_body: Color32,
+    /// Subtle vertical line between ribbon groups.
+    pub ribbon_divider: Color32,
+    /// Small muted label under each ribbon group, and inactive tab text.
+    pub ribbon_label: Color32,
+    /// Underline of the active ribbon tab.
+    pub ribbon_accent: Color32,
 }
 
 const fn hex(rgb: u32) -> Color32 {
@@ -52,6 +62,11 @@ const LIGHT: Palette = Palette {
     path_highlight: hex(0x2F6FDB),
     danger: hex(0xC0392B),
     warning: hex(0xA8661A),
+    ribbon_bar: hex(0xECE9E2),
+    ribbon_body: hex(0xFAF9F6),
+    ribbon_divider: hex(0xD5D0C5),
+    ribbon_label: hex(0x5E625F),
+    ribbon_accent: hex(0x1D7A55),
 };
 
 const DARK: Palette = Palette {
@@ -69,6 +84,11 @@ const DARK: Palette = Palette {
     path_highlight: hex(0x6FA8FF),
     danger: hex(0xE06C5F),
     warning: hex(0xF0B429),
+    ribbon_bar: hex(0x1B1F21),
+    ribbon_body: hex(0x262B2E),
+    ribbon_divider: hex(0x3E464B),
+    ribbon_label: hex(0xA3A9A5),
+    ribbon_accent: hex(0x4FC08D),
 };
 
 impl Theme {
@@ -123,27 +143,30 @@ impl Theme {
     }
 }
 
+/// WCAG relative luminance of an sRGB colour.
+#[cfg(test)]
+pub(crate) fn luminance(c: Color32) -> f64 {
+    let lin = |v: u8| {
+        let v = f64::from(v) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// WCAG contrast ratio between two colours (1.0 to 21.0).
+#[cfg(test)]
+pub(crate) fn contrast(a: Color32, b: Color32) -> f64 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// WCAG relative luminance of an sRGB colour.
-    fn luminance(c: Color32) -> f64 {
-        let lin = |v: u8| {
-            let v = f64::from(v) / 255.0;
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-    }
-
-    fn contrast(a: Color32, b: Color32) -> f64 {
-        let (la, lb) = (luminance(a), luminance(b));
-        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-    }
 
     #[test]
     fn default_is_light_and_toggle_round_trips() {

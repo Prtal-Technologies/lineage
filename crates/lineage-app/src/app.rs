@@ -1,4 +1,4 @@
-//! The Lineage desktop UI: toolbar, tree canvas and inspector.
+//! The Lineage desktop UI: ribbon, tree canvas and inspector.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -181,10 +181,170 @@ const DATE_SUGGESTION_LIMIT: usize = 6;
 /// Distinct places of the tree with counts, shared with the popup closure.
 type TreePlaces = Arc<Vec<(String, usize)>>;
 
-/// Widget id of the toolbar search field.
+/// Widget id of the ribbon search field.
 fn search_id() -> egui::Id {
-    egui::Id::unique("toolbar_search")
+    egui::Id::unique("ribbon_search")
 }
+
+/// A tab of the ribbon at the top of the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum RibbonTab {
+    #[default]
+    Home,
+    Explore,
+    Data,
+    View,
+}
+
+/// One control in a ribbon group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RibbonItem {
+    /// A plain button running a menu-bar command.
+    Action(MenuAction),
+    AddPerson,
+    /// The current zoom; clicking resets it to 100%.
+    ZoomLevel,
+    /// Menu of PNG / SVG / PDF exports.
+    ExportImage,
+    /// Menu of app preferences.
+    Settings,
+}
+
+/// A labelled group of ribbon controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RibbonGroup {
+    label: &'static str,
+    items: &'static [RibbonItem],
+}
+
+const fn group(label: &'static str, items: &'static [RibbonItem]) -> RibbonGroup {
+    RibbonGroup { label, items }
+}
+
+const HOME_GROUPS: &[RibbonGroup] = &[
+    group(
+        "File",
+        &[
+            RibbonItem::Action(MenuAction::New),
+            RibbonItem::Action(MenuAction::Open),
+            RibbonItem::Action(MenuAction::Save),
+            RibbonItem::Action(MenuAction::SaveAs),
+        ],
+    ),
+    group(
+        "Edit",
+        &[
+            RibbonItem::Action(MenuAction::Undo),
+            RibbonItem::Action(MenuAction::Redo),
+            RibbonItem::AddPerson,
+        ],
+    ),
+    group(
+        "Navigate",
+        &[
+            RibbonItem::Action(MenuAction::FitAll),
+            RibbonItem::Action(MenuAction::ZoomOut),
+            RibbonItem::ZoomLevel,
+            RibbonItem::Action(MenuAction::ZoomIn),
+        ],
+    ),
+];
+
+const EXPLORE_GROUPS: &[RibbonGroup] = &[group(
+    "Analyze",
+    &[
+        RibbonItem::Action(MenuAction::FindRelationship),
+        RibbonItem::Action(MenuAction::FindDuplicates),
+    ],
+)];
+
+const DATA_GROUPS: &[RibbonGroup] = &[
+    group(
+        "GEDCOM",
+        &[
+            RibbonItem::Action(MenuAction::ImportGedcom),
+            RibbonItem::Action(MenuAction::ExportGedcom),
+        ],
+    ),
+    group("Export", &[RibbonItem::ExportImage]),
+];
+
+const VIEW_GROUPS: &[RibbonGroup] = &[
+    group("Appearance", &[RibbonItem::Action(MenuAction::ToggleTheme)]),
+    group("Preferences", &[RibbonItem::Settings]),
+];
+
+impl RibbonTab {
+    const ALL: [RibbonTab; 4] = [
+        RibbonTab::Home,
+        RibbonTab::Explore,
+        RibbonTab::Data,
+        RibbonTab::View,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            RibbonTab::Home => "Home",
+            RibbonTab::Explore => "Explore",
+            RibbonTab::Data => "Data",
+            RibbonTab::View => "View",
+        }
+    }
+
+    fn groups(self) -> &'static [RibbonGroup] {
+        match self {
+            RibbonTab::Home => HOME_GROUPS,
+            RibbonTab::Explore => EXPLORE_GROUPS,
+            RibbonTab::Data => DATA_GROUPS,
+            RibbonTab::View => VIEW_GROUPS,
+        }
+    }
+}
+
+/// Which ribbon tab is shown and whether its body is collapsed. The tab bar
+/// (with search) stays visible either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Ribbon {
+    tab: RibbonTab,
+    collapsed: bool,
+}
+
+impl Ribbon {
+    /// Clicking the active tab toggles the body; another tab switches to
+    /// it and expands the body.
+    fn click_tab(&mut self, tab: RibbonTab) {
+        if tab == self.tab {
+            self.collapsed = !self.collapsed;
+        } else {
+            self.tab = tab;
+            self.collapsed = false;
+        }
+    }
+
+    fn toggle_collapsed(&mut self) {
+        self.collapsed = !self.collapsed;
+    }
+
+    fn body_visible(&self) -> bool {
+        !self.collapsed
+    }
+}
+
+/// Where the ribbon drew its parts in the last frame, for tests.
+#[cfg(test)]
+#[derive(Debug, Default, Clone)]
+struct RibbonLayout {
+    tabs: Vec<(RibbonTab, Rect)>,
+    collapse: Option<Rect>,
+    search: Option<Rect>,
+    body: Option<Rect>,
+    groups: Vec<(&'static str, Rect)>,
+    items: Vec<(String, Rect)>,
+}
+
+/// Width of the ribbon search field: wide enough for its hint text.
+const SEARCH_WIDTH: f32 = 240.0;
+const SEARCH_HINT: &str = "Search people… (Ctrl/Cmd+F)";
 
 /// Cache key for link candidates: (revision, selected, kind, query).
 type LinkCacheKey = (u64, PersonId, LinkKind, String);
@@ -289,6 +449,10 @@ pub struct LineageApp {
     relationship: Option<RelationshipPanel>,
     /// Frame the highlighted relationship path on the next canvas frame.
     fit_path_requested: bool,
+    /// Active ribbon tab and whether its body is collapsed.
+    ribbon: Ribbon,
+    #[cfg(test)]
+    ribbon_layout: RibbonLayout,
     #[cfg(target_os = "macos")]
     native_menu: Option<crate::menu::NativeMenu>,
 }
@@ -348,6 +512,9 @@ impl LineageApp {
             dismissed_duplicates: BTreeSet::new(),
             relationship: None,
             fit_path_requested: false,
+            ribbon: Ribbon::default(),
+            #[cfg(test)]
+            ribbon_layout: RibbonLayout::default(),
             #[cfg(target_os = "macos")]
             native_menu: None,
         };
@@ -752,7 +919,7 @@ impl LineageApp {
     }
 
     /// Installs the native macOS menu bar; call once from eframe's app
-    /// creator. On failure the in-window toolbar still offers every command.
+    /// creator. On failure the in-window ribbon still offers every command.
     #[cfg(target_os = "macos")]
     pub fn install_native_menu(&mut self, ctx: &egui::Context) {
         match crate::menu::NativeMenu::install(ctx) {
@@ -1707,177 +1874,301 @@ impl LineageApp {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("New")
-                .on_hover_text("New tree (Ctrl/Cmd+N)")
-                .clicked()
-            {
-                self.request(PendingAction::New);
-            }
-            if ui
-                .button("Open…")
-                .on_hover_text("Open a .lineage file (Ctrl/Cmd+O)")
-                .clicked()
-            {
-                self.request(PendingAction::Open);
-            }
-            if ui
-                .button("Save")
-                .on_hover_text("Save (Ctrl/Cmd+S)")
-                .clicked()
-            {
-                self.save();
-            }
-            if ui
-                .button("Save As…")
-                .on_hover_text("Save as (Shift+Ctrl/Cmd+S)")
-                .clicked()
-            {
-                self.save_as();
-            }
-            if ui
-                .button("Import GEDCOM…")
-                .on_hover_text("Replace this tree with a GEDCOM 5.5.1 / 7.0 file")
-                .clicked()
-            {
-                self.request(PendingAction::ImportGedcom);
-            }
-            if ui
-                .button("Export GEDCOM…")
-                .on_hover_text("Save a copy as GEDCOM 5.5.1 (.ged)")
-                .clicked()
-            {
-                self.export_dialog();
-            }
-            ui.menu_button("Export Image / PDF", |ui| {
-                for (format, hint) in [
-                    (ExportFormat::Png, "Raster image of the whole tree"),
-                    (ExportFormat::Svg, "Scalable vector image of the whole tree"),
-                    (
-                        ExportFormat::Pdf,
-                        "Single-page vector PDF of the whole tree",
-                    ),
-                ] {
-                    let label = format!("Export {}…", format.extension().to_ascii_uppercase());
-                    if ui.button(label).on_hover_text(hint).clicked() {
-                        ui.close();
-                        self.image_export_dialog(format);
-                    }
-                }
-            })
-            .response
-            .on_hover_text("Save the whole tree as a PNG, SVG or PDF image");
-            ui.separator();
-            if ui
-                .add_enabled(self.history.can_undo(), egui::Button::new("Undo"))
-                .on_hover_text("Undo (Ctrl/Cmd+Z)")
-                .clicked()
-            {
-                self.undo();
-            }
-            if ui
-                .add_enabled(self.history.can_redo(), egui::Button::new("Redo"))
-                .on_hover_text("Redo (Shift+Ctrl/Cmd+Z or Ctrl/Cmd+Y)")
-                .clicked()
-            {
-                self.redo();
-            }
-            ui.separator();
-            if ui
-                .button("+ Person")
-                .on_hover_text("Add an unconnected person")
-                .clicked()
-            {
-                self.add_unconnected();
-            }
-            if ui
-                .button("Find Duplicates…")
-                .on_hover_text("List people who may have been entered twice")
-                .clicked()
-            {
-                self.request_duplicate_scan();
-            }
-            if ui
-                .button("Find Relationship…")
-                .on_hover_text("Show how two people are related and highlight the path")
-                .clicked()
-            {
-                self.open_relationship_finder();
-            }
-            ui.separator();
-            if ui
-                .button("Fit All")
-                .on_hover_text("Show the whole tree (Ctrl/Cmd+0)")
-                .clicked()
-            {
-                self.fit_requested = true;
-            }
-            ui.label(format!("{:.0}%", self.camera.zoom * 100.0));
-            let other = self.theme.toggled();
-            if ui
-                .button(format!("{} Theme", other.label()))
-                .on_hover_text(format!(
-                    "Switch to the {} theme (Shift+Ctrl/Cmd+L)",
-                    other.label().to_lowercase()
-                ))
-                .clicked()
-            {
-                self.toggle_theme();
-            }
-            ui.menu_button("Settings", |ui| {
-                let mut on = self.auto_format_places;
-                if ui
-                    .checkbox(&mut on, "Auto-format places and dates")
-                    .on_hover_text(
-                        "When you leave a field, tidy a place's spacing and capitalisation \
-                         and write an unambiguous date in standard form (15 Feb 1944, \
-                         Abt 1920)",
-                    )
-                    .changed()
-                {
-                    self.toggle_auto_format_places();
-                }
-            });
-            ui.separator();
-
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .id(search_id())
-                    .hint_text("Search people… (Ctrl/Cmd+F)")
-                    .desired_width(180.0),
+    /// The ribbon: an always-visible tab bar (tabs, search, collapse
+    /// button) above the active tab's groups of commands.
+    fn ribbon(&mut self, ui: &mut egui::Ui) {
+        #[cfg(test)]
+        {
+            self.ribbon_layout = RibbonLayout::default();
+        }
+        let pal = self.palette();
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(8, 3))
+            .show(ui, |ui| self.ribbon_tab_bar(ui, pal));
+        if self.ribbon.body_visible() {
+            let body = egui::Frame::new()
+                .fill(pal.ribbon_body)
+                .inner_margin(egui::Margin {
+                    left: 8,
+                    right: 8,
+                    top: 6,
+                    bottom: 3,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    self.ribbon_body(ui, pal);
+                })
+                .response
+                .rect;
+            ui.painter().hline(
+                body.x_range(),
+                body.bottom(),
+                Stroke::new(1.0, pal.ribbon_divider),
             );
-            if std::mem::take(&mut self.focus_search) {
-                resp.request_focus();
+            #[cfg(test)]
+            {
+                self.ribbon_layout.body = Some(body);
             }
-            if resp.changed() {
-                self.search_index = 0;
-                self.refresh_search();
-                if !self.search_results.is_empty() {
-                    self.goto_result(0);
-                }
-            }
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                let shift = ui.input(|i| i.modifiers.shift);
-                self.goto_result(if shift { -1 } else { 1 });
-                resp.request_focus();
-            }
-            if !self.search.trim().is_empty() {
-                let n = self.search_results.len();
-                if n == 0 {
-                    ui.label("No matches");
+        }
+    }
+
+    fn ribbon_tab_bar(&mut self, ui: &mut egui::Ui, pal: &'static Palette) {
+        ui.horizontal(|ui| {
+            for tab in RibbonTab::ALL {
+                let active = tab == self.ribbon.tab;
+                let text = egui::RichText::new(tab.label());
+                let text = if active {
+                    text.strong().color(pal.text)
                 } else {
-                    ui.label(format!("{} of {n}", self.search_index + 1));
-                    if ui.small_button("◀").clicked() {
-                        self.goto_result(-1);
+                    text.color(pal.ribbon_label)
+                };
+                let hover = if active && self.ribbon.body_visible() {
+                    "Click again to collapse the ribbon"
+                } else if active {
+                    "Click again to expand the ribbon"
+                } else {
+                    "Show this ribbon tab"
+                };
+                let resp = ui
+                    .add(
+                        egui::Button::new(text)
+                            .frame(false)
+                            .min_size(vec2(56.0, 22.0)),
+                    )
+                    .on_hover_text(hover);
+                if active {
+                    let r = resp.rect;
+                    if self.ribbon.body_visible() {
+                        ui.painter().rect_filled(
+                            Rect::from_min_max(r.left_top(), pos2(r.right(), r.bottom() + 3.0)),
+                            CornerRadius {
+                                nw: 4,
+                                ne: 4,
+                                sw: 0,
+                                se: 0,
+                            },
+                            pal.ribbon_body,
+                        );
+                        // Repaint the label on top of the tab fill.
+                        ui.painter().text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            tab.label(),
+                            egui::TextStyle::Button.resolve(ui.style()),
+                            pal.text,
+                        );
                     }
-                    if ui.small_button("▶").clicked() {
-                        self.goto_result(1);
-                    }
+                    ui.painter().hline(
+                        (r.left() + 10.0)..=(r.right() - 10.0),
+                        r.bottom() - 1.0,
+                        Stroke::new(2.0, pal.ribbon_accent),
+                    );
                 }
+                if resp.clicked() {
+                    self.ribbon.click_tab(tab);
+                }
+                #[cfg(test)]
+                self.ribbon_layout.tabs.push((tab, resp.rect));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let resp = ribbon_chevron(ui, pal, self.ribbon.body_visible());
+                if resp.clicked() {
+                    self.ribbon.toggle_collapsed();
+                }
+                #[cfg(test)]
+                {
+                    self.ribbon_layout.collapse = Some(resp.rect);
+                }
+                ui.add_space(4.0);
+                self.search_controls(ui);
+            });
+        });
+    }
+
+    /// The search field and its result navigation, laid out right to left.
+    fn search_controls(&mut self, ui: &mut egui::Ui) {
+        if !self.search.trim().is_empty() {
+            let n = self.search_results.len();
+            if n == 0 {
+                ui.label("No matches");
+            } else {
+                if ui.small_button("▶").on_hover_text("Next match").clicked() {
+                    self.goto_result(1);
+                }
+                if ui
+                    .small_button("◀")
+                    .on_hover_text("Previous match")
+                    .clicked()
+                {
+                    self.goto_result(-1);
+                }
+                ui.label(format!("{} of {n}", self.search_index + 1));
+            }
+        }
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut self.search)
+                .id(search_id())
+                .hint_text(SEARCH_HINT)
+                .desired_width(SEARCH_WIDTH),
+        );
+        #[cfg(test)]
+        {
+            self.ribbon_layout.search = Some(resp.rect);
+        }
+        if std::mem::take(&mut self.focus_search) {
+            resp.request_focus();
+        }
+        if resp.changed() {
+            self.search_index = 0;
+            self.refresh_search();
+            if !self.search_results.is_empty() {
+                self.goto_result(0);
+            }
+            // The match count left of the field was drawn before the edit.
+            ui.ctx().request_repaint();
+        }
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            let shift = ui.input(|i| i.modifiers.shift);
+            self.goto_result(if shift { -1 } else { 1 });
+            resp.request_focus();
+        }
+    }
+
+    fn ribbon_body(&mut self, ui: &mut egui::Ui, pal: &'static Palette) {
+        let mut chosen = None;
+        ui.horizontal(|ui| {
+            for (i, group) in self.ribbon.tab.groups().iter().enumerate() {
+                if i > 0 {
+                    ribbon_divider(ui, pal);
+                }
+                let _group = ui
+                    .vertical(|ui| {
+                        let row = ui
+                            .horizontal(|ui| {
+                                for &item in group.items {
+                                    if let Some(action) = self.ribbon_item(ui, item) {
+                                        chosen = Some(action);
+                                    }
+                                }
+                            })
+                            .response
+                            .rect;
+                        ui.add_space(2.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(row.width(), 0.0),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(group.label)
+                                            .small()
+                                            .color(pal.ribbon_label),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            },
+                        );
+                    })
+                    .response
+                    .rect;
+                #[cfg(test)]
+                self.ribbon_layout.groups.push((group.label, _group));
             }
         });
+        if let Some(action) = chosen {
+            self.ribbon_action(ui.ctx(), action);
+        }
+    }
+
+    /// Draws one ribbon control. Plain buttons return their menu command,
+    /// run after the body is drawn; the rest act directly.
+    fn ribbon_item(&mut self, ui: &mut egui::Ui, item: RibbonItem) -> Option<MenuAction> {
+        let label = ribbon_item_label(item, self.theme, self.camera.zoom);
+        let _resp = match item {
+            RibbonItem::Action(action) => {
+                let enabled = match action {
+                    MenuAction::Undo => self.history.can_undo(),
+                    MenuAction::Redo => self.history.can_redo(),
+                    _ => true,
+                };
+                let resp = ui
+                    .add_enabled(enabled, egui::Button::new(&label))
+                    .on_hover_text(ribbon_action_hint(action, self.theme));
+                #[cfg(test)]
+                self.ribbon_layout.items.push((label, resp.rect));
+                return resp.clicked().then_some(action);
+            }
+            RibbonItem::AddPerson => {
+                let resp = ui.button(&label).on_hover_text("Add an unconnected person");
+                if resp.clicked() {
+                    self.add_unconnected();
+                }
+                resp
+            }
+            RibbonItem::ZoomLevel => {
+                let resp = ui
+                    .add(egui::Button::new(&label).min_size(vec2(48.0, 0.0)))
+                    .on_hover_text("Current zoom; click for 100%");
+                if resp.clicked() {
+                    self.request_zoom(1.0 / self.camera.zoom.max(f32::EPSILON));
+                }
+                resp
+            }
+            RibbonItem::ExportImage => ui
+                .menu_button(&label, |ui| {
+                    for (format, hint) in [
+                        (ExportFormat::Png, "Raster image of the whole tree"),
+                        (ExportFormat::Svg, "Scalable vector image of the whole tree"),
+                        (
+                            ExportFormat::Pdf,
+                            "Single-page vector PDF of the whole tree",
+                        ),
+                    ] {
+                        let label = format!("Export {}…", format.extension().to_ascii_uppercase());
+                        if ui.button(label).on_hover_text(hint).clicked() {
+                            ui.close();
+                            self.image_export_dialog(format);
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Save the whole tree as a PNG, SVG or PDF image"),
+            RibbonItem::Settings => ui
+                .menu_button(&label, |ui| {
+                    let mut on = self.auto_format_places;
+                    if ui
+                        .checkbox(&mut on, "Auto-format places and dates")
+                        .on_hover_text(
+                            "When you leave a field, tidy a place's spacing and \
+                             capitalisation and write an unambiguous date in standard \
+                             form (15 Feb 1944, Abt 1920)",
+                        )
+                        .changed()
+                    {
+                        self.toggle_auto_format_places();
+                    }
+                })
+                .response
+                .on_hover_text("App preferences"),
+        };
+        #[cfg(test)]
+        self.ribbon_layout.items.push((label, _resp.rect));
+        None
+    }
+
+    /// Runs a ribbon button's command like the old toolbar did: Undo/Redo
+    /// act on the tree's history directly (a click takes focus from any
+    /// text field), everything else goes through the menu dispatcher.
+    /// Ignored while a modal dialog is open, like the menu and shortcuts.
+    fn ribbon_action(&mut self, ctx: &egui::Context, action: MenuAction) {
+        if self.modal_open() {
+            return;
+        }
+        match action {
+            MenuAction::Undo => self.undo(),
+            MenuAction::Redo => self.redo(),
+            other => self.dispatch(ctx, other),
+        }
     }
 
     /// Applies a "Name parts" button as its own undo step.
@@ -3222,11 +3513,14 @@ impl LineageApp {
         self.handle_close(&ctx);
         self.text_focus = None;
 
-        egui::Panel::top("toolbar").show(ui, |ui| {
-            ui.add_space(4.0);
-            self.toolbar(ui);
-            ui.add_space(2.0);
-        });
+        let pal = self.palette();
+        egui::Panel::top("ribbon")
+            .frame(egui::Frame::new().fill(pal.ribbon_bar))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                self.ribbon(ui);
+            });
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(&self.status);
@@ -3269,6 +3563,110 @@ impl LineageApp {
         self.dialogs(&ctx);
         self.update_title(&ctx);
         self.sync_menu(&ctx);
+    }
+}
+
+/// A subtle vertical line between two ribbon groups.
+fn ribbon_divider(ui: &mut egui::Ui, pal: &Palette) {
+    let height = ui
+        .available_height()
+        .max(ui.spacing().interact_size.y * 2.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(9.0, height), Sense::hover());
+    ui.painter().vline(
+        rect.center().x,
+        (rect.top() + 2.0)..=(rect.bottom() - 2.0),
+        Stroke::new(1.0, pal.ribbon_divider),
+    );
+}
+
+/// The collapse / expand button: a painted chevron pointing up while the
+/// body is shown and down while it is collapsed.
+fn ribbon_chevron(ui: &mut egui::Ui, pal: &Palette, expanded: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 22.0), Sense::click());
+    let hint = if expanded {
+        "Collapse the ribbon"
+    } else {
+        "Expand the ribbon"
+    };
+    let resp = resp.on_hover_text(hint);
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&resp);
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(4), visuals.weak_bg_fill);
+        }
+        let c = rect.center();
+        let (dx, dy) = (4.5, if expanded { -2.25 } else { 2.25 });
+        let points = vec![
+            pos2(c.x - dx, c.y - dy),
+            pos2(c.x, c.y + dy),
+            pos2(c.x + dx, c.y - dy),
+        ];
+        ui.painter().add(egui::Shape::line(
+            points,
+            Stroke::new(
+                1.5,
+                if resp.hovered() {
+                    pal.text
+                } else {
+                    pal.ribbon_label
+                },
+            ),
+        ));
+    }
+    resp
+}
+
+/// Text of a ribbon control.
+fn ribbon_item_label(item: RibbonItem, theme: Theme, zoom: f32) -> String {
+    match item {
+        RibbonItem::Action(action) => match action {
+            MenuAction::New => "New".into(),
+            MenuAction::Open => "Open…".into(),
+            MenuAction::Save => "Save".into(),
+            MenuAction::SaveAs => "Save As…".into(),
+            MenuAction::Undo => "Undo".into(),
+            MenuAction::Redo => "Redo".into(),
+            MenuAction::FitAll => "Fit All".into(),
+            MenuAction::ZoomOut => "−".into(),
+            MenuAction::ZoomIn => "+".into(),
+            MenuAction::FindRelationship => "Find Relationship…".into(),
+            MenuAction::FindDuplicates => "Find Duplicates…".into(),
+            MenuAction::ImportGedcom => "Import GEDCOM…".into(),
+            MenuAction::ExportGedcom => "Export GEDCOM…".into(),
+            MenuAction::ToggleTheme => format!("{} Theme", theme.toggled().label()),
+            other => format!("{other:?}"),
+        },
+        RibbonItem::AddPerson => "+ Person".into(),
+        RibbonItem::ZoomLevel => format!("{:.0}%", zoom * 100.0),
+        RibbonItem::ExportImage => "Export Image / PDF…".into(),
+        RibbonItem::Settings => "Settings…".into(),
+    }
+}
+
+/// Tooltip of a ribbon button, naming its shortcut.
+fn ribbon_action_hint(action: MenuAction, theme: Theme) -> String {
+    match action {
+        MenuAction::New => "New tree (Ctrl/Cmd+N)".into(),
+        MenuAction::Open => "Open a .lineage file (Ctrl/Cmd+O)".into(),
+        MenuAction::Save => "Save (Ctrl/Cmd+S)".into(),
+        MenuAction::SaveAs => "Save as (Shift+Ctrl/Cmd+S)".into(),
+        MenuAction::Undo => "Undo (Ctrl/Cmd+Z)".into(),
+        MenuAction::Redo => "Redo (Shift+Ctrl/Cmd+Z or Ctrl/Cmd+Y)".into(),
+        MenuAction::FitAll => "Show the whole tree (Ctrl/Cmd+0)".into(),
+        MenuAction::ZoomOut => "Zoom out".into(),
+        MenuAction::ZoomIn => "Zoom in".into(),
+        MenuAction::FindRelationship => {
+            "Show how two people are related and highlight the path".into()
+        }
+        MenuAction::FindDuplicates => "List people who may have been entered twice".into(),
+        MenuAction::ImportGedcom => "Replace this tree with a GEDCOM 5.5.1 / 7.0 file".into(),
+        MenuAction::ExportGedcom => "Save a copy as GEDCOM 5.5.1 (.ged)".into(),
+        MenuAction::ToggleTheme => format!(
+            "Switch to the {} theme (Shift+Ctrl/Cmd+L)",
+            theme.toggled().label().to_lowercase()
+        ),
+        _ => String::new(),
     }
 }
 
@@ -6798,5 +7196,473 @@ mod tests {
             display_file(Path::new("/a/b/family.lineage")),
             "family.lineage"
         );
+    }
+
+    // ----- ribbon ----------------------------------------------------------
+
+    /// Presses and releases the primary button at `at`, one frame each.
+    fn click_at(app: &mut LineageApp, ctx: &egui::Context, at: Pos2) {
+        run_frame(app, ctx, vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            run_frame(
+                app,
+                ctx,
+                vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        run_frame(app, ctx, vec![egui::Event::PointerGone]);
+    }
+
+    fn tab_rect(app: &LineageApp, tab: RibbonTab) -> Rect {
+        app.ribbon_layout
+            .tabs
+            .iter()
+            .find(|(t, _)| *t == tab)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("{tab:?} tab drawn"))
+    }
+
+    fn click_tab(app: &mut LineageApp, ctx: &egui::Context, tab: RibbonTab) {
+        let at = tab_rect(app, tab).center();
+        click_at(app, ctx, at);
+    }
+
+    fn click_collapse(app: &mut LineageApp, ctx: &egui::Context) {
+        let at = app
+            .ribbon_layout
+            .collapse
+            .expect("collapse button")
+            .center();
+        click_at(app, ctx, at);
+    }
+
+    fn item_rect(app: &LineageApp, label: &str) -> Option<Rect> {
+        app.ribbon_layout
+            .items
+            .iter()
+            .find(|(l, _)| l == label)
+            .map(|(_, r)| *r)
+    }
+
+    fn group_labels(app: &LineageApp) -> Vec<&'static str> {
+        app.ribbon_layout.groups.iter().map(|(l, _)| *l).collect()
+    }
+
+    fn item_labels(app: &LineageApp) -> Vec<String> {
+        app.ribbon_layout
+            .items
+            .iter()
+            .map(|(l, _)| l.clone())
+            .collect()
+    }
+
+    #[test]
+    fn ribbon_state_switches_tabs_and_toggles_collapse() {
+        let mut r = Ribbon::default();
+        assert_eq!(r.tab, RibbonTab::Home, "Home is the default tab");
+        assert!(r.body_visible(), "starts expanded");
+        r.click_tab(RibbonTab::Data);
+        assert_eq!((r.tab, r.body_visible()), (RibbonTab::Data, true));
+        r.click_tab(RibbonTab::Data);
+        assert_eq!((r.tab, r.body_visible()), (RibbonTab::Data, false));
+        r.click_tab(RibbonTab::Data);
+        assert!(r.body_visible(), "active tab again expands");
+        r.toggle_collapsed();
+        assert!(!r.body_visible());
+        r.click_tab(RibbonTab::View);
+        assert_eq!(
+            (r.tab, r.body_visible()),
+            (RibbonTab::View, true),
+            "another tab expands a collapsed ribbon"
+        );
+        r.toggle_collapsed();
+        r.toggle_collapsed();
+        assert!(r.body_visible());
+    }
+
+    /// Expected ribbon groups of one tab: (group label, button labels).
+    type TabSpec = (
+        RibbonTab,
+        &'static [(&'static str, &'static [&'static str])],
+    );
+
+    #[test]
+    fn ribbon_tabs_hold_the_specified_groups() {
+        let spec: [TabSpec; 4] = [
+            (
+                RibbonTab::Home,
+                &[
+                    ("File", &["New", "Open…", "Save", "Save As…"]),
+                    ("Edit", &["Undo", "Redo", "+ Person"]),
+                    ("Navigate", &["Fit All", "−", "100%", "+"]),
+                ],
+            ),
+            (
+                RibbonTab::Explore,
+                &[("Analyze", &["Find Relationship…", "Find Duplicates…"])],
+            ),
+            (
+                RibbonTab::Data,
+                &[
+                    ("GEDCOM", &["Import GEDCOM…", "Export GEDCOM…"]),
+                    ("Export", &["Export Image / PDF…"]),
+                ],
+            ),
+            (
+                RibbonTab::View,
+                &[
+                    ("Appearance", &["Dark Theme"]),
+                    ("Preferences", &["Settings…"]),
+                ],
+            ),
+        ];
+        assert_eq!(
+            RibbonTab::ALL.map(RibbonTab::label),
+            ["Home", "Explore", "Data", "View"]
+        );
+        for (tab, groups) in spec {
+            let got: Vec<(&str, Vec<String>)> = tab
+                .groups()
+                .iter()
+                .map(|g| {
+                    let items = g
+                        .items
+                        .iter()
+                        .map(|&i| ribbon_item_label(i, Theme::Light, 1.0))
+                        .collect();
+                    (g.label, items)
+                })
+                .collect();
+            let want: Vec<(&str, Vec<String>)> = groups
+                .iter()
+                .map(|(l, items)| (*l, items.iter().map(|s| s.to_string()).collect()))
+                .collect();
+            assert_eq!(got, want, "{tab:?}");
+        }
+        // Every plain button names a tooltip.
+        for tab in RibbonTab::ALL {
+            for g in tab.groups() {
+                for &item in g.items {
+                    if let RibbonItem::Action(a) = item {
+                        assert!(!ribbon_action_hint(a, Theme::Light).is_empty(), "{a:?}");
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            ribbon_item_label(
+                RibbonItem::Action(MenuAction::ToggleTheme),
+                Theme::Dark,
+                1.0
+            ),
+            "Light Theme"
+        );
+        assert_eq!(
+            ribbon_item_label(RibbonItem::ZoomLevel, Theme::Light, 1.5),
+            "150%"
+        );
+    }
+
+    #[test]
+    fn clicking_tabs_switches_the_ribbon_body() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(group_labels(&app), ["File", "Edit", "Navigate"]);
+        assert!(app.ribbon_layout.body.is_some());
+
+        click_tab(&mut app, &ctx, RibbonTab::Explore);
+        assert_eq!(app.ribbon.tab, RibbonTab::Explore);
+        assert_eq!(group_labels(&app), ["Analyze"]);
+        assert_eq!(
+            item_labels(&app),
+            ["Find Relationship…", "Find Duplicates…"]
+        );
+
+        click_tab(&mut app, &ctx, RibbonTab::Data);
+        assert_eq!(group_labels(&app), ["GEDCOM", "Export"]);
+
+        click_tab(&mut app, &ctx, RibbonTab::View);
+        assert_eq!(group_labels(&app), ["Appearance", "Preferences"]);
+        assert_eq!(item_labels(&app), ["Dark Theme", "Settings…"]);
+
+        click_tab(&mut app, &ctx, RibbonTab::Home);
+        assert_eq!(group_labels(&app), ["File", "Edit", "Navigate"]);
+        assert!(app.ribbon.body_visible());
+    }
+
+    #[test]
+    fn ribbon_groups_sit_side_by_side_with_labels_below_buttons() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        let groups = app.ribbon_layout.groups.clone();
+        for pair in groups.windows(2) {
+            assert!(
+                pair[0].1.right() < pair[1].1.left(),
+                "{} left of {}",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+        let body = app.ribbon_layout.body.unwrap();
+        let bar = tab_rect(&app, RibbonTab::Home);
+        assert!(bar.bottom() <= body.top() + 4.0, "tab bar above the body");
+        for (_, r) in &app.ribbon_layout.items {
+            assert!(body.contains_rect(*r), "buttons inside the body");
+        }
+        // The ribbon is one row of groups, far shorter than the old
+        // wrapping toolbar could grow.
+        assert!(body.height() < 80.0, "body is compact: {}", body.height());
+    }
+
+    #[test]
+    fn active_tab_and_collapse_button_toggle_the_body() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        let expanded_canvas_top = app.ribbon_layout.body.unwrap().bottom();
+
+        click_tab(&mut app, &ctx, RibbonTab::Home);
+        assert!(!app.ribbon.body_visible(), "active tab collapses");
+        assert!(app.ribbon_layout.body.is_none());
+        assert!(app.ribbon_layout.groups.is_empty());
+        assert_eq!(app.ribbon.tab, RibbonTab::Home, "tab kept");
+
+        click_tab(&mut app, &ctx, RibbonTab::Home);
+        assert!(app.ribbon.body_visible(), "active tab expands");
+
+        click_collapse(&mut app, &ctx);
+        assert!(!app.ribbon.body_visible(), "collapse button collapses");
+        assert!(app.ribbon_layout.body.is_none());
+        let bar_bottom = tab_rect(&app, RibbonTab::Home).bottom();
+        assert!(
+            bar_bottom < expanded_canvas_top,
+            "collapsed ribbon is shorter"
+        );
+
+        click_collapse(&mut app, &ctx);
+        assert!(app.ribbon.body_visible(), "expand button expands");
+        assert_eq!(group_labels(&app), ["File", "Edit", "Navigate"]);
+
+        click_collapse(&mut app, &ctx);
+        click_tab(&mut app, &ctx, RibbonTab::Explore);
+        assert!(app.ribbon.body_visible(), "another tab expands");
+        assert_eq!(group_labels(&app), ["Analyze"]);
+    }
+
+    #[test]
+    fn search_stays_visible_and_usable_while_collapsed() {
+        let mut d = TreeDocument::new();
+        d.add_person(PersonData::named("Ada Lovelace")).unwrap();
+        d.add_person(PersonData::named("Charles Babbage")).unwrap();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        let expanded = app.ribbon_layout.search.expect("search drawn");
+
+        app.ribbon.collapsed = true;
+        run_frame(&mut app, &ctx, vec![]);
+        let collapsed = app.ribbon_layout.search.expect("search drawn collapsed");
+        assert!(app.ribbon_layout.collapse.is_some(), "expand button drawn");
+        assert_eq!(collapsed, expanded, "search keeps its place in the tab bar");
+        let screen = ctx.content_rect();
+        assert!(screen.contains_rect(collapsed), "search on screen");
+        let last_tab = tab_rect(&app, RibbonTab::View);
+        assert!(collapsed.left() > last_tab.right(), "right of the tabs");
+
+        press(&mut app, &ctx, Key::F, Modifiers::COMMAND);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(
+            ctx.memory(|m| m.has_focus(search_id())),
+            "Cmd+F focuses search"
+        );
+        run_frame(&mut app, &ctx, vec![egui::Event::Text("babb".into())]);
+        assert_eq!(app.search, "babb");
+        assert_eq!(app.search_results.len(), 1);
+        assert_eq!(app.selected, Some(app.search_results[0]));
+        assert!(!app.ribbon.body_visible(), "searching leaves it collapsed");
+    }
+
+    #[test]
+    fn search_field_is_wide_enough_for_its_hint() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        let field = app.ribbon_layout.search.unwrap();
+        let style = ctx.global_style();
+        let font = egui::TextStyle::Body.resolve(&style);
+        let hint = ctx.fonts_mut(|f| {
+            f.layout_no_wrap(SEARCH_HINT.into(), font, Color32::GRAY)
+                .size()
+                .x
+        });
+        let margins = style.spacing.button_padding.x * 2.0 + 8.0;
+        assert!(
+            field.width() >= hint + margins,
+            "field {} fits hint {hint}",
+            field.width()
+        );
+    }
+
+    #[test]
+    fn ribbon_text_renders_with_the_bundled_fonts() {
+        // Tab, group and button labels must not depend on platform font
+        // fallback (the collapse chevron is painted, not a glyph).
+        let ctx = egui::Context::default();
+        run_frame(&mut LineageApp::new(None), &ctx, vec![]);
+        let font = FontId::proportional(14.0);
+        let mut texts: Vec<String> = vec![SEARCH_HINT.into()];
+        for tab in RibbonTab::ALL {
+            texts.push(tab.label().into());
+            for g in tab.groups() {
+                texts.push(g.label.into());
+                for &item in g.items {
+                    for theme in [Theme::Light, Theme::Dark] {
+                        texts.push(ribbon_item_label(item, theme, 1.0));
+                    }
+                }
+            }
+        }
+        for text in texts {
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, &text)), "{text}");
+        }
+    }
+
+    #[test]
+    fn ribbon_buttons_run_their_commands() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(item_rect(&app, "Undo").is_some());
+
+        let add = item_rect(&app, "+ Person").unwrap().center();
+        click_at(&mut app, &ctx, add);
+        assert_eq!(app.doc.len(), 1, "+ Person adds someone");
+        let undo = item_rect(&app, "Undo").unwrap().center();
+        click_at(&mut app, &ctx, undo);
+        assert_eq!(app.doc.len(), 0, "Undo undoes it");
+        let redo = item_rect(&app, "Redo").unwrap().center();
+        click_at(&mut app, &ctx, redo);
+        assert_eq!(app.doc.len(), 1, "Redo redoes it");
+
+        app.camera.zoom = 2.0;
+        run_frame(&mut app, &ctx, vec![]);
+        let reset = item_rect(&app, "200%").expect("zoom shown").center();
+        click_at(&mut app, &ctx, reset);
+        assert!((app.camera.zoom - 1.0).abs() < 1e-3, "100% resets zoom");
+        let zoom_in = item_rect(&app, "+").unwrap().center();
+        click_at(&mut app, &ctx, zoom_in);
+        assert!((app.camera.zoom - KEY_ZOOM_STEP).abs() < 1e-3, "+ zooms in");
+
+        click_tab(&mut app, &ctx, RibbonTab::Explore);
+        let find = item_rect(&app, "Find Relationship…").unwrap().center();
+        click_at(&mut app, &ctx, find);
+        assert!(app.relationship.is_some(), "opens the relationship finder");
+        app.close_relationship_finder();
+
+        click_tab(&mut app, &ctx, RibbonTab::View);
+        let theme = item_rect(&app, "Dark Theme").unwrap().center();
+        click_at(&mut app, &ctx, theme);
+        assert_eq!(app.theme, Theme::Dark);
+        assert!(item_rect(&app, "Light Theme").is_some(), "label follows");
+    }
+
+    #[test]
+    fn ribbon_commands_pause_while_a_modal_is_open() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        app.add_unconnected();
+        run_frame(&mut app, &ctx, vec![]);
+        app.show_about = true;
+        assert!(app.modal_open());
+        for action in [
+            MenuAction::Undo,
+            MenuAction::ToggleTheme,
+            MenuAction::FindDuplicates,
+        ] {
+            app.ribbon_action(&ctx, action);
+        }
+        assert_eq!(app.doc.len(), 1, "undo paused");
+        assert_eq!(app.theme, Theme::Light, "theme paused");
+        assert!(app.duplicates.is_none(), "scan paused");
+        app.show_about = false;
+        app.ribbon_action(&ctx, MenuAction::Undo);
+        assert_eq!(app.doc.len(), 0);
+    }
+
+    #[test]
+    fn ribbon_is_readable_in_light_and_dark_themes() {
+        use crate::theme::contrast;
+        for theme in [Theme::Light, Theme::Dark] {
+            let p = theme.palette();
+            let name = theme.label();
+            for (bg, where_) in [(p.ribbon_body, "body"), (p.ribbon_bar, "tab bar")] {
+                assert!(
+                    contrast(p.text, bg) >= 7.0,
+                    "{name}: active tab on {where_}"
+                );
+                assert!(
+                    contrast(p.ribbon_label, bg) >= 4.5,
+                    "{name}: group labels / inactive tabs on {where_}"
+                );
+                assert!(
+                    contrast(p.ribbon_accent, bg) >= 3.0,
+                    "{name}: accent on {where_}"
+                );
+                assert!(
+                    contrast(p.ribbon_divider, bg) >= 1.2,
+                    "{name}: dividers visible on {where_}"
+                );
+                assert!(
+                    contrast(p.ribbon_divider, bg) < 3.0,
+                    "{name}: dividers stay subtle on {where_}"
+                );
+            }
+            assert_ne!(p.ribbon_bar, p.ribbon_body, "{name}: body stands out");
+
+            // egui's own button text, in this theme, on the ribbon body.
+            let mut app = LineageApp::new(None);
+            app.set_theme(theme);
+            let ctx = egui::Context::default();
+            run_frame(&mut app, &ctx, vec![]);
+            run_frame(&mut app, &ctx, vec![]);
+            let visuals = ctx.global_style().visuals.clone();
+            assert_eq!(
+                visuals.dark_mode,
+                theme == Theme::Dark,
+                "{name}: egui theme"
+            );
+            let w = &visuals.widgets;
+            for (fill, what) in [
+                (w.inactive.weak_bg_fill, "button"),
+                (w.hovered.weak_bg_fill, "hovered button"),
+            ] {
+                let text = if what == "button" {
+                    w.inactive.text_color()
+                } else {
+                    w.hovered.text_color()
+                };
+                assert!(contrast(text, fill) >= 4.5, "{name}: {what} text");
+            }
+            assert!(
+                contrast(w.inactive.text_color(), p.ribbon_body) >= 4.5,
+                "{name}: button text on ribbon body"
+            );
+            assert!(
+                contrast(w.noninteractive.text_color(), p.ribbon_bar) >= 4.5,
+                "{name}: search match count on tab bar"
+            );
+            assert!(app.ribbon_layout.body.is_some(), "{name}: ribbon drawn");
+        }
     }
 }

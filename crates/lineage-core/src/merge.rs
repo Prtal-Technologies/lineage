@@ -497,6 +497,9 @@ fn build(doc: &TreeDocument, plan: &MergePlan) -> Result<(TreeDocument, MergePre
     {
         let kept = out.people.get_mut(&keep).expect("checked above");
         kept.data = merged.clone();
+        if kept.portrait.is_none() {
+            kept.portrait = absorbed.portrait;
+        }
         for (key, value) in absorbed.extensions {
             kept.extensions.entry(key).or_insert(value);
         }

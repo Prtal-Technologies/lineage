@@ -252,6 +252,9 @@ pub struct Person {
     pub id: PersonId,
     #[serde(flatten)]
     pub data: PersonData,
+    /// Relative path to a local portrait in the tree’s sidecar directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait: Option<String>,
     /// Unknown fields of this person's record, preserved on save. Must
     /// come after `data` so it only receives keys no known field claims.
     #[serde(flatten)]
@@ -264,6 +267,7 @@ impl Person {
         Person {
             id,
             data,
+            portrait: None,
             extensions: Extensions::new(),
         }
     }
@@ -707,6 +711,29 @@ impl TreeDocument {
     /// Mutable access to a person's editable fields.
     pub fn person_data_mut(&mut self, id: PersonId) -> Option<&mut PersonData> {
         self.people.get_mut(&id).map(|p| &mut p.data)
+    }
+
+    /// Changes the portrait reference without changing any other person facts.
+    pub fn set_portrait(
+        &mut self,
+        id: PersonId,
+        portrait: Option<String>,
+    ) -> Result<(), TreeError> {
+        self.people
+            .get_mut(&id)
+            .ok_or(TreeError::UnknownPerson(id))?
+            .portrait = portrait;
+        Ok(())
+    }
+
+    pub(crate) fn remap_portraits(&mut self, paths: &BTreeMap<String, String>) {
+        if !paths.is_empty() {
+            for person in self.people.values_mut() {
+                if let Some(path) = person.portrait.as_ref().and_then(|p| paths.get(p)) {
+                    person.portrait = Some(path.clone());
+                }
+            }
+        }
     }
 
     /// Replaces a person's editable fields.

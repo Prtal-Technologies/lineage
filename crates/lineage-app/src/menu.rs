@@ -31,6 +31,7 @@ pub enum MenuAction {
     ZoomIn,
     ZoomOut,
     ToggleMinimap,
+    TogglePortraits,
     ToggleTheme,
     ToggleAutoFormatPlaces,
     /// Open the Modules… dialog of optional features.
@@ -49,7 +50,7 @@ pub enum MenuAction {
 // the toolbar calls the same actions directly.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl MenuAction {
-    pub const ALL: [MenuAction; 28] = [
+    pub const ALL: [MenuAction; 29] = [
         MenuAction::About,
         MenuAction::Quit,
         MenuAction::New,
@@ -71,6 +72,7 @@ impl MenuAction {
         MenuAction::ZoomIn,
         MenuAction::ZoomOut,
         MenuAction::ToggleMinimap,
+        MenuAction::TogglePortraits,
         MenuAction::ToggleTheme,
         MenuAction::ToggleAutoFormatPlaces,
         MenuAction::Modules,
@@ -104,6 +106,7 @@ impl MenuAction {
             MenuAction::ZoomIn => "view.zoom_in",
             MenuAction::ZoomOut => "view.zoom_out",
             MenuAction::ToggleMinimap => "view.toggle_minimap",
+            MenuAction::TogglePortraits => "view.toggle_portraits",
             MenuAction::ToggleTheme => "view.toggle_theme",
             MenuAction::ToggleAutoFormatPlaces => "view.auto_format_places",
             MenuAction::Modules => "view.modules",
@@ -142,6 +145,7 @@ impl MenuAction {
             MenuAction::ZoomIn => "Zoom In",
             MenuAction::ZoomOut => "Zoom Out",
             MenuAction::ToggleMinimap => "Show Minimap",
+            MenuAction::TogglePortraits => "Show Portraits on Cards",
             MenuAction::ToggleTheme => "Toggle Light/Dark Theme",
             MenuAction::ToggleAutoFormatPlaces => "Auto-format Places and Dates",
             MenuAction::Modules => "Modules…",
@@ -215,6 +219,7 @@ impl MenuAction {
                     Some(A::ZoomIn),
                     Some(A::ZoomOut),
                     Some(A::ToggleMinimap),
+                    Some(A::TogglePortraits),
                     Some(A::Timeline),
                     None,
                     Some(A::ToggleTheme),
@@ -251,6 +256,7 @@ mod native {
         enabled: Option<(bool, bool)>,
         auto_format: CheckMenuItem,
         minimap: CheckMenuItem,
+        portraits: CheckMenuItem,
         rx: mpsc::Receiver<MenuAction>,
     }
 
@@ -263,6 +269,7 @@ mod native {
             let mut redo = None;
             let mut auto_format = None;
             let mut minimap = None;
+            let mut portraits = None;
             for (title, entries) in MenuAction::layout() {
                 let sub = Submenu::new(title, true);
                 for entry in entries {
@@ -275,7 +282,9 @@ mod native {
                                 .map_err(muda::Error::AcceleratorParseError)?;
                             if matches!(
                                 action,
-                                MenuAction::ToggleAutoFormatPlaces | MenuAction::ToggleMinimap
+                                MenuAction::ToggleAutoFormatPlaces
+                                    | MenuAction::ToggleMinimap
+                                    | MenuAction::TogglePortraits
                             ) {
                                 let item = CheckMenuItem::with_id(
                                     action.id(),
@@ -285,10 +294,10 @@ mod native {
                                     accel,
                                 );
                                 sub.append(&item)?;
-                                if *action == MenuAction::ToggleMinimap {
-                                    minimap = Some(item);
-                                } else {
-                                    auto_format = Some(item);
+                                match action {
+                                    MenuAction::ToggleMinimap => minimap = Some(item),
+                                    MenuAction::TogglePortraits => portraits = Some(item),
+                                    _ => auto_format = Some(item),
                                 }
                                 continue;
                             }
@@ -343,6 +352,7 @@ mod native {
                 enabled: None,
                 auto_format: auto_format.expect("View menu has Auto-format Places and Dates"),
                 minimap: minimap.expect("View menu has Show Minimap"),
+                portraits: portraits.expect("View menu has Show Portraits on Cards"),
                 rx,
             })
         }
@@ -365,6 +375,12 @@ mod native {
         pub fn set_minimap(&mut self, on: bool) {
             if self.minimap.is_checked() != on {
                 self.minimap.set_checked(on);
+            }
+        }
+
+        pub fn set_portraits(&mut self, on: bool) {
+            if self.portraits.is_checked() != on {
+                self.portraits.set_checked(on);
             }
         }
 
@@ -494,6 +510,7 @@ mod tests {
                 Some(MenuAction::ZoomIn),
                 Some(MenuAction::ZoomOut),
                 Some(MenuAction::ToggleMinimap),
+                Some(MenuAction::TogglePortraits),
                 Some(MenuAction::Timeline),
                 None,
                 Some(MenuAction::ToggleTheme),

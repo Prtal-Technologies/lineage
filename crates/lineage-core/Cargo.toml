@@ -10,6 +10,8 @@ rust-version.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+uuid = { version = "1", features = ["v4"] }
 thiserror.workspace = true
 # Pure-Rust tree export (SVG/PNG/PDF); no C/C++ toolchain needed.
 resvg.workspace = true

@@ -25,6 +25,7 @@ pub mod gazetteer_packs;
 pub mod gedcom;
 pub mod history;
 pub mod layout;
+pub mod merge;
 pub mod model;
 pub mod modules;
 pub mod names;
@@ -58,6 +59,10 @@ pub use gedcom::{
 };
 pub use history::{resolve_selection, History, Restored, DEFAULT_HISTORY_CAPACITY};
 pub use layout::{Junction, LayoutConfig, NodeLayout, Rect, TreeLayout, TreeLayoutEngine};
+pub use merge::{
+    combine_notes, MarriageReconciliation, MergeChoices, MergeConflict, MergeError, MergeField,
+    MergeFieldChoice, MergePlan, MergePreview, NotesChoice,
+};
 pub use model::{
     house_color_index, normalize_house, Extensions, MarriageData, Person, PersonData, PersonId,
     Sex, TreeDocument, TreeError, HOUSE_PALETTE_LEN, MAX_PARENTS,

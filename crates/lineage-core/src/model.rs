@@ -334,15 +334,15 @@ pub enum TreeError {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TreeDocument {
     next_id: u64,
-    people: BTreeMap<PersonId, Person>,
+    pub(crate) people: BTreeMap<PersonId, Person>,
     /// (parent, child)
-    parent_child: BTreeSet<(PersonId, PersonId)>,
+    pub(crate) parent_child: BTreeSet<(PersonId, PersonId)>,
     /// Keys normalised so that `.0 < .1`; values hold marriage details.
     /// Keeping the details in the partner map means removing a partnership
     /// (unlinking or deleting a person) removes its details too.
-    partners: BTreeMap<(PersonId, PersonId), MarriageData>,
+    pub(crate) partners: BTreeMap<(PersonId, PersonId), MarriageData>,
     /// Unknown fields read from the file, preserved on save.
-    extensions: DocumentExtensions,
+    pub(crate) extensions: DocumentExtensions,
 }
 
 /// Unknown fields kept for the document itself and for its links. Link
@@ -368,7 +368,7 @@ pub(crate) struct PartnerLinkExtensions {
     pub(crate) fields: Extensions,
 }
 
-fn partner_key(a: PersonId, b: PersonId) -> (PersonId, PersonId) {
+pub(crate) fn partner_key(a: PersonId, b: PersonId) -> (PersonId, PersonId) {
     if a <= b {
         (a, b)
     } else {

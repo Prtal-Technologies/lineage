@@ -14,7 +14,8 @@ use lineage_core::{
     card, find_relationships, modules::dynasty, normalize_date, normalize_place, prune_collapsed,
     scan_duplicates_with, suggest_dates, suggest_places_with, BranchFocus, CardFeatures, CardText,
     Confidence, DuplicateCandidate, DuplicateScan, ExportFormat, ExportOptions, GazetteerCache,
-    GazetteerLoad, GedcomImportResult, History, MarriageData, ModuleRegistry, ModuleSet, NamePart,
+    GazetteerLoad, GedcomImportResult, History, MarriageData, MergeError, MergeField,
+    MergeFieldChoice, MergePlan, MergePreview, ModuleRegistry, ModuleSet, NamePart, NotesChoice,
     PackIssue, PackManager, PackStatus, PackStore, PersonData, PersonId, PlaceIndex, PlaceSource,
     PlaceSuggestion, RelationshipPath, RelationshipSummary, Restored, ScanOptions, TreeDocument,
     TreeError, TreeLayout, TreeLayoutEngine, TreeView, DEFAULT_CANDIDATE_LIMIT, FILE_EXTENSION,
@@ -761,6 +762,8 @@ pub struct LineageApp {
     /// document is replaced (New, Open, Import) and on undo / redo, which
     /// may hand a person's id to someone else.
     dismissed_duplicates: BTreeSet<(PersonId, PersonId)>,
+    /// The open "Merge People" dialog, if any.
+    merge: Option<MergeDialog>,
     /// The open "Find Relationship" window, if any. Its active path is
     /// highlighted on the canvas while it is open.
     relationship: Option<RelationshipPanel>,
@@ -893,6 +896,7 @@ impl LineageApp {
             #[cfg(test)]
             fail_duplicate_spawn: false,
             dismissed_duplicates: BTreeSet::new(),
+            merge: None,
             relationship: None,
             fit_path_requested: false,
             ribbon: Ribbon::default(),
@@ -974,6 +978,7 @@ impl LineageApp {
         self.pan_target = None;
         self.reset_duplicates();
         self.reset_relationship();
+        self.merge = None;
         self.refresh_search();
     }
 
@@ -2183,6 +2188,8 @@ impl LineageApp {
             self.confirm_delete = None;
         }
         self.add_choice = None;
+        // The restored tree may hand the dialog's ids to other people.
+        self.merge = None;
         self.status = what.into();
         self.mark_structure_changed();
         // The restored tree may reuse ids of people dismissed or listed.
@@ -2374,6 +2381,109 @@ impl LineageApp {
                 self.selected = None;
             }
             self.mark_structure_changed();
+        }
+    }
+
+    // ----- person merging -------------------------------------------------
+
+    /// Opens the "Merge People" dialog keeping `keep` and absorbing
+    /// `absorb`, with suggested field choices.
+    fn open_merge(&mut self, keep: PersonId, absorb: PersonId) {
+        self.end_text_edit_on_blur();
+        match MergePlan::new(&self.doc, keep, absorb) {
+            Ok(plan) => {
+                self.merge = Some(MergeDialog {
+                    plan,
+                    preview: None,
+                })
+            }
+            Err(e) => self.status = format!("Cannot merge: {e}"),
+        }
+    }
+
+    /// Recomputes the dialog's preview when its plan or the tree changed.
+    fn refresh_merge_preview(&mut self) {
+        let revision = self.revision;
+        let Some(dialog) = &mut self.merge else {
+            return;
+        };
+        let fresh = matches!(&dialog.preview,
+            Some((rev, plan, _)) if *rev == revision && *plan == dialog.plan);
+        if !fresh {
+            let preview = self.doc.preview_merge(&dialog.plan);
+            dialog.preview = Some((revision, dialog.plan.clone(), preview));
+        }
+    }
+
+    /// The open dialog's preview, brought up to date.
+    fn merge_preview(&mut self) -> Option<Result<MergePreview, MergeError>> {
+        self.refresh_merge_preview();
+        self.merge
+            .as_ref()
+            .and_then(|d| d.preview.as_ref())
+            .map(|(_, _, p)| p.clone())
+    }
+
+    fn set_merge_choice(&mut self, field: MergeField, choice: MergeFieldChoice) {
+        if let Some(d) = &mut self.merge {
+            d.plan.choices.set(field, choice);
+        }
+    }
+
+    fn set_merge_notes(&mut self, choice: NotesChoice) {
+        if let Some(d) = &mut self.merge {
+            d.plan.choices.notes = choice;
+        }
+    }
+
+    /// Exchanges the kept and absorbed people; the chosen facts stay.
+    fn swap_merge(&mut self) {
+        if let Some(d) = &mut self.merge {
+            d.plan = d.plan.swapped();
+        }
+    }
+
+    /// Commits the dialog's merge as one undo step and closes the dialog.
+    /// Selection, branch focus and collapsed branches that referred to the
+    /// absorbed person move to the kept one. Returns whether it merged.
+    fn execute_merge(&mut self) -> bool {
+        let Some(plan) = self.merge.as_ref().map(|d| d.plan.clone()) else {
+            return false;
+        };
+        let (keep, absorb) = (plan.keep, plan.absorb);
+        let absorbed_name = self.name_of(absorb);
+        match self.mutate(|d| d.merge_people(&plan)) {
+            Ok(preview) => {
+                self.merge = None;
+                if self.selected == Some(absorb) {
+                    self.selected = Some(keep);
+                }
+                if self.collapsed.remove(&absorb) {
+                    self.collapsed.insert(keep);
+                }
+                self.focus = refocus(self.focus, absorb, keep);
+                if self.confirm_delete == Some(absorb) {
+                    self.confirm_delete = None;
+                }
+                self.add_choice = None;
+                self.status = format!(
+                    "Merged {absorbed_name} into {}{}",
+                    self.name_of(keep),
+                    match preview.deduplicated_links {
+                        0 => String::new(),
+                        n => format!(" ({n} duplicate link(s) combined)"),
+                    }
+                );
+                self.mark_structure_changed();
+                if self.duplicates.is_some() {
+                    self.request_duplicate_scan();
+                }
+                true
+            }
+            Err(e) => {
+                self.status = format!("Merge failed: {e}");
+                false
+            }
         }
     }
 
@@ -4354,9 +4464,9 @@ impl LineageApp {
             .default_height(420.0)
             .show(ctx, |ui| {
                 ui.label(
-                    "People who may have been entered twice. Lineage never merges or \
-                     changes them: jump to each person to compare, then edit or delete \
-                     as needed.",
+                    "People who may have been entered twice. Lineage never changes them \
+                     on its own: jump to each person to compare, or choose Merge… to \
+                     reconcile a pair field by field.",
                 );
                 ui.horizontal(|ui| {
                     if ui
@@ -4443,6 +4553,7 @@ impl LineageApp {
         }
         match action {
             Some(DuplicateAction::Jump(id)) => self.jump_to(id),
+            Some(DuplicateAction::Merge(a, b)) => self.open_merge(a, b),
             Some(DuplicateAction::Dismiss(pair)) => self.dismiss_duplicate(pair),
             Some(DuplicateAction::Refresh) => self.request_duplicate_scan(),
             Some(DuplicateAction::Restore) => self.restore_dismissed_duplicates(),
@@ -4474,6 +4585,13 @@ impl LineageApp {
                     {
                         action = Some(DuplicateAction::Dismiss(c.pair()));
                     }
+                    if ui
+                        .small_button("Merge…")
+                        .on_hover_text("Compare the two people and merge them into one")
+                        .clicked()
+                    {
+                        action = Some(DuplicateAction::Merge(c.a, c.b));
+                    }
                 });
             });
             for (tag, id) in [("A", c.a), ("B", c.b)] {
@@ -4495,6 +4613,217 @@ impl LineageApp {
             }
         });
         action
+    }
+
+    /// The modal "Merge People" dialog: Person A (kept) and Person B
+    /// (absorbed) side by side with a choice per field, the relationships
+    /// after the merge, and any conflict that blocks it (Merge disabled).
+    fn merge_dialog(&mut self, ctx: &egui::Context) {
+        let Some(preview) = self.merge_preview() else {
+            return;
+        };
+        let plan = self.merge.as_ref().expect("open").plan.clone();
+        let (Some(kp), Some(ap)) = (self.doc.person(plan.keep), self.doc.person(plan.absorb))
+        else {
+            self.merge = None;
+            return;
+        };
+        let pal = self.palette();
+        let show_dynasty = self.modules.has(dynasty::INSPECTOR);
+        let label = |id: PersonId| {
+            self.doc
+                .person(id)
+                .map_or_else(|| id.to_string(), duplicate_person_label)
+        };
+        enum Act {
+            Field(MergeField, MergeFieldChoice),
+            Notes(NotesChoice),
+            Swap,
+            Merge,
+            Cancel,
+        }
+        let mut act = None;
+        let modal = egui::Modal::new(egui::Id::unique("merge_people")).show(ctx, |ui| {
+            ui.set_width(ctx.content_rect().width().min(760.0) - 48.0);
+            ui.heading("Merge People");
+            ui.label(
+                "Choose where each fact comes from. Person A keeps their id; Person B \
+                 is removed and their parents, children and partners move to A. \
+                 Undo reverses the whole merge.",
+            );
+            ui.horizontal(|ui| {
+                ui.strong(format!("A (keep): {}", label(plan.keep)));
+                if ui
+                    .small_button("⇄ Swap")
+                    .on_hover_text("Keep B's id instead; the chosen facts stay")
+                    .clicked()
+                {
+                    act = Some(Act::Swap);
+                }
+            });
+            ui.strong(format!("B (absorb): {}", label(plan.absorb)));
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 260.0).max(160.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    egui::Grid::new("merge_fields")
+                        .num_columns(3)
+                        .striped(true)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.strong("Field");
+                            ui.strong("Person A");
+                            ui.strong("Person B");
+                            ui.end_row();
+                            for field in MergeField::ALL {
+                                if field.is_dynasty()
+                                    && !show_dynasty
+                                    && field.is_blank(&kp.data)
+                                    && field.is_blank(&ap.data)
+                                {
+                                    continue;
+                                }
+                                ui.label(field.label());
+                                let chosen = plan.choices.get(field);
+                                for (side, data) in [
+                                    (MergeFieldChoice::Keep, &kp.data),
+                                    (MergeFieldChoice::Absorb, &ap.data),
+                                ] {
+                                    let text = field.display_value(data);
+                                    let text = if text.trim().is_empty() {
+                                        "—".to_owned()
+                                    } else {
+                                        one_line(&text, 40)
+                                    };
+                                    if ui.radio(chosen == side, text).clicked() && chosen != side {
+                                        act = Some(Act::Field(field, side));
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                            ui.label("Notes");
+                            for notes in [&kp.data.notes, &ap.data.notes] {
+                                if notes.trim().is_empty() {
+                                    ui.weak("—");
+                                } else {
+                                    ui.label(one_line(notes, 40)).on_hover_text(notes.as_str());
+                                }
+                            }
+                            ui.end_row();
+                        });
+                    ui.horizontal(|ui| {
+                        ui.label("Notes:");
+                        for (choice, text) in [
+                            (NotesChoice::Keep, "Keep A"),
+                            (NotesChoice::Absorb, "Keep B"),
+                            (NotesChoice::Combine, "Combine A + B"),
+                        ] {
+                            let on = plan.choices.notes == choice;
+                            if ui.radio(on, text).clicked() && !on {
+                                act = Some(Act::Notes(choice));
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.strong("Relationships after the merge");
+                    match &preview {
+                        Err(e) => {
+                            ui.colored_label(pal.danger, e.to_string());
+                        }
+                        Ok(p) => {
+                            let names = |ids: &[PersonId], moved: &[PersonId]| -> String {
+                                if ids.is_empty() {
+                                    return "none".to_owned();
+                                }
+                                ids.iter()
+                                    .map(|id| {
+                                        let name = self.name_of(*id);
+                                        if moved.contains(id) {
+                                            format!("{name} (from B)")
+                                        } else {
+                                            name
+                                        }
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            };
+                            ui.label(format!(
+                                "Parents: {}",
+                                names(&p.parents, &p.transferred_parents)
+                            ));
+                            ui.label(format!(
+                                "Children: {}",
+                                names(&p.children, &p.transferred_children)
+                            ));
+                            ui.label(format!(
+                                "Partners: {}",
+                                names(&p.partners, &p.transferred_partners)
+                            ));
+                            if p.deduplicated_links > 0 {
+                                ui.weak(format!(
+                                    "{} link(s) both people shared will be combined",
+                                    p.deduplicated_links
+                                ));
+                            }
+                            for m in &p.marriages {
+                                let detail = [m.result.date.trim(), m.result.place.trim()]
+                                    .into_iter()
+                                    .filter(|s| !s.is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let text = format!(
+                                    "Marriage with {}: {}",
+                                    self.name_of(m.partner),
+                                    if detail.is_empty() {
+                                        "no details"
+                                    } else {
+                                        &detail
+                                    }
+                                );
+                                if m.has_conflict() {
+                                    ui.colored_label(
+                                        pal.warning,
+                                        format!("{text} (A's details win where both differ)"),
+                                    );
+                                } else {
+                                    ui.weak(text);
+                                }
+                            }
+                            for c in &p.conflicts {
+                                ui.colored_label(pal.danger, format!("Blocked: {c}"));
+                            }
+                        }
+                    }
+                });
+            ui.separator();
+            let can_merge = preview.as_ref().is_ok_and(|p| !p.is_blocked());
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(can_merge, egui::Button::new("Merge"))
+                    .on_disabled_hover_text("Resolve the conflicts above first")
+                    .clicked()
+                {
+                    act = Some(Act::Merge);
+                }
+                if ui.button("Cancel").clicked() {
+                    act = Some(Act::Cancel);
+                }
+            });
+        });
+        if act.is_none() && modal.should_close() {
+            act = Some(Act::Cancel);
+        }
+        match act {
+            Some(Act::Field(field, choice)) => self.set_merge_choice(field, choice),
+            Some(Act::Notes(choice)) => self.set_merge_notes(choice),
+            Some(Act::Swap) => self.swap_merge(),
+            Some(Act::Merge) => {
+                self.execute_merge();
+            }
+            Some(Act::Cancel) => self.merge = None,
+            None => {}
+        }
     }
 
     /// The non-modal "Find Relationship" window: two person pickers, the
@@ -4770,6 +5099,7 @@ impl LineageApp {
             || self.show_about
             || self.show_modules
             || self.show_packs
+            || self.merge.is_some()
     }
 
     fn has_warnings(&self) -> bool {
@@ -5197,6 +5527,7 @@ impl LineageApp {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.duplicates_panel(ctx);
+        self.merge_dialog(ctx);
         self.relationship_panel(ctx);
         self.warnings_panel(ctx);
         self.about_dialog(ctx);
@@ -6357,10 +6688,40 @@ enum PairStatus {
     Deleted,
 }
 
+/// State of the "Merge People" dialog.
+struct MergeDialog {
+    plan: MergePlan,
+    /// Preview of `.1` computed at document revision `.0`.
+    preview: Option<(u64, MergePlan, Result<MergePreview, MergeError>)>,
+}
+
+/// `focus` with its anchor moved from `from` to `to`.
+fn refocus(focus: BranchFocus, from: PersonId, to: PersonId) -> BranchFocus {
+    let swap = |id: PersonId| if id == from { to } else { id };
+    match focus {
+        BranchFocus::All => BranchFocus::All,
+        BranchFocus::Ancestors(id) => BranchFocus::Ancestors(swap(id)),
+        BranchFocus::Descendants(id) => BranchFocus::Descendants(swap(id)),
+        BranchFocus::Lineage(id) => BranchFocus::Lineage(swap(id)),
+    }
+}
+
+/// Shortens `text` to one line of at most `max` characters.
+fn one_line(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        flat
+    } else {
+        let cut: String = flat.chars().take(max.saturating_sub(1)).collect();
+        format!("{cut}…")
+    }
+}
+
 /// A button pressed in the "Find Duplicates" panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DuplicateAction {
     Jump(PersonId),
+    Merge(PersonId, PersonId),
     Dismiss((PersonId, PersonId)),
     Refresh,
     Restore,
@@ -8571,6 +8932,157 @@ mod tests {
         assert_eq!(app.visible_duplicates().len(), 1);
     }
 
+    // ----- person merging -------------------------------------------------
+
+    /// Two John Smiths who are the same person: A has a wife and child, B
+    /// has a parent, the same wife (a duplicate link), a second child and
+    /// notes.
+    fn mergeable_tree() -> (TreeDocument, PersonId, PersonId) {
+        let mut d = TreeDocument::new();
+        let a = d.add_person(named("John Smith", "1900")).unwrap();
+        let wife = d.add_partner(a, named("Ann Lee", "1902")).unwrap();
+        let kid = d
+            .add_child_with(a, Some(wife), named("Kate Smith", "1930"))
+            .unwrap();
+        let b = d
+            .add_person(PersonData {
+                birth_place: "York".into(),
+                notes: "Farmer".into(),
+                sex: lineage_core::Sex::Male,
+                ..named("John Smith", "1900")
+            })
+            .unwrap();
+        d.add_parent(b, named("Old Smith", "1870")).unwrap();
+        d.link_partners(b, wife).unwrap();
+        d.add_child_with(b, Some(wife), named("Tom Smith", "1932"))
+            .unwrap();
+        assert_eq!(d.children_of(a), vec![kid]);
+        (d, a, b)
+    }
+
+    #[test]
+    fn merge_from_find_duplicates_commits_one_undo_step() {
+        let (d, a, b) = mergeable_tree();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d.clone(), None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        dispatch_frame(&mut app, &ctx, MenuAction::FindDuplicates);
+        app.wait_for_duplicate_scan();
+        let pair = app.visible_duplicates()[0].pair();
+        assert_eq!(pair, (a, b));
+
+        // Select, focus and collapse the person that will be absorbed.
+        app.selected = Some(b);
+        app.set_focus(BranchFocus::Lineage(b));
+        app.collapsed.insert(b);
+        let undo_before = app.history.undo_len();
+
+        app.open_merge(pair.0, pair.1);
+        assert!(app.modal_open(), "the merge dialog is modal");
+        run_frame(&mut app, &ctx, vec![]); // renders the dialog
+        let plan = &app.merge.as_ref().unwrap().plan;
+        assert_eq!((plan.keep, plan.absorb), (a, b));
+        assert_eq!(plan.choices.birth_place, MergeFieldChoice::Absorb);
+        assert_eq!(plan.choices.sex, MergeFieldChoice::Absorb);
+        assert_eq!(plan.choices.notes, NotesChoice::Absorb);
+
+        // Toggle choices; the preview follows.
+        app.set_merge_choice(MergeField::BirthPlace, MergeFieldChoice::Keep);
+        app.set_merge_notes(NotesChoice::Combine);
+        let preview = app.merge_preview().unwrap().unwrap();
+        assert!(preview.merged.birth_place.is_empty());
+        assert_eq!(preview.merged.notes, "Farmer");
+        assert_eq!(preview.transferred_parents.len(), 1);
+        assert_eq!(preview.deduplicated_links, 1, "shared wife");
+        assert!(!preview.is_blocked());
+        app.set_merge_choice(MergeField::BirthPlace, MergeFieldChoice::Absorb);
+
+        // Swap twice returns to the original plan.
+        let original = app.merge.as_ref().unwrap().plan.clone();
+        app.swap_merge();
+        assert_eq!(app.merge.as_ref().unwrap().plan.keep, b);
+        app.swap_merge();
+        assert_eq!(app.merge.as_ref().unwrap().plan, original);
+        run_frame(&mut app, &ctx, vec![]);
+
+        assert!(app.execute_merge());
+        assert!(app.merge.is_none(), "dialog closes");
+        assert!(!app.doc.contains(b));
+        let kept = app.doc.person(a).unwrap();
+        assert_eq!(kept.data.birth_place, "York");
+        assert_eq!(kept.data.sex, lineage_core::Sex::Male);
+        assert_eq!(app.doc.parents_of(a).len(), 1);
+        assert_eq!(app.doc.partners_of(a).len(), 1);
+        assert_eq!(app.doc.children_of(a).len(), 2);
+        assert_eq!(app.selected, Some(a), "selection moves to the kept person");
+        assert_eq!(app.focus, BranchFocus::Lineage(a));
+        assert!(app.collapsed.contains(&a) && !app.collapsed.contains(&b));
+        assert_eq!(app.history.undo_len(), undo_before + 1, "one undo step");
+        assert!(app.is_modified());
+        run_frame(&mut app, &ctx, vec![]);
+        let merged = app.doc.clone();
+
+        app.undo();
+        assert_eq!(app.doc, d, "undo restores both people and every link");
+        assert_eq!(app.selected, Some(b));
+        run_frame(&mut app, &ctx, vec![]);
+        app.redo();
+        assert_eq!(app.doc, merged, "redo merges again identically");
+        run_frame(&mut app, &ctx, vec![]);
+        app.undo();
+        assert_eq!(app.doc, d);
+    }
+
+    #[test]
+    fn blocked_merge_disables_commit_and_changes_nothing() {
+        // B is the partner of A's daughter: merging would make A partner of
+        // their own child.
+        let (d, a, b) = duplicate_tree();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d.clone(), None);
+        let ctx = egui::Context::default();
+        app.open_merge(a, b);
+        run_frame(&mut app, &ctx, vec![]);
+        let preview = app.merge_preview().unwrap().unwrap();
+        assert!(preview.is_blocked());
+        let undo_before = app.history.undo_len();
+        assert!(!app.execute_merge());
+        assert!(app.status.starts_with("Merge failed"), "{}", app.status);
+        assert_eq!(app.doc, d);
+        assert_eq!(app.history.undo_len(), undo_before);
+        assert!(app.merge.is_some(), "dialog stays open");
+        press(&mut app, &ctx, Key::Escape, Modifiers::NONE);
+        assert!(app.merge.is_none(), "Escape cancels");
+        assert_eq!(app.doc, d);
+
+        app.open_merge(a, a);
+        assert!(app.merge.is_none(), "self-merge never opens");
+    }
+
+    #[test]
+    fn merge_dialog_shows_dynasty_fields_while_module_disabled() {
+        let mut d = TreeDocument::new();
+        let a = d.add_person(named("Alfred", "849")).unwrap();
+        let b = d
+            .add_person(PersonData {
+                house: "Wessex".into(),
+                is_ruler: true,
+                ..named("Alfred", "849")
+            })
+            .unwrap();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        assert!(!app.modules.has(dynasty::INSPECTOR));
+        let ctx = egui::Context::default();
+        app.open_merge(a, b);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.execute_merge());
+        let p = app.doc.person(a).unwrap();
+        assert_eq!(p.house(), Some("Wessex"));
+        assert!(p.data.is_ruler, "kept although the module is off");
+    }
+
     #[test]
     fn find_duplicates_shows_empty_state_and_tracks_edits() {
         let mut app = LineageApp::new(None);
@@ -9840,7 +10352,7 @@ mod tests {
             Some(release) => assert_eq!(lineage_core::APP_VERSION, release),
             None => {
                 assert_eq!(lineage_core::APP_VERSION, env!("CARGO_PKG_VERSION"));
-                assert_eq!(lineage_core::APP_VERSION, "0.4.6-alpha");
+                assert_eq!(lineage_core::APP_VERSION, "0.4.7-alpha");
             }
         }
         let mut app = LineageApp::new(None);

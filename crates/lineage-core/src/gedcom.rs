@@ -713,10 +713,11 @@ impl Importer {
             for ggc in &gc.children {
                 self.skip(&path, ggc);
             }
+            // The marker is valid only as `_SEX X` beneath `SEX U`.
             let exact = gc.raw.trim();
             if exact.eq_ignore_ascii_case("X") && sex == Sex::Unknown {
                 sex = Sex::Other;
-            } else if !exact.eq_ignore_ascii_case("X") || sex != Sex::Other {
+            } else {
                 self.warnings.push(GedcomWarning::DiscardedValue {
                     line: gc.line,
                     path,
@@ -1930,13 +1931,21 @@ mod tests {
     fn invalid_and_duplicate_sex_are_warned() {
         let ged = format!(
             "{HEAD551}0 @I1@ INDI\n1 SEX Q\n0 @I2@ INDI\n1 SEX F\n1 SEX M\n\
-             0 @I3@ INDI\n1 SEX M\n2 _SEX X\n2 _FOO y\n0 @I4@ INDI\n1 SEX U\n2 _SEX X\n2 _SEX X\n0 TRLR\n"
+             0 @I3@ INDI\n1 SEX M\n2 _SEX X\n2 _FOO y\n0 @I4@ INDI\n1 SEX U\n2 _SEX X\n2 _SEX X\n\
+             0 @I5@ INDI\n1 SEX X\n2 _SEX X\n0 @I6@ INDI\n1 SEX U\n2 _SEX Y\n0 TRLR\n"
         );
         let r = import(&ged);
         let sexes: Vec<Sex> = r.document.people().map(|p| p.data.sex).collect();
         assert_eq!(
             sexes,
-            [Sex::Unspecified, Sex::Female, Sex::Male, Sex::Other]
+            [
+                Sex::Unspecified,
+                Sex::Female,
+                Sex::Male,
+                Sex::Other,
+                Sex::Other,
+                Sex::Unknown
+            ]
         );
         assert_eq!(
             r.warnings,
@@ -1958,6 +1967,17 @@ mod tests {
                 GedcomWarning::ExtraValue {
                     line: 17,
                     path: "INDI.SEX._SEX".into()
+                },
+                // `_SEX X` is valid only beneath `SEX U`.
+                GedcomWarning::DiscardedValue {
+                    line: 20,
+                    path: "INDI.SEX._SEX".into(),
+                    value: "X".into()
+                },
+                GedcomWarning::DiscardedValue {
+                    line: 23,
+                    path: "INDI.SEX._SEX".into(),
+                    value: "Y".into()
                 },
                 GedcomWarning::UnsupportedTag {
                     path: "INDI.SEX._FOO".into(),

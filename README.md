@@ -264,8 +264,10 @@ Lineage keeps a local PNG no larger than 256 × 256 pixels, preserves the aspect
 strips source metadata. The original is not changed or needed after attachment. To replace a
 portrait, attach another image; if the asset is missing or unreadable, the Inspector offers
 **Re-link Portrait…** and **Clear Portrait**. Attach, replace and clear can be undone. **View →
-Show Portraits on Cards** (also in ribbon Settings) hides or shows canvas thumbnails without
-changing the tree or the Inspector preview.
+Show Portraits on Cards** (also in ribbon Settings) shows thumbnails or gender-coded placeholders
+when no image is available. Turning it off removes the slot without changing the tree or the
+Inspector preview. The Inspector shows a placeholder for an unattached portrait and a warning
+for a missing or unreadable attachment.
 
 Portrait files sit in a sidecar folder alongside the tree: `Family.lineage` uses
 `Family.portraits/`, and the JSON stores only relative references. Until Save or Save As,

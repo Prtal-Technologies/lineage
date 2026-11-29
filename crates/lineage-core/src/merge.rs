@@ -287,15 +287,16 @@ impl MergeChoices {
 }
 
 /// Joins two notes with a blank line, without repeating text: identical
-/// notes (ignoring surrounding whitespace) appear once, a note already
-/// contained in the other is dropped, and paragraphs of `second` that
-/// already appear in `first` are skipped.
+/// notes (ignoring surrounding whitespace) appear once, and paragraphs of
+/// `second` identical to a paragraph of `first` are skipped. Text that
+/// merely contains the other note ("farmer" / "farmer's son") is kept in
+/// full from both sides.
 pub fn combine_notes(first: &str, second: &str) -> String {
     let (a, b) = (first.trim(), second.trim());
-    if b.is_empty() || a.contains(b) {
+    if b.is_empty() || a == b {
         return first.to_owned();
     }
-    if a.is_empty() || b.contains(a) {
+    if a.is_empty() {
         return second.to_owned();
     }
     let paragraphs = |s: &str| -> Vec<String> {
@@ -420,6 +421,11 @@ pub struct MergePreview {
     pub deduplicated_links: usize,
     /// Shared partners whose marriage details were reconciled.
     pub marriages: Vec<MarriageReconciliation>,
+    /// Unknown fields of an absorbed partner link that were not carried
+    /// over because the kept link with the same partner has its own
+    /// unknown fields and lists the two partners in the opposite order
+    /// (positional fields such as `a_role` would otherwise change person).
+    pub dropped_link_fields: usize,
     /// Everything that prevents committing; empty when the merge is valid.
     pub conflicts: Vec<MergeConflict>,
 }
@@ -573,6 +579,7 @@ fn build(doc: &TreeDocument, plan: &MergePlan) -> Result<(TreeDocument, MergePre
         }
     }
     let mut partner_ext: BTreeMap<(PersonId, PersonId), PartnerLinkExtensions> = BTreeMap::new();
+    let mut dropped_link_fields = 0usize;
     for (&key, e) in doc
         .extensions
         .partner_links
@@ -594,7 +601,12 @@ fn build(doc: &TreeDocument, plan: &MergePlan) -> Result<(TreeDocument, MergePre
         let new_key = partner_key(na, nb);
         debug_assert_eq!(new_key, partner_key(remap(key.0), remap(key.1)));
         match partner_ext.get_mut(&new_key) {
-            Some(existing) => {
+            // Unknown fields may name an endpoint by position (`a_role`),
+            // so absorbed fields join the kept link's only when both list
+            // the partners in the same order; otherwise copying them would
+            // move their meaning to the other person, and they are dropped
+            // (counted in the preview).
+            Some(existing) if (existing.a, existing.b) == (na, nb) => {
                 for (k, v) in &e.fields {
                     existing
                         .fields
@@ -602,6 +614,7 @@ fn build(doc: &TreeDocument, plan: &MergePlan) -> Result<(TreeDocument, MergePre
                         .or_insert_with(|| v.clone());
                 }
             }
+            Some(_) => dropped_link_fields += e.fields.len(),
             None => {
                 partner_ext.insert(
                     new_key,
@@ -663,6 +676,7 @@ fn build(doc: &TreeDocument, plan: &MergePlan) -> Result<(TreeDocument, MergePre
         transferred_partners: without(doc.partners_of(absorb), &k_partners, keep),
         deduplicated_links: dedup,
         marriages,
+        dropped_link_fields,
         conflicts,
     };
     Ok((out, preview))
@@ -698,8 +712,16 @@ mod tests {
         assert_eq!(combine_notes("", "b"), "b");
         assert_eq!(combine_notes("a", ""), "a");
         assert_eq!(combine_notes("a", "b"), "a\n\nb");
-        assert_eq!(combine_notes("long a text", "a text"), "long a text");
-        assert_eq!(combine_notes("x", "the x y"), "the x y");
+        assert_eq!(
+            combine_notes("long a text", "a text"),
+            "long a text\n\na text"
+        );
+        assert_eq!(combine_notes("x", "the x y"), "x\n\nthe x y");
+        assert_eq!(
+            combine_notes("farmer", "farmer\u{2019}s son"),
+            "farmer\n\nfarmer\u{2019}s son"
+        );
+        assert_eq!(combine_notes("p1\n\np2", "p2"), "p1\n\np2");
         assert_eq!(combine_notes("p1\n\np2", "p2\n\np3"), "p1\n\np2\n\np3");
     }
 

@@ -4790,6 +4790,16 @@ impl LineageApp {
                                     ui.weak(text);
                                 }
                             }
+                            if p.dropped_link_fields > 0 {
+                                ui.colored_label(
+                                    pal.warning,
+                                    format!(
+                                        "{} unknown field(s) of B's partner links will be \
+                                         dropped: A's link already has its own",
+                                        p.dropped_link_fields
+                                    ),
+                                );
+                            }
                             for c in &p.conflicts {
                                 ui.colored_label(pal.danger, format!("Blocked: {c}"));
                             }

@@ -517,3 +517,102 @@ fn preview_does_not_change_the_document() {
     doc.merge_people(&plan).unwrap();
     assert_eq!(doc.add_person(named("D")).unwrap(), PersonId(4));
 }
+
+/// Keep (#1) and absorb (#2) both partnered with #3; `kept` and
+/// `absorbed` are the two partner link records as JSON.
+fn shared_partner_doc(kept: &str, absorbed: &str) -> TreeDocument {
+    from_json(&format!(
+        r#"{{"format":"lineage","version":2,"next_id":3,
+          "people":[
+            {{"id":1,"name":"John","birth":"","death":"","notes":""}},
+            {{"id":2,"name":"John","birth":"","death":"","notes":""}},
+            {{"id":3,"name":"Mary","birth":"","death":"","notes":""}}
+          ],
+          "parent_child":[],
+          "partners":[{kept},{absorbed}]}}"#
+    ))
+    .unwrap()
+}
+
+#[test]
+fn absorbed_link_orientation_is_kept_when_kept_link_has_no_unknown_fields() {
+    let (keep, absorb, mary) = (PersonId(1), PersonId(2), PersonId(3));
+    let mut doc = shared_partner_doc(
+        r#"{"a":1,"b":3}"#,
+        r#"{"a":3,"b":2,"a_role":"wife","b_role":"husband"}"#,
+    );
+    let plan = MergePlan::new(&doc, keep, absorb).unwrap();
+    assert_eq!(doc.preview_merge(&plan).unwrap().dropped_link_fields, 0);
+    doc.merge_people(&plan).unwrap();
+    // Mary stays in slot `a`, so `a_role` still describes her.
+    assert_eq!(doc.partner_link_endpoints(keep, mary), Some((mary, keep)));
+    let ext = doc.partner_link_extensions(keep, mary).unwrap();
+    assert_eq!(ext["a_role"], "wife");
+    assert_eq!(ext["b_role"], "husband");
+    let reloaded = from_json(&to_json(&doc)).unwrap();
+    assert_eq!(
+        reloaded.partner_link_endpoints(keep, mary),
+        Some((mary, keep))
+    );
+}
+
+#[test]
+fn opposite_orientation_absorbed_fields_never_move_to_the_wrong_person() {
+    let (keep, absorb, mary) = (PersonId(1), PersonId(2), PersonId(3));
+    let mut doc = shared_partner_doc(
+        r#"{"a":1,"b":3,"b_role":"wife"}"#,
+        r#"{"a":3,"b":2,"a_role":"wife","b_role":"husband"}"#,
+    );
+    let plan = MergePlan::new(&doc, keep, absorb).unwrap();
+    let preview = doc.preview_merge(&plan).unwrap();
+    assert_eq!(preview.dropped_link_fields, 2, "a_role and b_role of B");
+    doc.merge_people(&plan).unwrap();
+    assert_eq!(doc.partner_link_endpoints(keep, mary), Some((keep, mary)));
+    let ext = doc.partner_link_extensions(keep, mary).unwrap();
+    assert_eq!(ext["b_role"], "wife", "the kept link's own field");
+    assert!(
+        !ext.contains_key("a_role"),
+        "B's a_role (Mary) must not be assigned to John"
+    );
+    assert_eq!(ext.len(), 1);
+}
+
+#[test]
+fn same_orientation_absorbed_fields_are_combined() {
+    let (keep, absorb, mary) = (PersonId(1), PersonId(2), PersonId(3));
+    let mut doc = shared_partner_doc(
+        r#"{"a":1,"b":3,"b_role":"wife"}"#,
+        r#"{"a":2,"b":3,"a_role":"husband","b_role":"spouse"}"#,
+    );
+    let plan = MergePlan::new(&doc, keep, absorb).unwrap();
+    assert_eq!(doc.preview_merge(&plan).unwrap().dropped_link_fields, 0);
+    doc.merge_people(&plan).unwrap();
+    assert_eq!(doc.partner_link_endpoints(keep, mary), Some((keep, mary)));
+    let ext = doc.partner_link_extensions(keep, mary).unwrap();
+    assert_eq!(ext["a_role"], "husband");
+    assert_eq!(ext["b_role"], "wife", "kept side wins collisions");
+}
+
+#[test]
+fn combined_notes_keep_text_that_only_contains_the_other() {
+    let mut doc = TreeDocument::new();
+    let a = doc
+        .add_person(PersonData {
+            notes: "farmer".into(),
+            ..named("John")
+        })
+        .unwrap();
+    let b = doc
+        .add_person(PersonData {
+            notes: "farmer\u{2019}s son".into(),
+            ..named("John")
+        })
+        .unwrap();
+    let plan = MergePlan::new(&doc, a, b).unwrap();
+    assert_eq!(plan.choices.notes, NotesChoice::Combine);
+    doc.merge_people(&plan).unwrap();
+    assert_eq!(
+        doc.person(a).unwrap().data.notes,
+        "farmer\n\nfarmer\u{2019}s son"
+    );
+}

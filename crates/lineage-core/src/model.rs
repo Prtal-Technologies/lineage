@@ -247,15 +247,53 @@ impl MarriageData {
 pub type Extensions = BTreeMap<String, serde_json::Value>;
 
 /// A person in the tree.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Person {
     pub id: PersonId,
     #[serde(flatten)]
     pub data: PersonData,
+    /// Relative path to a local portrait in the tree’s sidecar directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait: Option<String>,
     /// Unknown fields of this person's record, preserved on save. Must
     /// come after `data` so it only receives keys no known field claims.
     #[serde(flatten)]
     pub(crate) extensions: Extensions,
+}
+
+impl<'de> Deserialize<'de> for Person {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Record {
+            id: PersonId,
+            #[serde(flatten)]
+            data: PersonData,
+            #[serde(flatten)]
+            extensions: Extensions,
+        }
+
+        let Record {
+            id,
+            data,
+            mut extensions,
+        } = Record::deserialize(deserializer)?;
+        // Older builds preserved this key as arbitrary JSON. Only promote
+        // strings; keep all other values (including explicit null) intact.
+        let portrait = match extensions.remove("portrait") {
+            Some(serde_json::Value::String(path)) => Some(path),
+            Some(legacy) => {
+                extensions.insert("portrait".into(), legacy);
+                None
+            }
+            None => None,
+        };
+        Ok(Self {
+            id,
+            data,
+            portrait,
+            extensions,
+        })
+    }
 }
 
 impl Person {
@@ -264,6 +302,7 @@ impl Person {
         Person {
             id,
             data,
+            portrait: None,
             extensions: Extensions::new(),
         }
     }
@@ -707,6 +746,33 @@ impl TreeDocument {
     /// Mutable access to a person's editable fields.
     pub fn person_data_mut(&mut self, id: PersonId) -> Option<&mut PersonData> {
         self.people.get_mut(&id).map(|p| &mut p.data)
+    }
+
+    /// Changes the portrait reference without changing any other person facts.
+    pub fn set_portrait(
+        &mut self,
+        id: PersonId,
+        portrait: Option<String>,
+    ) -> Result<(), TreeError> {
+        let person = self
+            .people
+            .get_mut(&id)
+            .ok_or(TreeError::UnknownPerson(id))?;
+        if portrait.is_some() {
+            person.extensions.remove("portrait");
+        }
+        person.portrait = portrait;
+        Ok(())
+    }
+
+    pub(crate) fn remap_portraits(&mut self, paths: &BTreeMap<String, String>) {
+        if !paths.is_empty() {
+            for person in self.people.values_mut() {
+                if let Some(path) = person.portrait.as_ref().and_then(|p| paths.get(p)) {
+                    person.portrait = Some(path.clone());
+                }
+            }
+        }
     }
 
     /// Replaces a person's editable fields.

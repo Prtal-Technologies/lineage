@@ -10,6 +10,7 @@ use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Key, KeyboardShortcut, Modifiers,
     Pos2, Rect, Sense, Stroke, StrokeKind,
 };
+use lineage_core::portraits::PortraitStore;
 use lineage_core::{
     card, find_relationships, modules::dynasty, normalize_date, normalize_place, prune_collapsed,
     scan_duplicates_with, suggest_dates, suggest_places_with, BranchFocus, CardFeatures, CardText,
@@ -28,6 +29,7 @@ use lineage_core::{
 
 use crate::camera::Camera;
 use crate::menu::MenuAction;
+use crate::portraits::{card_regions, fit_image, ThumbnailCache};
 use crate::privacy_export::{
     copy_summary, mode_effect, mode_hint, tree_summary, with_choice_extension, ExportChoice,
     PrivacyExportDialog, DISCLOSURE, OFFERED_MODES,
@@ -216,6 +218,7 @@ impl TextField {
 pub const AUTO_FORMAT_PLACES_KEY: &str = "lineage.auto_format_places";
 /// Storage key of the "show minimap" setting.
 pub const MINIMAP_KEY: &str = "lineage.show_minimap";
+pub const PORTRAITS_KEY: &str = "lineage.show_portraits";
 /// Storage key of the enabled optional modules: their ids, comma
 /// separated (module ids never contain commas).
 pub const MODULES_KEY: &str = "lineage.enabled_modules";
@@ -600,6 +603,7 @@ struct RibbonLayout {
     search_nav: Vec<Rect>,
     /// Entries of the open House Filter menu.
     house_menu: Vec<(String, Rect)>,
+    portraits_setting: Option<Rect>,
 }
 
 /// Where the status bar drew its parts in the last frame, for tests.
@@ -692,6 +696,8 @@ struct CanvasLayout {
     crowns: Vec<(PersonId, Rect)>,
     /// Home Person stars drawn.
     home_stars: Vec<PersonId>,
+    portraits: Vec<(PersonId, Rect)>,
+    portrait_card_text: Vec<(PersonId, Rect)>,
     /// Cards outlined by the Succession highlight.
     succession_cards: Vec<PersonId>,
     /// Connector segments of the Succession highlight.
@@ -719,6 +725,11 @@ const LINK_LIST_HEIGHT: f32 = 200.0;
 
 pub struct LineageApp {
     doc: TreeDocument,
+    portrait_store: PortraitStore,
+    thumbnails: ThumbnailCache,
+    show_portraits: bool,
+    #[cfg(test)]
+    portrait_controls: Vec<(&'static str, Rect, Rect)>,
     layout: TreeLayout,
     engine: TreeLayoutEngine,
     layout_dirty: bool,
@@ -922,6 +933,11 @@ impl LineageApp {
         let registry = ModuleRegistry::builtin();
         let mut app = Self {
             doc: TreeDocument::new(),
+            portrait_store: PortraitStore::default(),
+            thumbnails: ThumbnailCache::default(),
+            show_portraits: true,
+            #[cfg(test)]
+            portrait_controls: Vec::new(),
             layout: TreeLayout::default(),
             engine: TreeLayoutEngine::default(),
             layout_dirty: true,
@@ -1048,6 +1064,8 @@ impl LineageApp {
     fn replace_document(&mut self, doc: TreeDocument, path: Option<PathBuf>) {
         self.revision += 1;
         self.doc = doc;
+        self.portrait_store = PortraitStore::new(path.as_deref());
+        self.thumbnails.clear();
         self.path = path;
         self.sample_tree = false;
         // A new or opened tree shows the welcome card again while empty.
@@ -1539,8 +1557,12 @@ impl LineageApp {
         // show and later keystrokes start a new step that marks the
         // document modified again.
         self.end_text_edit_on_blur();
-        match lineage_core::save_with_report(&self.doc, path) {
-            Ok(report) => {
+        match self.portrait_store.save(&mut self.doc, path) {
+            Ok((report, remap)) => {
+                self.history.remap_portraits(&remap);
+                if self.path.as_deref() != Some(path) || remap.iter().any(|(from, to)| from != to) {
+                    self.thumbnails.clear();
+                }
                 self.path = Some(path.to_path_buf());
                 // The sample is now a real file the user chose: no longer a
                 // disposable buffer.
@@ -1614,6 +1636,10 @@ impl LineageApp {
 
     pub fn set_auto_format_places(&mut self, on: bool) {
         self.auto_format_places = on;
+    }
+
+    pub fn set_show_portraits(&mut self, on: bool) {
+        self.show_portraits = on;
     }
 
     pub fn set_show_minimap(&mut self, on: bool) {
@@ -1898,6 +1924,7 @@ impl LineageApp {
                 menu.set_undo_redo(undo, redo);
                 menu.set_auto_format_places(self.auto_format_places);
                 menu.set_minimap(self.show_minimap);
+                menu.set_portraits(self.show_portraits);
             }
         }
     }
@@ -1960,6 +1987,7 @@ impl LineageApp {
             MenuAction::ZoomIn => self.request_zoom(KEY_ZOOM_STEP),
             MenuAction::ZoomOut => self.request_zoom(1.0 / KEY_ZOOM_STEP),
             MenuAction::ToggleMinimap => self.toggle_minimap(),
+            MenuAction::TogglePortraits => self.show_portraits = !self.show_portraits,
             MenuAction::ToggleTheme => self.toggle_theme(),
             MenuAction::ToggleAutoFormatPlaces => self.toggle_auto_format_places(),
             MenuAction::Modules => self.show_modules = true,
@@ -2488,6 +2516,15 @@ impl LineageApp {
     fn end_text_edit(&mut self) {
         if self.text_edit.take().is_some() {
             self.history.drop_last_if_unchanged(&self.doc);
+        }
+        self.finish_history_step();
+    }
+
+    fn finish_history_step(&mut self) {
+        if self.history.finish_step() {
+            for reference in self.portrait_store.prune_staged(&self.doc, &self.history) {
+                self.thumbnails.remove(&reference);
+            }
         }
     }
 
@@ -4074,6 +4111,14 @@ impl LineageApp {
                     {
                         self.toggle_auto_format_places();
                     }
+                    let _portraits = ui.checkbox(
+                        &mut self.show_portraits,
+                        MenuAction::TogglePortraits.title(),
+                    );
+                    #[cfg(test)]
+                    {
+                        self.ribbon_layout.portraits_setting = Some(_portraits.rect);
+                    }
                 });
             }
         }
@@ -4116,7 +4161,73 @@ impl LineageApp {
         }
     }
 
+    fn attach_portrait(&mut self, id: PersonId, path: &Path) {
+        self.end_text_edit_on_blur();
+        let before = self.doc.clone();
+        match self.portrait_store.attach(&mut self.doc, id, path) {
+            Ok(()) => {
+                self.history.record(before, self.selected);
+                self.status = "Portrait attached".into();
+            }
+            Err(e) => self.error = Some(format!("Could not attach portrait:\n{e}")),
+        }
+    }
+
+    fn clear_portrait(&mut self, id: PersonId) {
+        if self.doc.person(id).is_some_and(|p| p.portrait.is_some()) {
+            let result = self.mutate(|doc| doc.set_portrait(id, None));
+            if result.is_ok() {
+                self.status = "Portrait cleared".into();
+            }
+        }
+    }
+
+    fn inspector_portrait(&mut self, ui: &mut egui::Ui, id: PersonId) {
+        let reference = self.doc.person(id).and_then(|p| p.portrait.as_deref());
+        let thumbnail =
+            reference.and_then(|path| self.thumbnails.get(ui.ctx(), &self.portrait_store, path));
+        if let Some((texture, size)) = thumbnail {
+            let (slot, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
+            ui.painter()
+                .image(texture, fit_image(slot, size), PORTRAIT_UV, Color32::WHITE);
+        } else if reference.is_some() {
+            ui.label("Portrait missing or unreadable");
+        }
+        let attach_label = if reference.is_some() && thumbnail.is_none() {
+            "Re-link Portrait…"
+        } else {
+            "Attach Portrait…"
+        };
+        let has_reference = reference.is_some();
+        ui.horizontal_wrapped(|ui| {
+            let attach = ui.button(attach_label);
+            let clear = has_reference.then(|| ui.button("Clear Portrait"));
+            #[cfg(test)]
+            {
+                self.portrait_controls
+                    .push((attach_label, attach.rect, ui.clip_rect()));
+                if let Some(response) = &clear {
+                    self.portrait_controls
+                        .push(("Clear Portrait", response.rect, ui.clip_rect()));
+                }
+            }
+            if attach.clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title(attach_label)
+                    .add_filter("Portrait images", &["png", "jpg", "jpeg"])
+                    .pick_file()
+                {
+                    self.attach_portrait(id, &path);
+                }
+            } else if clear.is_some_and(|r| r.clicked()) {
+                self.clear_portrait(id);
+            }
+        });
+    }
+
     fn inspector(&mut self, ui: &mut egui::Ui) {
+        #[cfg(test)]
+        self.portrait_controls.clear();
         ui.heading("Inspector");
         ui.separator();
         let Some(id) = self.selected.filter(|id| self.doc.contains(*id)) else {
@@ -4125,6 +4236,9 @@ impl LineageApp {
             ui.label(format!("{} people in tree", self.doc.len()));
             return;
         };
+
+        self.inspector_portrait(ui, id);
+        ui.add_space(4.0);
 
         if self.take_text_undo_reset(id) {
             clear_text_undo(ui.ctx(), &self.doc.partners_of(id));
@@ -4784,28 +4898,50 @@ impl LineageApp {
                 } else {
                     pal.text
                 };
-                // Same lines and offsets as the image exports, fitted to
-                // the card with the widths egui actually draws.
+                let mut text_area = r;
+                let mut has_portrait = false;
+                if let Some((texture, size)) = person
+                    .portrait
+                    .as_deref()
+                    .filter(|_| self.show_portraits)
+                    .and_then(|path| self.thumbnails.get(ui.ctx(), &self.portrait_store, path))
+                {
+                    let (slot, text) = card_regions(r, z);
+                    let image = fit_image(slot, size);
+                    painter.image(texture, image, PORTRAIT_UV, Color32::WHITE);
+                    text_area = text;
+                    has_portrait = true;
+                    #[cfg(test)]
+                    self.canvas_layout.portraits.push((person.id, image));
+                }
+                // Same vertical offsets as image exports; only thumbnails
+                // on the canvas narrow the space available for text.
                 let text = card_text(
                     ui.ctx(),
                     person,
-                    r.width() / z,
+                    text_area.width() / z,
                     z,
                     CardFeatures {
-                        home: is_home,
+                        home: is_home && !has_portrait,
                         ..features
                     },
                 );
-                painter.text(
-                    r.center() + vec2(0.0, text.name_offset() * z),
+                let _name_rect = painter.text(
+                    text_area.center() + vec2(0.0, text.name_offset() * z),
                     Align2::CENTER_CENTER,
                     &text.name,
                     name_font.clone(),
                     text_color,
                 );
+                #[cfg(test)]
+                if has_portrait {
+                    self.canvas_layout
+                        .portrait_card_text
+                        .push((person.id, _name_rect));
+                }
                 if let Some(sub) = &text.subtitle {
                     let _sub_rect = painter.text(
-                        r.center() + vec2(0.0, text.subtitle_offset() * z),
+                        text_area.center() + vec2(0.0, text.subtitle_offset() * z),
                         Align2::CENTER_CENTER,
                         sub,
                         subtitle_font.clone(),
@@ -4817,13 +4953,19 @@ impl LineageApp {
                         .push((person.id, sub.clone(), _sub_rect));
                 }
                 for (line, dy) in text.dates.iter().zip(text.date_offsets()) {
-                    painter.text(
-                        r.center() + vec2(0.0, dy * z),
+                    let _date_rect = painter.text(
+                        text_area.center() + vec2(0.0, dy * z),
                         Align2::CENTER_CENTER,
                         line,
                         date_font.clone(),
                         pal.weak_text,
                     );
+                    #[cfg(test)]
+                    if has_portrait {
+                        self.canvas_layout
+                            .portrait_card_text
+                            .push((person.id, _date_rect));
+                    }
                 }
             }
         }
@@ -6540,6 +6682,7 @@ impl eframe::App for LineageApp {
         storage.set_string(crate::theme::STORAGE_KEY, self.theme.key().to_owned());
         storage.set_string(AUTO_FORMAT_PLACES_KEY, self.auto_format_places.to_string());
         storage.set_string(MINIMAP_KEY, self.show_minimap.to_string());
+        storage.set_string(PORTRAITS_KEY, self.show_portraits.to_string());
         storage.set_string(MODULES_KEY, self.enabled_modules_for_storage());
         storage.set_string(PACKS_KEY, self.enabled_packs_for_storage());
         storage.set_string(PACK_DIR_KEY, self.pack_dir_for_storage());
@@ -6676,6 +6819,11 @@ impl LineageApp {
         }
 
         self.dialogs(&ctx);
+        // A typing step may still restore the redo branch if it turns out
+        // to be a no-op. All other steps can drop discarded assets now.
+        if self.text_edit.is_none() {
+            self.finish_history_step();
+        }
         self.update_title(&ctx);
         self.sync_menu(&ctx);
     }
@@ -7167,6 +7315,7 @@ fn ribbon_action_hint(action: MenuAction, theme: Theme) -> String {
 
 /// Cards show their text (and collapse badges) from this zoom up.
 const CARD_TEXT_MIN_ZOOM: f32 = 0.25;
+const PORTRAIT_UV: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
 /// Screen pixels the culling rect extends past the canvas, so strokes
 /// and highlight outlines straddling the edge are never clipped early.
 const CULL_MARGIN_PX: f32 = 8.0;
@@ -8436,6 +8585,251 @@ fn display_file(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn portrait_input(dir: &Path) -> PathBuf {
+        let path = dir.join("input.png");
+        std::fs::write(&path, crate::icon::PNG).unwrap();
+        path
+    }
+
+    #[test]
+    fn portrait_attach_replace_clear_and_save_as_preserve_history() {
+        let (mut app, id) = app_with_person();
+        let dir = tempfile::tempdir().unwrap();
+        let input = portrait_input(dir.path());
+        let first = dir.path().join("First.lineage");
+        let second = dir.path().join("Second.lineage");
+        let reference = |app: &LineageApp| app.doc.person(id).unwrap().portrait.clone();
+        app.attach_portrait(id, &input);
+        let pending = reference(&app).unwrap();
+        assert!(app.portrait_store.thumbnail(&pending).is_some());
+        app.undo();
+        assert!(reference(&app).is_none());
+        app.redo();
+        assert_eq!(reference(&app).as_deref(), Some(pending.as_str()));
+        assert!(app.save_to(&first));
+        let old = reference(&app).unwrap();
+        app.attach_portrait(id, &input);
+        assert_ne!(reference(&app).as_deref(), Some(old.as_str()));
+        app.clear_portrait(id);
+        assert!(reference(&app).is_none());
+        app.undo();
+        assert!(reference(&app).is_some());
+        // Redo has no portrait, while the older undo state still refers to First.
+        assert!(app.save_to(&second));
+        let relocated = reference(&app).unwrap();
+        assert!(relocated.starts_with("Second.portraits/"));
+        assert!(!app.is_modified());
+        assert!(app.portrait_store.thumbnail(&relocated).is_some());
+        app.redo();
+        assert!(reference(&app).is_none());
+        assert!(app.is_modified());
+        app.undo();
+        assert_eq!(reference(&app).unwrap(), relocated);
+        assert!(!app.is_modified());
+        app.undo();
+        assert_eq!(reference(&app).unwrap(), old);
+        assert!(app.portrait_store.thumbnail(&old).is_some());
+        assert!(app.save_to(&second));
+        assert!(reference(&app).unwrap().starts_with("Second.portraits/"));
+        assert_eq!(lineage_core::load(&second).unwrap(), app.doc);
+    }
+
+    #[test]
+    fn staged_portraits_survive_undo_and_redo_but_drop_when_history_loses_them() {
+        let (mut app, id) = app_with_person();
+        app.history = History::new(2);
+        let dir = tempfile::tempdir().unwrap();
+        let input = portrait_input(dir.path());
+        let ctx = egui::Context::default();
+        let reference = |app: &LineageApp| app.doc.person(id).unwrap().portrait.clone().unwrap();
+
+        app.attach_portrait(id, &input);
+        let first = reference(&app);
+        app.clear_portrait(id);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.portrait_store.thumbnail(&first).is_some(),
+            "undo keeps cleared assets"
+        );
+        app.attach_portrait(id, &input);
+        let second = reference(&app);
+        app.attach_portrait(id, &input);
+        let third = reference(&app);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.portrait_store.thumbnail(&first).is_none(),
+            "evicted undo releases the image"
+        );
+        assert!(app
+            .thumbnails
+            .get(&ctx, &app.portrait_store, &third)
+            .is_some());
+
+        app.undo();
+        assert_eq!(reference(&app), second);
+        app.begin_text_edit(id, TextField::Name);
+        app.end_text_edit();
+        assert!(app.history.can_redo(), "a no-op text edit restores redo");
+        assert!(app.portrait_store.thumbnail(&third).is_some());
+        app.attach_portrait(id, &input);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(!app.history.can_redo());
+        assert!(
+            app.portrait_store.thumbnail(&third).is_none(),
+            "divergent edit releases redo assets"
+        );
+        assert!(
+            app.thumbnails
+                .get(&ctx, &app.portrait_store, &third)
+                .is_none(),
+            "orphaned texture also released"
+        );
+        assert!(app.portrait_store.thumbnail(&second).is_some());
+    }
+
+    #[test]
+    fn visible_portrait_keeps_card_text_and_badges_clear_and_uses_cached_texture() {
+        let (mut app, id) = app_with_person();
+        app.set_module_enabled(dynasty::ID, true);
+        let dir = tempfile::tempdir().unwrap();
+        let photo = portrait_input(dir.path());
+        let data = app.doc.person_data_mut(id).unwrap();
+        data.name = "Catherine Alexandra Mary Anne Charlotte de Normandy".into();
+        data.birth = "15 February 1800".into();
+        data.death = "27 November 1900".into();
+        data.title = "Queen".into();
+        data.house = "Normandy".into();
+        data.is_ruler = true;
+        app.set_home_person(Some(id));
+        app.attach_portrait(id, &photo);
+        let tree = dir.path().join("Family.lineage");
+        assert!(app.save_to(&tree));
+        let reference = app.doc.person(id).unwrap().portrait.clone().unwrap();
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        let cl = &app.canvas_layout;
+        let [(drawn, photo)] = cl.portraits.as_slice() else {
+            panic!("one portrait expected")
+        };
+        assert_eq!(*drawn, id);
+        let z = app.camera.zoom;
+        let r = app
+            .camera
+            .rect_to_screen(cl.canvas.unwrap(), app.layout.rect(id).unwrap());
+        assert!(r.contains_rect(*photo));
+        let star = r.min + vec2(card::HOME_STAR_CENTRE.0, card::HOME_STAR_CENTRE.1) * z;
+        let star_rect =
+            Rect::from_center_size(star, egui::Vec2::splat(2.0 * card::HOME_STAR_RADIUS * z));
+        assert_eq!(cl.home_stars, vec![id]);
+        assert!(!photo.intersects(star_rect));
+        assert_eq!(cl.crowns.len(), 1);
+        assert!(!photo.intersects(cl.crowns[0].1));
+        assert!(!photo.intersects(cl.subtitles[0].2));
+        assert_eq!(cl.portrait_card_text.len(), 3, "name and two date lines");
+        for (_, text) in &cl.portrait_card_text {
+            assert!(r.contains_rect(*text));
+            assert!(!photo.intersects(*text));
+            assert!(!star_rect.intersects(*text));
+            assert!(!cl.crowns[0].1.intersects(*text));
+        }
+        let texture = app
+            .thumbnails
+            .get(&ctx, &app.portrait_store, &reference)
+            .unwrap();
+        std::fs::remove_file(dir.path().join(&reference)).unwrap();
+        app.request_zoom(1.25);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            app.thumbnails.get(&ctx, &app.portrait_store, &reference),
+            Some(texture)
+        );
+        assert_eq!(app.canvas_layout.portraits.len(), 1);
+        let undo_steps = app.history.undo_len();
+        dispatch_frame(&mut app, &ctx, MenuAction::TogglePortraits);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.canvas_layout.portraits.is_empty());
+        assert_eq!(app.history.undo_len(), undo_steps);
+        assert!(!app.is_modified());
+        // Reopening clears textures; the missing file now falls back to the plain card.
+        app.open_path(&tree);
+        app.selected = Some(id);
+        app.set_show_portraits(true);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.canvas_layout.portraits.is_empty());
+        assert!(app
+            .portrait_controls
+            .iter()
+            .any(|(label, _, _)| *label == "Re-link Portrait…"));
+    }
+
+    #[test]
+    fn portrait_view_setting_can_be_clicked_at_minimum_window_size() {
+        let (mut app, _) = app_with_person();
+        let ctx = egui::Context::default();
+        narrow_frame(&mut app, &ctx, vec![]);
+        let view = app
+            .ribbon_layout
+            .tabs
+            .iter()
+            .find(|(tab, _)| *tab == RibbonTab::View)
+            .unwrap()
+            .1;
+        narrow_click(&mut app, &ctx, view.center());
+        let settings = scroll_ribbon_to(&mut app, &ctx, "Settings…");
+        narrow_click(&mut app, &ctx, settings.center());
+        let checkbox = app
+            .ribbon_layout
+            .portraits_setting
+            .expect("portrait setting shown");
+        assert!(Rect::from_min_size(Pos2::ZERO, NARROW).contains_rect(checkbox));
+        assert!(app.show_portraits);
+        narrow_click(&mut app, &ctx, checkbox.center());
+        assert!(!app.show_portraits);
+    }
+
+    #[test]
+    fn portrait_controls_fit_and_clear_click_works_at_minimum_window_size() {
+        let (mut app, id) = app_with_person();
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let photo = portrait_input(dir.path());
+        let path = dir.path().join("Family.lineage");
+        let window = Rect::from_min_size(Pos2::ZERO, NARROW);
+        let controls = |app: &LineageApp| {
+            for (label, button, clip) in &app.portrait_controls {
+                assert!(
+                    window.contains_rect(*button) && clip.contains_rect(*button),
+                    "{label} clipped: {button:?}"
+                );
+            }
+            app.portrait_controls
+                .iter()
+                .map(|(label, _, _)| *label)
+                .collect::<Vec<_>>()
+        };
+        narrow_frame(&mut app, &ctx, vec![]);
+        assert_eq!(controls(&app), ["Attach Portrait…"]);
+        app.attach_portrait(id, &photo);
+        assert!(app.save_to(&path));
+        narrow_frame(&mut app, &ctx, vec![]);
+        assert_eq!(controls(&app), ["Attach Portrait…", "Clear Portrait"]);
+        let reference = app.doc.person(id).unwrap().portrait.as_ref().unwrap();
+        std::fs::remove_file(dir.path().join(reference)).unwrap();
+        app.open_path(&path);
+        app.selected = Some(id);
+        narrow_frame(&mut app, &ctx, vec![]);
+        assert_eq!(controls(&app), ["Re-link Portrait…", "Clear Portrait"]);
+        let clear = app.portrait_controls[1].1.center();
+        narrow_click(&mut app, &ctx, clear);
+        assert!(app.doc.person(id).unwrap().portrait.is_none());
+        app.undo();
+        // Re-link does not retain the missing reference or cached failure.
+        app.attach_portrait(id, &photo);
+        narrow_frame(&mut app, &ctx, vec![]);
+        assert_eq!(controls(&app), ["Attach Portrait…", "Clear Portrait"]);
+    }
 
     #[test]
     fn candidate_label_includes_id() {
@@ -11757,7 +12151,7 @@ mod tests {
             Some(release) => assert_eq!(lineage_core::APP_VERSION, release),
             None => {
                 assert_eq!(lineage_core::APP_VERSION, env!("CARGO_PKG_VERSION"));
-                assert_eq!(lineage_core::APP_VERSION, "0.5.0-alpha");
+                assert_eq!(lineage_core::APP_VERSION, "0.5.1-alpha");
             }
         }
         let mut app = LineageApp::new(None);

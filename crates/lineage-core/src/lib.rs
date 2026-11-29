@@ -33,6 +33,7 @@ pub mod modules;
 pub mod names;
 pub mod packs;
 pub mod places;
+pub mod portraits;
 pub mod privacy;
 pub mod relationships;
 pub mod render_export;

@@ -445,9 +445,19 @@ pub fn save(doc: &TreeDocument, path: &Path) -> Result<(), FileError> {
 
 /// Like [`save`], also reporting which backups were written.
 pub fn save_with_report(doc: &TreeDocument, path: &Path) -> Result<SaveReport, FileError> {
+    save_with_assets(doc, path, || Ok(()))
+}
+
+/// Ensure the destination is safe to overwrite before touching its sidecar,
+/// and write assets before publishing the JSON that references them.
+pub(crate) fn save_with_assets(
+    doc: &TreeDocument,
+    path: &Path,
+    write_assets: impl FnOnce() -> io::Result<()>,
+) -> Result<SaveReport, FileError> {
     let mut json = to_json(doc);
     json.push('\n');
-    let report = preserve_backups(path)?;
+    let report = preserve_backups(path, write_assets)?;
     write_atomic(path, json.as_bytes())?;
     Ok(report)
 }
@@ -485,18 +495,24 @@ fn classify(bytes: &[u8]) -> Existing {
     }
 }
 
-/// Copies the current contents of `path` to its backup(s) when they are a
-/// readable Lineage tree, and refuses to go on when they are a newer one.
-fn preserve_backups(path: &Path) -> Result<SaveReport, FileError> {
+/// Refuses newer trees before writing assets, and updates backups only
+/// when all asset writes have succeeded.
+fn preserve_backups(
+    path: &Path,
+    write_assets: impl FnOnce() -> io::Result<()>,
+) -> Result<SaveReport, FileError> {
     let previous = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(SaveReport::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e.into()),
     };
-    let version = match classify(&previous) {
-        Existing::Damaged => return Ok(SaveReport::default()),
-        Existing::Newer(v) => return Err(FileError::WouldDowngrade(v)),
-        Existing::Tree(v) => v,
+    let existing = classify(&previous);
+    if let Existing::Newer(v) = existing {
+        return Err(FileError::WouldDowngrade(v));
+    }
+    write_assets()?;
+    let Existing::Tree(version) = existing else {
+        return Ok(SaveReport::default());
     };
     let mut report = SaveReport::default();
     if version < FORMAT_VERSION {
@@ -536,7 +552,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Like [`write_atomic`], but never replaces an existing `path`. Returns
 /// whether the file was written (false: something already exists there).
-fn write_atomic_new(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+pub(crate) fn write_atomic_new(path: &Path, bytes: &[u8]) -> io::Result<bool> {
     if path.exists() {
         return Ok(false);
     }

@@ -1643,6 +1643,8 @@ dependencies = [
  "num-traits",
  "png 0.18.1",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1842,7 +1844,7 @@ dependencies = [
 
 [[package]]
 name = "lineage-app"
-version = "0.5.0-alpha"
+version = "0.5.1-alpha"
 dependencies = [
  "eframe",
  "lineage-core",
@@ -1853,9 +1855,10 @@ dependencies = [
 
 [[package]]
 name = "lineage-core"
-version = "0.5.0-alpha"
+version = "0.5.1-alpha"
 dependencies = [
  "epaint_default_fonts",
+ "image",
  "resvg",
  "serde",
  "serde_json",
@@ -1863,6 +1866,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "ttf-parser",
+ "uuid",
 ]
 
 [[package]]
@@ -3790,6 +3794,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
+ "getrandom",
  "js-sys",
  "serde_core",
  "wasm-bindgen",

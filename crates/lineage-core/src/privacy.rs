@@ -403,6 +403,7 @@ fn redact_person(p: &mut Person) {
     d.house.clear();
     d.title.clear();
     d.is_ruler = false;
+    p.portrait = None;
     p.extensions = Extensions::new();
 }
 
@@ -421,6 +422,7 @@ fn anonymize_person(p: &mut Person, n: usize) {
     d.house.clear();
     d.title.clear();
     d.is_ruler = false;
+    p.portrait = None;
     p.extensions = Extensions::new();
 }
 

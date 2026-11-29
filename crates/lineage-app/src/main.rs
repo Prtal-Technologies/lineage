@@ -8,6 +8,7 @@ mod app;
 mod camera;
 mod icon;
 mod menu;
+mod portraits;
 mod privacy_export;
 mod ribbon_icons;
 mod theme;
@@ -51,6 +52,13 @@ fn main() -> eframe::Result {
                 .and_then(|s| s.parse::<bool>().ok())
             {
                 app.set_show_minimap(on);
+            }
+            if let Some(on) = cc
+                .storage
+                .and_then(|s| s.get_string(app::PORTRAITS_KEY))
+                .and_then(|s| s.parse::<bool>().ok())
+            {
+                app.set_show_portraits(on);
             }
             if let Some(ids) = cc.storage.and_then(|s| s.get_string(app::MODULES_KEY)) {
                 app.set_enabled_modules_from_storage(&ids);

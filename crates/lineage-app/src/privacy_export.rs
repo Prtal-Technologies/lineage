@@ -79,15 +79,16 @@ pub fn mode_hint(mode: PrivacyMode) -> &'static str {
     match mode {
         PrivacyMode::None => "Every person and fact is copied.",
         PrivacyMode::RedactLiving => {
-            "Living people stay in the tree as “Living”, with their dates, places, notes and \
-             family links cleared. Their links are kept."
+            "Living people stay in the tree as “Living”. Their name, dates, places, notes, sex, \
+             house, title and ruler flag are cleared, and the marriage details on their \
+             partnerships are cleared. The family links themselves are kept."
         }
         PrivacyMode::ExcludeLiving => {
             "Living people and every relationship with them are left out of the copy."
         }
         PrivacyMode::AnonymizeAll => {
-            "Everyone is named “Person #N” and loses dates, places, notes and marriages. The \
-             family shape is kept."
+            "Everyone is named “Person #N” and loses dates, places, notes, sex, house, title, \
+             ruler flag and marriage details. The family shape is kept."
         }
     }
 }
@@ -168,9 +169,17 @@ impl PrivacyExportDialog {
         }
     }
 
-    /// The file name the save dialog suggests: `<stem>-private.<ext>`.
-    pub fn default_file_name(&self, stem: &str) -> String {
-        format!("{stem}-private.{}", self.choice.extension())
+    /// The file name the save dialog suggests. It is never taken from the
+    /// open file, whose name may hold a living person's surname: a copy made
+    /// under AnonymizeAll is `anonymized-tree`, any other is `private-tree`.
+    pub fn default_file_name(&self) -> String {
+        let stem = match self.mode {
+            PrivacyMode::AnonymizeAll => "anonymized-tree",
+            PrivacyMode::None | PrivacyMode::RedactLiving | PrivacyMode::ExcludeLiving => {
+                "private-tree"
+            }
+        };
+        format!("{stem}.{}", self.choice.extension())
     }
 
     /// Builds the private copy in the chosen format.
@@ -348,11 +357,13 @@ mod tests {
     }
 
     #[test]
-    fn suggested_names_use_the_chosen_format() {
+    fn suggested_names_never_come_from_the_open_file() {
         let mut d = PrivacyExportDialog::new();
-        assert_eq!(d.default_file_name("Smith"), "Smith-private.ged");
+        assert_eq!(d.default_file_name(), "private-tree.ged");
         d.choice = ExportChoice::Pdf;
-        assert_eq!(d.default_file_name("Smith"), "Smith-private.pdf");
+        assert_eq!(d.default_file_name(), "private-tree.pdf");
+        d.mode = PrivacyMode::AnonymizeAll;
+        assert_eq!(d.default_file_name(), "anonymized-tree.pdf");
     }
 
     #[test]

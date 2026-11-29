@@ -113,9 +113,10 @@ other data (`lineage_core::validation`).
 **Export Private Copy…** (v0.4.10-alpha; File menu, and Data ribbon → Export → Private Copy…)
 writes a copy of the tree for sharing with living people hidden. The dialog offers GEDCOM 5.5.1,
 GEDCOM 7.0, SVG, PNG and PDF, and three modes: **Redact living** (default: a living person stays
-in the tree as “Living” with dates, places, notes, house and title cleared, and their links are
-kept), **Exclude living** (living people and their links are left out), and **Anonymize everyone**
-(each person is “Person #N” with every fact cleared; the family shape is kept). Living status is
+in the tree as “Living” with their name, dates, places, notes, sex, house, title and ruler flag
+cleared; their family links are kept, with marriage details on those links cleared), **Exclude
+living** (living people and every link to them are left out), and **Anonymize everyone** (each
+person is “Person #N” with every fact and the ruler flag cleared; the family shape is kept). Living status is
 estimated from the dates alone and read conservatively: a non-empty death date means deceased; a
 birth date at least 110 years before today means deceased; a birth date that is readable and more
 recent means living; no readable birth date means presumed living. Each person has a tick box to

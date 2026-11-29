@@ -5590,17 +5590,10 @@ impl LineageApp {
     /// Asks where to write the private copy, then writes it. Returns true
     /// when a file was written.
     fn privacy_export_save(&mut self, dialog: &PrivacyExportDialog) -> bool {
-        let stem = self
-            .path
-            .as_deref()
-            .or(self.import_source.as_deref())
-            .and_then(Path::file_stem)
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Family".into());
         let ext = dialog.choice.extension();
         let mut picker = rfd::FileDialog::new()
             .set_title("Export Private Copy")
-            .set_file_name(dialog.default_file_name(&stem))
+            .set_file_name(dialog.default_file_name())
             .add_filter(dialog.choice.label(), &[ext]);
         if let Some(dir) = self.current_dir() {
             picker = picker.set_directory(dir);

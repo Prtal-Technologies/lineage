@@ -24,14 +24,15 @@
 //! # Modes
 //!
 //! * [`PrivacyMode::RedactLiving`]: a living person keeps their place in the
-//!   graph but is shown as `Living`, with every fact and extension cleared.
-//!   Marriage details and extensions on links touching them are cleared; the
-//!   links themselves are kept.
+//!   graph but is shown as `Living`, with every fact, name part, ruler flag and
+//!   extension cleared. Marriage details and extensions on links touching them
+//!   are cleared, and so are document-level extensions; the links themselves
+//!   are kept.
 //! * [`PrivacyMode::ExcludeLiving`]: living people and every link touching
 //!   them are removed from the copy.
 //! * [`PrivacyMode::AnonymizeAll`]: every person is named `Person #N` (N in
 //!   ascending id order) and loses dates, places, notes, sex, house, title,
-//!   name parts and extensions; all marriage details and document-level
+//!   name parts, the ruler flag and extensions; all marriage details and document-level
 //!   extensions are cleared. Topology is kept.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -356,12 +357,16 @@ pub fn sanitize(doc: &TreeDocument, opts: &PrivacyOptions) -> SanitizedTree {
                 }
             }
             clear_links_touching(&mut out, &hidden);
+            // Unknown document-level fields may describe the living too.
+            out.extensions = DocumentExtensions::default();
         }
         PrivacyMode::ExcludeLiving => {
             // One pass over the links, rather than a removal per person.
             let keep: BTreeSet<PersonId> =
                 doc.person_ids().filter(|id| !hidden.contains(id)).collect();
             out = doc.subset(&keep);
+            // As above: no unknown document-level field survives the copy.
+            out.extensions = DocumentExtensions::default();
         }
         PrivacyMode::AnonymizeAll => {
             let ids: Vec<PersonId> = out.person_ids().collect();
@@ -399,8 +404,8 @@ fn redact_person(p: &mut Person) {
     p.extensions = Extensions::new();
 }
 
-/// Renames a person to `Person #n` and clears every fact, keeping the
-/// ruler flag (which carries no identity).
+/// Renames a person to `Person #n` and clears every fact, including the
+/// ruler flag: a ruler's place in a succession can point to who they are.
 fn anonymize_person(p: &mut Person, n: usize) {
     let d = &mut p.data;
     d.name = format!("{ANONYMIZED_NAME_PREFIX}{n}");
@@ -413,6 +418,7 @@ fn anonymize_person(p: &mut Person, n: usize) {
     d.notes.clear();
     d.house.clear();
     d.title.clear();
+    d.is_ruler = false;
     p.extensions = Extensions::new();
 }
 

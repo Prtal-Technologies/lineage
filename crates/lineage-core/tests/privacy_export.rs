@@ -197,12 +197,12 @@ const EXCLUDED: &str = r#"{
   "parent_child": [], "partners": []
 }"#;
 
-/// AnonymizeAll: every name is `Person #N`, every fact is gone, ruler flag
-/// kept, topology kept.
+/// AnonymizeAll: every name is `Person #N`, every fact is gone, the ruler
+/// flag is cleared too, topology kept.
 const ANONYMIZED: &str = r#"{
   "format": "lineage", "version": 2,
   "people": [
-    {"id": 1, "name": "Person #1", "is_ruler": true},
+    {"id": 1, "name": "Person #1"},
     {"id": 2, "name": "Person #2"},
     {"id": 3, "name": "Person #3"}
   ],
@@ -455,4 +455,83 @@ fn the_export_report_describes_the_copy() {
     assert_eq!(export.report.removed_people, 2);
     assert!(export.notes.is_empty());
     assert_eq!(export.report.people_in_output(), 1);
+}
+
+#[test]
+fn name_parts_of_the_living_never_reach_the_copy() {
+    // Structured name parts are a second copy of the name: they must be
+    // cleared too, or a living person's surname survives RedactLiving.
+    let mut doc = TreeDocument::new();
+    let id = doc
+        .add_person(PersonData {
+            birth: "1990".into(),
+            ..PersonData::default()
+        })
+        .unwrap();
+    {
+        let data = doc.person_data_mut(id).unwrap();
+        data.set_name_part(lineage_core::NamePart::Given, "CANARYPARTGIVEN");
+        data.set_name_part(lineage_core::NamePart::Surname, "CANARYPARTSURN");
+    }
+    assert!(doc.person(id).unwrap().data.has_name_override());
+
+    let redacted = sanitize_privacy(&doc, &opts(PrivacyMode::RedactLiving)).document;
+    let data = &redacted.person(id).unwrap().data;
+    assert_eq!(data.name, "Living");
+    assert!(!data.has_name_override(), "redacted name parts are cleared");
+
+    let anonymized = sanitize_privacy(&doc, &opts(PrivacyMode::AnonymizeAll)).document;
+    let data = &anonymized.person(id).unwrap().data;
+    assert_eq!(data.name, "Person #1");
+    assert!(
+        !data.has_name_override(),
+        "anonymized name parts are cleared"
+    );
+
+    for mode in [PrivacyMode::RedactLiving, PrivacyMode::AnonymizeAll] {
+        for format in [
+            PrivateFormat::Gedcom(GedcomVersion::V551),
+            PrivateFormat::Gedcom(GedcomVersion::V70),
+            PrivateFormat::Image(ExportFormat::Svg),
+        ] {
+            let bytes = private_bytes(&doc, mode, format);
+            for canary in ["CANARYPARTGIVEN", "CANARYPARTSURN"] {
+                assert!(
+                    !contains_bytes(&bytes, canary),
+                    "{mode:?} {format:?} leaks {canary}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn document_fields_and_ruler_flags_of_the_living_never_survive() {
+    // Unknown document-level fields can describe anyone, so every mode that
+    // changes the copy clears them. A full copy keeps them (the control).
+    assert!(!sanitize_privacy(&source(), &opts(PrivacyMode::None))
+        .document
+        .extensions()
+        .is_empty());
+    for mode in [
+        PrivacyMode::RedactLiving,
+        PrivacyMode::ExcludeLiving,
+        PrivacyMode::AnonymizeAll,
+    ] {
+        let copy = sanitize_privacy(&source(), &opts(mode)).document;
+        assert!(
+            copy.extensions().is_empty(),
+            "{mode:?} keeps document fields"
+        );
+    }
+    // Ada is a living ruler: neither her redaction nor her anonymized
+    // entry keeps the flag.
+    let ada = lineage_core::PersonId(1);
+    for mode in [PrivacyMode::RedactLiving, PrivacyMode::AnonymizeAll] {
+        let copy = sanitize_privacy(&source(), &opts(mode)).document;
+        assert!(
+            !copy.person(ada).unwrap().data.is_ruler,
+            "{mode:?} keeps the ruler flag"
+        );
+    }
 }

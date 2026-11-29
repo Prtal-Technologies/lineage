@@ -651,6 +651,11 @@ struct CanvasLayout {
     succession_segments: usize,
     /// Subtitle ("title · house") lines drawn: person, text, screen rect.
     subtitles: Vec<(PersonId, String, Rect)>,
+    /// Cards painted this frame (everything else was viewport-culled).
+    painted_cards: Vec<PersonId>,
+    /// Partner connectors and parent→child junctions painted this frame.
+    painted_partner_links: usize,
+    painted_junctions: usize,
 }
 
 /// Width of the ribbon search field: wide enough for its hint text.
@@ -4124,12 +4129,25 @@ impl LineageApp {
         let to_s = |r: lineage_core::Rect| cam.rect_to_screen(canvas, r);
         // Connectors of the relationship path, drawn over the others.
         let mut path_segments: Vec<[Pos2; 2]> = Vec::new();
+        // Viewport culling: only cards and connectors whose world bounds
+        // meet the visible world rect are painted or have text laid out,
+        // so a 10,000-person tree costs what the visible part costs.
+        let view = cam.visible_world(canvas, CULL_MARGIN_PX);
 
         // --- edges: partners
         for (a, b) in self.doc.partner_links() {
             let (Some(ra), Some(rb)) = (self.layout.rect(a), self.layout.rect(b)) else {
                 continue;
             };
+            // The connector (straight or diagonal) lies within both cards'
+            // bounding box.
+            if !ra.union(&rb).intersects(&view) {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.canvas_layout.painted_partner_links += 1;
+            }
             let (sa, sb) = (to_s(ra), to_s(rb));
             let (l, r) = if sa.center().x <= sb.center().x {
                 (sa, sb)
@@ -4154,6 +4172,13 @@ impl LineageApp {
         // --- edges: parent → child buses, one lane per junction
         let to_p = |(x, y): (f32, f32)| cam.to_screen(canvas, pos2(x, y));
         for j in &self.layout.junctions {
+            if !junction_bounds(&self.layout, j).is_some_and(|b| b.intersects(&view)) {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.canvas_layout.painted_junctions += 1;
+            }
             let bus_y = cam.to_screen(canvas, pos2(0.0, j.bus_y)).y;
             let tops: Vec<Pos2> = j
                 .children
@@ -4216,12 +4241,15 @@ impl LineageApp {
         let hover_world = resp.hover_pos().map(|p| cam.to_world(canvas, p));
         let hovered = hover_world.and_then(|w| self.layout.hit_test(w.x, w.y));
         for person in self.doc.people() {
-            let Some(r) = self.layout.rect(person.id).map(to_s) else {
+            let Some(world) = self.layout.rect(person.id) else {
                 continue;
             };
-            if !r.intersects(canvas) {
+            if !world.intersects(&view) {
                 continue;
             }
+            #[cfg(test)]
+            self.canvas_layout.painted_cards.push(person.id);
+            let r = to_s(world);
             let selected = self.selected == Some(person.id);
             let is_hit = hits.contains(&person.id);
             let on_path = highlight
@@ -6500,6 +6528,9 @@ fn ribbon_action_hint(action: MenuAction, theme: Theme) -> String {
 
 /// Cards show their text (and collapse badges) from this zoom up.
 const CARD_TEXT_MIN_ZOOM: f32 = 0.25;
+/// Screen pixels the culling rect extends past the canvas, so strokes
+/// and highlight outlines straddling the edge are never clipped early.
+const CULL_MARGIN_PX: f32 = 8.0;
 /// How fast a minimap click glides the camera (per second, exponential).
 const MINIMAP_GLIDE_RATE: f32 = 14.0;
 /// Largest size of the minimap.
@@ -7086,6 +7117,27 @@ struct PathHighlight {
     parent_child: BTreeSet<(PersonId, PersonId)>,
     /// Lower id first.
     partners: BTreeSet<(PersonId, PersonId)>,
+}
+
+/// World bounding box of everything junction `j` can draw: its parents'
+/// and children's cards (highlight segments start and end there), its
+/// drops and its bus. `None` if it touches nothing laid out.
+fn junction_bounds(layout: &TreeLayout, j: &lineage_core::Junction) -> Option<lineage_core::Rect> {
+    let cards = j
+        .parents
+        .iter()
+        .chain(&j.children)
+        .filter_map(|id| layout.rect(*id));
+    let points = j
+        .drops
+        .iter()
+        .map(|&(x, y)| lineage_core::Rect::new(x, y, 0.0, 0.0))
+        .chain(
+            j.drops
+                .first()
+                .map(|&(x, _)| lineage_core::Rect::new(x, j.bus_y, 0.0, 0.0)),
+        );
+    cards.chain(points).reduce(|a, b| a.union(&b))
 }
 
 /// World-space segments highlighting the parent → child links of `edges`
@@ -10650,7 +10702,7 @@ mod tests {
             Some(release) => assert_eq!(lineage_core::APP_VERSION, release),
             None => {
                 assert_eq!(lineage_core::APP_VERSION, env!("CARGO_PKG_VERSION"));
-                assert_eq!(lineage_core::APP_VERSION, "0.4.8-alpha");
+                assert_eq!(lineage_core::APP_VERSION, "0.4.9-alpha");
             }
         }
         let mut app = LineageApp::new(None);
@@ -11977,6 +12029,74 @@ mod tests {
         let new = app.selected.unwrap();
         assert!(app.view.is_visible(new));
         assert!(!app.collapsed.contains(&f.me));
+    }
+
+    #[test]
+    fn canvas_culls_offscreen_cards_and_connectors() {
+        let ctx = egui::Context::default();
+        let mut app = LineageApp::new(None);
+        app.replace_document(lineage_core::synthetic::generate(2_000, 11), None);
+        // Fit All (requested by replace_document): the whole tree is in
+        // view, so nothing is culled.
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        let cl = &app.canvas_layout;
+        assert_eq!(cl.painted_cards.len(), 2_000, "fit all paints everyone");
+        assert_eq!(cl.painted_junctions, app.layout.junctions.len());
+        assert_eq!(cl.painted_partner_links, app.doc.partner_links().count());
+
+        // Zoom in on one person: only cards near them are painted.
+        let target = app.doc.person_ids().nth(1_000).unwrap();
+        let r = app.layout.rect(target).unwrap();
+        let (cx, cy) = r.center();
+        app.camera = Camera {
+            center: pos2(cx, cy),
+            zoom: 1.0,
+        };
+        run_frame(&mut app, &ctx, vec![]);
+        let canvas = app.canvas_layout.canvas.unwrap();
+        let painted: BTreeSet<PersonId> = app.canvas_layout.painted_cards.iter().copied().collect();
+        assert!(painted.contains(&target), "the on-screen card renders");
+        assert!(
+            !painted.is_empty() && painted.len() < 200,
+            "{} of 2000 cards painted",
+            painted.len()
+        );
+        let margin = CULL_MARGIN_PX + 1.0;
+        for id in app.doc.person_ids() {
+            let screen = app
+                .camera
+                .rect_to_screen(canvas, app.layout.rect(id).unwrap());
+            let on_screen = screen.intersects(canvas);
+            if on_screen {
+                assert!(painted.contains(&id), "visible card {id} must be painted");
+            } else if !screen.intersects(canvas.expand(margin)) {
+                assert!(!painted.contains(&id), "off-screen card {id} was painted");
+            }
+        }
+        let cl = &app.canvas_layout;
+        assert!(cl.painted_junctions > 0 && cl.painted_junctions < app.layout.junctions.len() / 4);
+        assert!(cl.painted_partner_links < app.doc.partner_links().count() / 4);
+        // Every junction or partner connector that crosses the canvas is
+        // still drawn: none of a visible card's links are dropped.
+        for (a, b) in app.doc.partner_links() {
+            let ra = app
+                .camera
+                .rect_to_screen(canvas, app.layout.rect(a).unwrap());
+            let rb = app
+                .camera
+                .rect_to_screen(canvas, app.layout.rect(b).unwrap());
+            if ra.intersects(canvas) && rb.intersects(canvas) {
+                assert!(painted.contains(&a) && painted.contains(&b));
+            }
+        }
+
+        // Panning far away from the tree paints nothing.
+        app.camera.center = pos2(-1.0e6, -1.0e6);
+        run_frame(&mut app, &ctx, vec![]);
+        let cl = &app.canvas_layout;
+        assert!(cl.painted_cards.is_empty());
+        assert_eq!((cl.painted_junctions, cl.painted_partner_links), (0, 0));
     }
 
     #[test]

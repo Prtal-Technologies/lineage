@@ -17,6 +17,15 @@ cargo run --release -p lineage-app -- path/to/tree.lineage
 
 `Cargo.lock` is committed; CI and release builds use `--locked`.
 
+Large trees: `lineage_core::synthetic` generates deterministic multi-generational test trees of
+any size, and `cargo test --release -p lineage-core --test large_tree_baseline -- --ignored
+--nocapture` times layout, search, validation, duplicate scanning and save/load at 1,000, 5,000
+and 10,000 people. Measured numbers and targets are in
+[docs/architecture/performance-baseline.md](docs/architecture/performance-baseline.md). Before a
+release, run the manual
+[cross-platform smoke checklist](docs/qa/cross-platform-smoke-checklist.md) on Windows, Linux
+and macOS.
+
 ## CI and releases
 
 CI runs on Forgejo Actions (`.forgejo/workflows/`). `ci.yml` runs `cargo test --locked --workspace` and `cargo clippy --locked --workspace --all-targets -- -D warnings` on the `ubuntu-latest` and `macos-arm64` runners for pushes to `develop`/`main` and for pull requests. Forgejo has no Windows runner, so Windows is covered by the release cross-build only.

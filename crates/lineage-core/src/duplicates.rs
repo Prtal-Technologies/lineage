@@ -297,7 +297,7 @@ struct Scan<'a> {
     /// scan compares one person with all their partners in a row.
     relatives: Option<(PersonId, BTreeSet<PersonId>)>,
     /// Parents and children of everyone, indexed once when first needed
-    /// ([`TreeDocument::parents_of`] scans every link on each call).
+    /// so walks need no per-step allocation.
     family: Option<Family>,
     out: Vec<DuplicateCandidate>,
     total: usize,
@@ -564,13 +564,16 @@ fn compare(x: &Features, y: &Features) -> Option<DuplicateCandidate> {
     let mut conflict = false;
     let mut reasons = Vec::new();
 
+    // Conflicting surnames reject most pairs of a large tree: check them
+    // before the given names so those pairs cost no string formatting.
+    let surname = compare_surname(x, y)?;
     let (s, reason) = compare_given(x, y)?;
     // A typo or an initial alone is too weak: such pairs also need an
     // agreeing date or place.
     let mut exact_name = s >= 40;
     score += s;
     reasons.push(reason);
-    if let Some((s, reason)) = compare_surname(x, y)? {
+    if let Some((s, reason)) = surname {
         exact_name &= s >= 40;
         score += s;
         reasons.push(reason);

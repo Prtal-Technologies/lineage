@@ -627,8 +627,7 @@ fn build(doc: &TreeDocument, plan: &MergePlan) -> Result<(TreeDocument, MergePre
             }
         }
     }
-    out.parent_child = parent_child;
-    out.partners = partners;
+    out.replace_links(parent_child, partners);
     out.extensions.parent_links = parent_ext;
     out.extensions.partner_links = partner_ext;
 

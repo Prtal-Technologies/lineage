@@ -11,6 +11,7 @@ mod menu;
 mod privacy_export;
 mod ribbon_icons;
 mod theme;
+mod timeline_view;
 
 use std::path::PathBuf;
 

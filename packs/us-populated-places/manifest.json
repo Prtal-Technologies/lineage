@@ -4,21 +4,21 @@
   "name": "US Populated Places (Census 2024)",
   "version": "1.0.0",
   "category": "gazetteer",
-  "description": "All 32,333 US incorporated places and census-designated places (states, DC and Puerto Rico) with coordinates.",
+  "description": "All 32,333 US incorporated places and census-designated places (states, DC and Puerto Rico) with coordinates and, where a place lies in one county, its county.",
   "author": "Lineage",
   "license": "Public domain (US Government work, 17 U.S.C. 105)",
-  "attribution": "Source: US Census Bureau, 2024 Gazetteer Files (https://www.census.gov/geographies/reference-files/time-series/geo/gazetteer-files.html). Public domain; not endorsed by the Census Bureau.",
+  "attribution": "Source: US Census Bureau, 2024 Gazetteer Files (https://www.census.gov/geographies/reference-files/time-series/geo/gazetteer-files.html). County: US Census Bureau, 2020 Census Place-by-County relationship file (https://www.census.gov/geographies/reference-files/time-series/geo/relationship-files.html). Public domain; not endorsed by the Census Bureau.",
   "min_app_version": "0.4.5-alpha",
   "files": [
     {
       "path": "README.md",
-      "sha256": "a70de14cbf643b44ba9d77fc705485d6d80eb5f2f15528f048f22ea89513a073",
-      "size": 1012
+      "sha256": "b149592fa672f839567ad05679eb3c642200c76950674cbf5fe6fe0d93e57f8e",
+      "size": 1505
     },
     {
       "path": "places.json",
-      "sha256": "3719035da327b59abfefc9dd2023d17b0502817fbfb5c86907337b063ea5d42e",
-      "size": 4004663
+      "sha256": "811cf77e4c5c59663b9a415b724f28d968bb2f4d49609c8bfbe65a30287115f1",
+      "size": 4790522
     }
   ]
 }

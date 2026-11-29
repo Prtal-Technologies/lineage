@@ -862,18 +862,22 @@ fn shipped_packs_load_and_answer_queries_quickly() {
         ),
         (
             "San Juan, Puerto Rico",
-            "San Juan, Puerto Rico, United States",
+            "San Juan, San Juan Municipio, Puerto Rico, United States",
             "zona urbana",
         ),
-        ("Eldon, Missouri", "Eldon, Missouri, United States", "city"),
+        (
+            "Eldon, Missouri",
+            "Eldon, Miller County, Missouri, United States",
+            "city",
+        ),
         (
             "Abanda",
-            "Abanda, Alabama, United States",
+            "Abanda, Chambers County, Alabama, United States",
             "census-designated place",
         ),
         (
             "Abbeville, SC",
-            "Abbeville, South Carolina, United States",
+            "Abbeville, Abbeville County, South Carolina, United States",
             "city",
         ),
         (
@@ -915,10 +919,14 @@ fn shipped_packs_load_and_answer_queries_quickly() {
     assert_eq!((c.lat, c.lon), (32.532237, -86.64644));
     assert_eq!(&*autauga.pack_id, COUNTIES);
 
-    // Every Eldon, with its state, from one prefix.
+    // Every Eldon, with its county and state, from one prefix.
     let eldons = suggest_places_with("Eldon", &[], index, LIMIT);
-    for state in ["Iowa", "Missouri", "Oklahoma"] {
-        let text = format!("Eldon, {state}, United States");
+    for place in [
+        "Wapello County, Iowa",
+        "Miller County, Missouri",
+        "Cherokee County, Oklahoma",
+    ] {
+        let text = format!("Eldon, {place}, United States");
         assert!(
             texts(&eldons).contains(&text.as_str()),
             "{:?}",
@@ -929,12 +937,15 @@ fn shipped_packs_load_and_answer_queries_quickly() {
     let nashville = suggest_places_with("Nashville, Tennessee", &[], index, LIMIT);
     let hit = nashville
         .iter()
-        .find(|s| s.text == "Nashville-Davidson, Tennessee, United States")
+        .find(|s| s.text == "Nashville-Davidson, Davidson County, Tennessee, United States")
         .unwrap_or_else(|| panic!("{:?}", texts(&nashville)));
-    assert_eq!(hit.matched_alias.as_deref(), Some("Nashville"));
+    // Its county now sets it apart from the base gazetteer's "Nashville,
+    // Davidson County"; the city name stays an alias.
+    let pack = hit.pack.as_ref().unwrap();
+    assert!(pack.aliases.iter().any(|a| a == "Nashville"), "{pack:?}");
     let ventura = suggest_places_with("Ventura", &[], index, LIMIT);
     assert!(
-        texts(&ventura).contains(&"San Buenaventura, California, United States"),
+        texts(&ventura).contains(&"San Buenaventura, Ventura County, California, United States"),
         "{:?}",
         texts(&ventura)
     );
@@ -965,7 +976,7 @@ fn shipped_packs_are_not_compiled_into_the_app() {
     assert_eq!(base.pack_len(), 0);
     assert!(base.len() < 10_000, "{}", base.len());
     for (query, text) in [
-        ("Abanda", "Abanda, Alabama, United States"),
+        ("Abanda", "Abanda, Chambers County, Alabama, United States"),
         ("Autauga County", "Autauga County, Alabama, United States"),
     ] {
         let found = suggest_places(query, &[], LIMIT);
@@ -973,12 +984,11 @@ fn shipped_packs_are_not_compiled_into_the_app() {
     }
 }
 
-/// The Census places pack has no counties, so "Tyler, Texas, United
-/// States" would repeat the base gazetteer's "Tyler, Smith County, Texas,
-/// United States". It is listed once, as the fuller name with the pack's
-/// details.
+/// The Census places pack names Tyler's county, as the base gazetteer's
+/// "Tyler, Smith County, Texas, United States" does, so Tyler is listed
+/// once, with the pack's details.
 #[test]
-fn shipped_county_less_places_do_not_repeat_base_places() {
+fn shipped_county_places_do_not_repeat_base_places() {
     let (_tmp, manager) = shipped_env();
     let load = lineage_core::load_gazetteer_packs(&manager);
     let index = &load.index;
@@ -994,4 +1004,81 @@ fn shipped_county_less_places_do_not_repeat_base_places() {
     assert_eq!(&*pack.pack_id, PLACES);
     assert_eq!(pack.kind.as_deref(), Some("city"));
     assert!(pack.coordinates.is_some());
+}
+
+/// A place lying in one county carries it (2020 Census Place-by-County), so
+/// same-named places read apart; one spanning several counties, or its own
+/// county equivalent, keeps the three-part name.
+#[test]
+fn shipped_places_carry_their_exact_county() {
+    let (_tmp, manager) = shipped_env();
+    let load = lineage_core::load_gazetteer_packs(&manager);
+    let index = &load.index;
+    let crocketts: Vec<String> = suggest_places_with("Crockett", &[], index, LIMIT)
+        .into_iter()
+        .map(|s| s.text)
+        .filter(|t| t.starts_with("Crockett, "))
+        .collect();
+    for (text, kind) in [
+        ("Crockett, Houston County, Texas, United States", "city"),
+        (
+            "Crockett, Contra Costa County, California, United States",
+            "census-designated place",
+        ),
+    ] {
+        assert_eq!(
+            crocketts.iter().filter(|t| *t == text).count(),
+            1,
+            "{text} once: {crocketts:?}"
+        );
+        let pack = index.pack_place(text).expect(text);
+        assert_eq!(&*pack.pack_id, PLACES, "{text}");
+        assert_eq!(pack.kind.as_deref(), Some(kind), "{text}");
+    }
+    // No county-less duplicate of a county-qualified Crockett.
+    for text in [
+        "Crockett, Texas, United States",
+        "Crockett, California, United States",
+    ] {
+        assert!(!crocketts.iter().any(|t| t == text), "{crocketts:?}");
+    }
+    // Alexandria, Virginia is an independent city, its own county equivalent.
+    assert!(index
+        .pack_place("Alexandria, Virginia, United States")
+        .is_some());
+
+    // The packaged places file: every county is a single clean level, and
+    // most places carry one.
+    let bytes = fs::read(shipped_pack(PLACES).join("places.json")).unwrap();
+    let data: Value = serde_json::from_slice(&bytes).unwrap();
+    let entries = data["entries"].as_array().unwrap();
+    let place = |name: &str, state: &str| {
+        entries
+            .iter()
+            .find(|e| e["name"] == name && e["admin1"] == state)
+            .unwrap_or_else(|| panic!("{name}, {state}"))
+    };
+    assert_eq!(place("Crockett", "Texas")["admin2"], "Houston County");
+    assert_eq!(
+        place("Crockett", "California")["admin2"],
+        "Contra Costa County"
+    );
+    // San Antonio spans Bexar, Comal and Medina counties: no single county.
+    assert!(place("San Antonio", "Texas").get("admin2").is_none());
+    // Connecticut places keep their historical county.
+    assert_eq!(
+        place("Ansonia", "Connecticut")["admin2"],
+        "New Haven County"
+    );
+    let with_county = entries.iter().filter(|e| e.get("admin2").is_some()).count();
+    assert!(with_county > 30_000, "{with_county}");
+    assert!(with_county < entries.len() - 1_000, "{with_county}");
+    for e in entries {
+        if let Some(c) = e.get("admin2") {
+            let c = c.as_str().unwrap();
+            assert!(!c.is_empty() && !c.contains(','), "{e}");
+            assert_ne!(Some(c), e["name"].as_str(), "{e}");
+            assert_ne!(Some(c), e["admin1"].as_str(), "{e}");
+        }
+    }
 }

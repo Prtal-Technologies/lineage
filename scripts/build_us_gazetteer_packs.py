@@ -6,6 +6,11 @@ Reads the US Census Bureau Gazetteer Files (tab-separated, public domain):
     2024_Gaz_counties_national.txt   counties and county equivalents
     2024_Gaz_place_national.txt      incorporated places and CDPs
 
+and the 2020 Census Place-by-County relationship file (pipe-separated,
+public domain), which gives each place its county:
+
+    national_place_by_county2020.txt
+
 and writes two Lineage data packs (`docs/architecture/gazetteer-packs.md`):
 
     packs/us-counties/{manifest.json,counties.json,README.md}
@@ -46,6 +51,7 @@ ATTRIBUTION = (
 )
 COUNTIES_FILE = f"{VINTAGE}_Gaz_counties_national.txt"
 PLACES_FILE = f"{VINTAGE}_Gaz_place_national.txt"
+PLACE_COUNTY_FILE = "national_place_by_county2020.txt"
 
 # USPS codes of the states, DC and the inhabited territories.
 STATES = {
@@ -160,12 +166,15 @@ def strip_suffix(name: str, suffix: str) -> str | None:
     return None
 
 
-def entry(name, kind, admin1, lat, lon, aliases=(), note=None, display=None) -> dict:
+def entry(name, kind, admin1, lat, lon, aliases=(), note=None, display=None,
+          admin2=None) -> dict:
     """A gazetteer entry with fields in a fixed order."""
     e = {"name": name, "kind": kind}
     if display is not None:
         e["display"] = display
     elif admin1 is not None:
+        if admin2 is not None:
+            e["admin2"] = admin2
         e["admin1"] = admin1
     if display is None:
         e["country"] = COUNTRY
@@ -180,7 +189,7 @@ def entry(name, kind, admin1, lat, lon, aliases=(), note=None, display=None) -> 
 
 
 def check_text(e: dict, where: str) -> None:
-    for field in ("name", "admin1", "country"):
+    for field in ("name", "admin2", "admin1", "country"):
         if field in e and ("," in e[field] or not e[field] or len(e[field]) > 300):
             raise SystemExit(f"{where}: bad {field} {e[field]!r}")
     for a in e.get("aliases", []):
@@ -276,7 +285,50 @@ def split_place(name: str, lsad: str, where: str) -> tuple[str, str, list[str], 
     return clean(base), kind, aliases, note
 
 
-def place_entries(rows: list[dict[str, str]]) -> list[dict]:
+def read_place_counties(path: Path) -> dict[str, set[tuple[str, str]]]:
+    """Place GEOID (STATEFP + PLACEFP) -> {(county GEOID, 2020 county name)}
+    from the 2020 Census Place-by-County relationship file."""
+    lines = [l for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    header = lines[0].split("|")
+    out: dict[str, set[tuple[str, str]]] = {}
+    for n, line in enumerate(lines[1:], start=2):
+        cols = line.split("|")
+        if len(cols) != len(header):
+            raise SystemExit(f"{path}:{n}: expected {len(header)} columns, got {len(cols)}")
+        r = dict(zip(header, (clean(c) for c in cols)))
+        out.setdefault(r["STATEFP"] + r["PLACEFP"], set()).add(
+            (r["STATEFP"] + r["COUNTYFP"], r["COUNTYNAME"]))
+    return out
+
+
+def place_county(geoid: str, name: str, state: str,
+                 place_counties: dict[str, set[tuple[str, str]]],
+                 county_names: dict[str, str]) -> str | None:
+    """The county (admin2) of a place lying in exactly one county, else None.
+
+    The county reads as in the `us-counties` pack (the 2024 name, which
+    keeps Puerto Rico's accents; "Alexandria city" is "Alexandria"). A
+    Connecticut place keeps its 2020 historical county, as Connecticut's
+    2024 county equivalents are planning regions. A county naming the place
+    itself or its state (Carson City, the District of Columbia, Guam, the
+    Virginia independent cities) is left out.
+    """
+    counties = place_counties.get(geoid, set())
+    if len(counties) != 1:
+        return None
+    county_geoid, county = next(iter(counties))
+    county = county_names.get(county_geoid, county)
+    county = strip_suffix(county, "city") or county
+    if county in (name, state):
+        return None
+    return county
+
+
+def place_entries(rows: list[dict[str, str]],
+                  place_counties: dict[str, set[tuple[str, str]]] | None = None,
+                  county_names: dict[str, str] | None = None) -> list[dict]:
+    place_counties = place_counties or {}
+    county_names = county_names or {}
     built = []
     for r in sorted(rows, key=lambda r: r["GEOID"]):
         where = f"place {r['GEOID']}"
@@ -284,15 +336,18 @@ def place_entries(rows: list[dict[str, str]]) -> list[dict]:
         name, kind, aliases, note = split_place(r["NAME"], r["LSAD"], where)
         lat = coordinate(r["INTPTLAT"], -90, 90, where)
         lon = coordinate(r["INTPTLONG"], -180, 180, where)
-        e = entry(name, kind, state, lat, lon, aliases=aliases, note=note)
+        county = place_county(r["GEOID"], name, state, place_counties, county_names)
+        e = entry(name, kind, state, lat, lon, aliases=aliases, note=note,
+                  admin2=county)
         built.append((r, e))
 
     # Lineage drops a place whose canonical text repeats an earlier one.
-    # Places that would collide within a state keep the Census name
-    # ("Midway town" next to "Midway CDP"); where the Census itself
-    # repeats a name in one state (places in different counties, which the
-    # place file does not record) the internal point is added, rather than
-    # guessing a county. The clean name stays an alias in both cases.
+    # The county already tells most same-named places of a state apart.
+    # Places that would still collide (in one county, or with no single
+    # county) keep the Census name ("Midway town" next to "Midway CDP");
+    # where the Census itself repeats a name the internal point is added,
+    # rather than guessing a county. The clean name stays an alias in both
+    # cases.
     def rename(r, e, located):
         census = clean(r["NAME"].replace(",", " "))
         if located:
@@ -300,7 +355,8 @@ def place_entries(rows: list[dict[str, str]]) -> list[dict]:
             ew = "E" if e["lon"] >= 0 else "W"
             census += f" ({abs(e['lat']):.2f}°{ns} {abs(e['lon']):.2f}°{ew})"
         return entry(census, e["kind"], e["admin1"], e["lat"], e["lon"],
-                     aliases=[e["name"], *e.get("aliases", [])], note=e.get("note"))
+                     aliases=[e["name"], *e.get("aliases", [])], note=e.get("note"),
+                     admin2=e.get("admin2"))
 
     def counts(items):
         c: dict[str, int] = {}
@@ -354,7 +410,8 @@ def readme(title: str, body: str) -> bytes:
     return (f"# {title}\n\n{body.strip()}\n").encode("utf-8")
 
 
-def manifest(pack_id, name, description, files: dict[str, bytes]) -> bytes:
+def manifest(pack_id, name, description, files: dict[str, bytes],
+             attribution: str = ATTRIBUTION) -> bytes:
     m = {
         "pack_format_version": 1,
         "id": pack_id,
@@ -364,7 +421,7 @@ def manifest(pack_id, name, description, files: dict[str, bytes]) -> bytes:
         "description": description,
         "author": AUTHOR,
         "license": LICENSE,
-        "attribution": ATTRIBUTION,
+        "attribution": attribution,
         "min_app_version": MIN_APP_VERSION,
         "files": [
             {"path": p, "sha256": hashlib.sha256(b).hexdigest(), "size": len(b)}
@@ -387,8 +444,12 @@ that `manifest.json` keeps the exact SHA-256 and size of every file.
 
 
 def build(census_dir: Path) -> dict[str, dict[str, bytes]]:
-    counties = county_entries(read_tsv(census_dir / COUNTIES_FILE))
-    places = place_entries(read_tsv(census_dir / PLACES_FILE))
+    county_rows = read_tsv(census_dir / COUNTIES_FILE)
+    counties = county_entries(county_rows)
+    places = place_entries(read_tsv(census_dir / PLACES_FILE),
+                           read_place_counties(census_dir / PLACE_COUNTY_FILE),
+                           {r["GEOID"]: r["NAME"] for r in county_rows})
+    in_county = sum(1 for e in places if "admin2" in e)
     common = COMMON_README.format(vintage=VINTAGE)
 
     c_files = {
@@ -407,10 +468,19 @@ jurisdiction, for example `Autauga County, Alabama, United States`.
 All {len(places):,} US populated places of the {VINTAGE} Census Gazetteer:
 incorporated cities, towns, villages and boroughs, census-designated places
 (CDPs) and Puerto Rico comunidades and zonas urbanas. The Census suffix becomes
-the place's kind (`Abbeville city` is `Abbeville, Alabama, United States`, a
-city); places that would otherwise read the same in one state keep their Census
-name. Census places carry no county, so pair this pack with `us-counties` for
-county-level jurisdictions.
+the place's kind (`Abbeville city` is `Abbeville, Henry County, Alabama, United
+States`, a city).
+
+The county comes from the 2020 Census Place-by-County relationship file
+(`{PLACE_COUNTY_FILE}`, public domain). The {in_county:,} places lying in
+exactly one county carry it (`Crockett, Houston County, Texas, United States`;
+Connecticut places keep their historical county); the other
+{len(places) - in_county:,} have none: places spanning several counties
+(`San Antonio, Texas, United States`), places missing from the 2020 file, and
+places that are their own county equivalent (`Alexandria, Virginia, United
+States`, an independent city). Places that
+would otherwise read the same keep their Census name. Pair this pack with
+`us-counties` for county-level jurisdictions.
 {common}"""),
     }
     return {
@@ -426,7 +496,12 @@ county-level jurisdictions.
             "manifest.json": manifest(
                 "us-populated-places", "US Populated Places (Census 2024)",
                 f"All {len(places):,} US incorporated places and census-designated "
-                "places (states, DC and Puerto Rico) with coordinates.", p_files),
+                "places (states, DC and Puerto Rico) with coordinates and, "
+                "where a place lies in one county, its county.", p_files,
+                attribution=ATTRIBUTION[:-len(" Public domain; not endorsed by the Census Bureau.")]
+                + " County: US Census Bureau, 2020 Census Place-by-County relationship file "
+                "(https://www.census.gov/geographies/reference-files/time-series/geo/relationship-files.html). "
+                "Public domain; not endorsed by the Census Bureau."),
         },
     }
 
@@ -434,7 +509,8 @@ county-level jurisdictions.
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--census-dir", type=Path, required=True,
-                    help=f"folder holding {COUNTIES_FILE} and {PLACES_FILE}")
+                    help=f"folder holding {COUNTIES_FILE}, {PLACES_FILE} "
+                         f"and {PLACE_COUNTY_FILE}")
     ap.add_argument("--out", type=Path,
                     default=Path(__file__).resolve().parent.parent / "packs",
                     help="packs folder (default: the repository's packs/)")

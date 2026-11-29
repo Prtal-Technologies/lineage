@@ -12482,8 +12482,8 @@ mod tests {
     }
 
     /// With the shipped US packs enabled, typing "Crockett" into the narrow
-    /// Inspector's Birth place shows the California and Texas places and
-    /// the counties as one-line rows inside the popup, instead of the first
+    /// Inspector's Birth place shows the California and Texas places, each
+    /// with its county, and the counties as one-line rows inside the popup, instead of the first
     /// name wrapped letter by letter and filling the whole popup.
     #[test]
     fn shipped_pack_suggestions_render_on_one_line_each() {
@@ -12499,14 +12499,20 @@ mod tests {
         let s = app.place_completer().suggest("Crockett");
         let ca = s
             .iter()
-            .find(|s| s.text.starts_with("Crockett, California"))
-            .expect("Crockett, California suggested");
+            .find(|s| s.text == "Crockett, Contra Costa County, California, United States")
+            .expect("Crockett, Contra Costa County, California suggested");
         assert_eq!(place_suggestion_description(ca).as_deref(), Some("CDP"));
         let tx = s
             .iter()
-            .find(|s| s.text.starts_with("Crockett, Texas"))
-            .expect("Crockett, Texas suggested");
+            .find(|s| s.text == "Crockett, Houston County, Texas, United States")
+            .expect("Crockett, Houston County, Texas suggested");
         assert_eq!(place_suggestion_description(tx).as_deref(), Some("city"));
+        for county_less in ["Crockett, California", "Crockett, Texas"] {
+            assert!(
+                !s.iter().any(|s| s.text.starts_with(county_less)),
+                "no county-less {county_less}"
+            );
+        }
 
         let ctx = egui::Context::default();
         app.selected = Some(a);
@@ -12542,8 +12548,8 @@ mod tests {
             .collect();
         let row_height = ctx.fonts_mut(|f| f.row_height(&egui::FontId::proportional(14.0)));
         for want in [
-            "Crockett, California",
-            "Crockett, Texas",
+            "Crockett, Contra Costa County, California, United States",
+            "Crockett, Houston County, Texas, United States",
             "Crockett County, Tennessee",
             "Crockett County, Texas",
         ] {

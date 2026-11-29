@@ -21,7 +21,10 @@ use lineage_core::{
     TreeError, TreeLayout, TreeLayoutEngine, TreeView, DEFAULT_CANDIDATE_LIMIT, FILE_EXTENSION,
     GEDCOM_EXTENSION, MAX_PARENTS, MAX_RELATIONSHIP_PATHS,
 };
-use lineage_core::{validate_with, Severity, ValidationIssue, ValidationOptions, ValidationReport};
+use lineage_core::{
+    validate_with, Severity, TimelineData, TimelineRow, TimelineScope, ValidationIssue,
+    ValidationOptions, ValidationReport,
+};
 
 use crate::camera::Camera;
 use crate::menu::MenuAction;
@@ -31,6 +34,7 @@ use crate::privacy_export::{
 };
 use crate::ribbon_icons::{self, IconColors, RibbonIcon};
 use crate::theme::{Palette, Theme};
+use crate::timeline_view::{self, YearScale};
 
 const FIT_MARGIN: f32 = 40.0;
 
@@ -471,7 +475,13 @@ const EXPLORE_GROUPS: &[RibbonGroup] = &[
         dynasty::RIBBON,
         &[RibbonItem::Succession, RibbonItem::HouseFilter],
     ),
-    group("Overview", &[RibbonItem::Action(MenuAction::ToggleMinimap)]),
+    group(
+        "Overview",
+        &[
+            RibbonItem::Action(MenuAction::ToggleMinimap),
+            RibbonItem::Action(MenuAction::Timeline),
+        ],
+    ),
 ];
 
 const DATA_GROUPS: &[RibbonGroup] = &[
@@ -813,6 +823,8 @@ pub struct LineageApp {
     relationship: Option<RelationshipPanel>,
     /// The open "Validate Tree" diagnostics window, if any.
     validation: Option<ValidationPanel>,
+    /// The open "Timeline" lifespan window, if any.
+    timeline: Option<TimelinePanel>,
     /// Frame the highlighted relationship path on the next canvas frame.
     fit_path_requested: bool,
     /// Active ribbon tab and whether its body is collapsed.
@@ -965,6 +977,7 @@ impl LineageApp {
             merge: None,
             relationship: None,
             validation: None,
+            timeline: None,
             fit_path_requested: false,
             ribbon: Ribbon::default(),
             #[cfg(test)]
@@ -1058,6 +1071,7 @@ impl LineageApp {
         self.pan_target = None;
         self.reset_duplicates();
         self.reset_relationship();
+        self.reset_timeline();
         self.merge = None;
         self.refresh_search();
     }
@@ -1941,6 +1955,7 @@ impl LineageApp {
             MenuAction::FindDuplicates => self.request_duplicate_scan(),
             MenuAction::FindRelationship => self.open_relationship_finder(),
             MenuAction::ValidateTree => self.open_validation(),
+            MenuAction::Timeline => self.open_timeline(),
             MenuAction::FitAll => self.fit_requested = true,
             MenuAction::ZoomIn => self.request_zoom(KEY_ZOOM_STEP),
             MenuAction::ZoomOut => self.request_zoom(1.0 / KEY_ZOOM_STEP),
@@ -3030,6 +3045,105 @@ impl LineageApp {
         if self.duplicates.is_some() {
             self.request_duplicate_scan();
         }
+    }
+
+    // ----- timeline -------------------------------------------------------
+
+    /// Opens the "Timeline" window, or keeps it open as the user shaped it.
+    /// The scope starts on the selected person's family (or the Home Person's
+    /// when nobody is selected), or on the whole tree when there is neither.
+    fn open_timeline(&mut self) {
+        if self.timeline.is_some() {
+            return;
+        }
+        let anchor = self.selected.or(self.doc.home_person());
+        let scope = if anchor.is_some() {
+            TimelineScope::SelectedFamily
+        } else {
+            TimelineScope::WholeTree
+        };
+        self.timeline = Some(TimelinePanel {
+            scope,
+            anchor,
+            data: None,
+            #[cfg(test)]
+            layout: TimelineLayout::default(),
+        });
+    }
+
+    /// Forgets the anchor and the computed data when the tree is replaced:
+    /// the old anchor's id names someone in the old tree. The new tree's Home
+    /// Person becomes the anchor.
+    fn reset_timeline(&mut self) {
+        let home = self.doc.home_person();
+        if let Some(panel) = &mut self.timeline {
+            panel.anchor = home;
+            panel.data = None;
+        }
+    }
+
+    fn apply_timeline_action(&mut self, action: TimelineAction) {
+        match action {
+            TimelineAction::Scope(scope) => {
+                if let Some(panel) = &mut self.timeline {
+                    panel.scope = scope;
+                }
+            }
+            TimelineAction::UseSelected => {
+                let selected = self.selected;
+                if let Some(panel) = &mut self.timeline {
+                    panel.anchor = selected;
+                }
+            }
+            TimelineAction::Jump(id) => self.jump_to(id),
+        }
+    }
+
+    /// The non-modal "Timeline" window. It only reads the document. A click
+    /// on a person selects them and centres the tree canvas on them.
+    fn timeline_panel(&mut self, ctx: &egui::Context) {
+        let Some(mut panel) = self.timeline.take() else {
+            return;
+        };
+        if panel.anchor.is_some_and(|a| !self.doc.contains(a)) {
+            panel.anchor = None;
+        }
+        let key = (self.revision, panel.scope, panel.anchor);
+        if panel.data.as_ref().is_none_or(|(k, _)| *k != key) {
+            let data = TimelineData::compute(&self.doc, panel.scope, panel.anchor);
+            panel.data = Some((key, data));
+        }
+        #[cfg(test)]
+        {
+            panel.layout = TimelineLayout::default();
+        }
+        let pal = self.palette();
+        let selected = self.selected;
+        let doc = &self.doc;
+        let mut open = true;
+        let mut action = None;
+        egui::Window::new("Timeline")
+            .id(egui::Id::unique("timeline_window"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(780.0)
+            .default_height(460.0)
+            .show(ctx, |ui| {
+                action = timeline_body(ui, pal, &mut panel, doc, selected);
+            });
+        if !open {
+            self.close_timeline();
+            return;
+        }
+        self.timeline = Some(panel);
+        if let Some(action) = action {
+            self.apply_timeline_action(action);
+        }
+    }
+
+    fn close_timeline(&mut self) {
+        self.timeline = None;
     }
 
     // ----- tree validation ------------------------------------------------
@@ -6296,6 +6410,7 @@ impl LineageApp {
         self.merge_dialog(ctx);
         self.relationship_panel(ctx);
         self.validation_panel(ctx);
+        self.timeline_panel(ctx);
         self.warnings_panel(ctx);
         self.about_dialog(ctx);
         self.modules_dialog(ctx);
@@ -6627,6 +6742,7 @@ fn ribbon_item_icon(item: RibbonItem, theme: Theme) -> RibbonIcon {
             MenuAction::FindRelationship => RibbonIcon::FindRelationship,
             MenuAction::FindDuplicates => RibbonIcon::FindDuplicates,
             MenuAction::ValidateTree => RibbonIcon::ValidateTree,
+            MenuAction::Timeline => RibbonIcon::Timeline,
             MenuAction::ImportGedcom => RibbonIcon::ImportGedcom,
             MenuAction::ExportGedcom => RibbonIcon::ExportGedcom,
             MenuAction::ExportPrivate => RibbonIcon::PrivateCopy,
@@ -6918,6 +7034,7 @@ fn ribbon_item_label(item: RibbonItem, theme: Theme, zoom: f32) -> String {
             MenuAction::FindRelationship => "Find Relationship…".into(),
             MenuAction::FindDuplicates => "Find Duplicates…".into(),
             MenuAction::ValidateTree => "Validate Tree…".into(),
+            MenuAction::Timeline => "Timeline…".into(),
             MenuAction::ImportGedcom => "Import GEDCOM…".into(),
             MenuAction::ExportGedcom => "Export GEDCOM…".into(),
             MenuAction::ExportPrivate => "Private Copy…".into(),
@@ -7014,6 +7131,11 @@ fn ribbon_action_hint(action: MenuAction, theme: Theme) -> String {
         }
         MenuAction::GoToHome => {
             "Select the Home Person and centre the view on them; set one in the Inspector".into()
+        }
+        MenuAction::Timeline => {
+            "Lifespans and marriages on a year axis for the selected family, ancestors, \
+             descendants or the whole tree; uncertain dates are hatched"
+                .into()
         }
         MenuAction::ImportGedcom => "Replace this tree with a GEDCOM 5.5.1 / 7.0 file".into(),
         MenuAction::ExportGedcom => "Save a copy as GEDCOM 5.5.1 (.ged)".into(),
@@ -7411,7 +7533,22 @@ fn house_field(ui: &mut egui::Ui, text: &mut String, houses: &[String]) -> egui:
 /// date (US month/day and day/month), and qualifier templates (`Abt`,
 /// `Bef`, `Aft`, `Bet … and …`). Keys and acceptance work as in
 /// [`place_field`].
+/// Hover text for a date field: what the typed date states and how certain it
+/// is, in plain words. A blank field lists the forms that are understood.
+fn date_hover_text(text: &str) -> String {
+    let analysis = lineage_core::analyze_date(text);
+    match analysis.certainty {
+        lineage_core::DateCertainty::Empty => {
+            "Type what is known, e.g. 15 Feb 1850, Abt 1850, Bet 1880 and 1890 or Bef 1900. \
+             Uncertain dates are hatched on the timeline."
+                .to_owned()
+        }
+        _ => format!("\"{}\": {}", text.trim(), analysis.description()),
+    }
+}
+
 fn date_field(ui: &mut egui::Ui, text: &mut String, field: TextField) -> egui::Response {
+    let hover = date_hover_text(text.as_str());
     let output = egui::CompletionPopup::new(field.widget_id())
         .word_boundary(|_| false)
         .align(egui::RectAlign::BOTTOM_START)
@@ -7434,7 +7571,347 @@ fn date_field(ui: &mut egui::Ui, text: &mut String, field: TextField) -> egui::R
     if output.accepted.is_some() {
         response.mark_changed();
     }
-    response
+    response.on_hover_text(hover)
+}
+
+/// Width of the person-name column of the Timeline window.
+const TIMELINE_NAME_WIDTH: f32 = 170.0;
+/// Height of one person's row, and of the axis header above the rows.
+const TIMELINE_ROW_HEIGHT: f32 = 22.0;
+const TIMELINE_AXIS_HEIGHT: f32 = 18.0;
+/// Height of the lifespan bar within a row.
+const TIMELINE_BAR_HEIGHT: f32 = 8.0;
+
+/// The timeline a [`TimelinePanel`] was computed for: the document revision,
+/// scope and anchor.
+type TimelineKey = (u64, TimelineScope, Option<PersonId>);
+
+/// State of the open "Timeline" window.
+#[derive(Debug, Clone)]
+struct TimelinePanel {
+    scope: TimelineScope,
+    /// The person the family, ancestor and descendant scopes are built around.
+    anchor: Option<PersonId>,
+    /// The timeline for the key it was computed at, recomputed when the key
+    /// changes.
+    data: Option<(TimelineKey, TimelineData)>,
+    /// Scope buttons, name buttons and chart areas drawn in the last frame
+    /// (tests only).
+    #[cfg(test)]
+    layout: TimelineLayout,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+struct TimelineLayout {
+    scopes: Vec<(TimelineScope, Rect)>,
+    /// Name button and chart area of each dated row.
+    rows: Vec<(PersonId, Rect, Rect)>,
+    /// Name button of each person in the Unknown / undated lane.
+    undated: Vec<(PersonId, Rect)>,
+    /// The widget id of every person's name button, for keyboard focus.
+    names: Vec<(PersonId, egui::Id)>,
+}
+
+/// What a click in the Timeline window asks for, applied after the window is
+/// drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimelineAction {
+    Scope(TimelineScope),
+    /// Build the timeline around the person selected on the canvas.
+    UseSelected,
+    /// Select the person and centre the canvas on them.
+    Jump(PersonId),
+}
+
+fn scope_hint(scope: TimelineScope) -> &'static str {
+    match scope {
+        TimelineScope::SelectedFamily => {
+            "The anchor person, their parents, siblings, partners and children"
+        }
+        TimelineScope::Ancestors => "The anchor person and all their ancestors",
+        TimelineScope::Descendants => "The anchor person and all their descendants",
+        TimelineScope::WholeTree => "Everyone in the tree",
+    }
+}
+
+/// The window's contents: scope buttons, the anchor line, the year axis with
+/// one lifespan row per dated person, then the Unknown / undated lane.
+/// Returns the one action clicked this frame, if any.
+fn timeline_body(
+    ui: &mut egui::Ui,
+    pal: &'static Palette,
+    panel: &mut TimelinePanel,
+    doc: &TreeDocument,
+    selected: Option<PersonId>,
+) -> Option<TimelineAction> {
+    let mut action = None;
+    let scope = panel.scope;
+    let anchor = panel.anchor;
+    ui.horizontal_wrapped(|ui| {
+        for s in TimelineScope::ALL {
+            let r = ui
+                .selectable_label(scope == s, s.label())
+                .on_hover_text(scope_hint(s));
+            #[cfg(test)]
+            {
+                panel.layout.scopes.push((s, r.rect));
+            }
+            if r.clicked() {
+                action = Some(TimelineAction::Scope(s));
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        if scope.needs_anchor() {
+            match anchor.and_then(|a| doc.person(a)) {
+                Some(p) => {
+                    ui.label(format!("Centred on {}", p.display_name()));
+                }
+                None => {
+                    ui.weak("Select a person on the tree, then press Use selected person.");
+                }
+            }
+            let use_selected = ui
+                .add_enabled(selected.is_some(), egui::Button::new("Use selected person"))
+                .on_hover_text("Build the timeline around the person selected on the tree");
+            if use_selected.clicked() {
+                action = Some(TimelineAction::UseSelected);
+            }
+        } else {
+            ui.weak("Everyone in the tree, on one year axis.");
+        }
+    });
+    let Some((_, data)) = panel.data.as_ref() else {
+        return action;
+    };
+    let dated = data.rows.len();
+    let undated = data.undated.len();
+    match data.axis {
+        Some((lo, hi)) => ui.weak(format!(
+            "{dated} dated · {undated} undated · years {lo} to {hi}"
+        )),
+        None => ui.weak(format!("{dated} dated · {undated} undated")),
+    };
+    ui.separator();
+    if data.rows.is_empty() && data.undated.is_empty() {
+        ui.weak(if scope.needs_anchor() && anchor.is_none() {
+            "Nobody to show yet: choose a person on the tree."
+        } else {
+            "No people in this scope."
+        });
+        return action;
+    }
+
+    let axis = data.axis;
+    let ticks = axis.map(timeline_view::ticks).unwrap_or_default();
+    egui::ScrollArea::vertical()
+        .id_salt("timeline_rows")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let chart_w =
+                (ui.available_width() - TIMELINE_NAME_WIDTH - ui.spacing().item_spacing.x)
+                    .max(160.0);
+            let scale = axis.map(|a| YearScale::new(a, chart_w));
+            ui.horizontal(|ui| {
+                ui.add_space(TIMELINE_NAME_WIDTH);
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(chart_w, TIMELINE_AXIS_HEIGHT), Sense::hover());
+                if let Some(scale) = &scale {
+                    for &t in &ticks {
+                        let x = rect.left() + scale.x(t as f32);
+                        ui.painter().text(
+                            pos2(x, rect.bottom()),
+                            Align2::CENTER_BOTTOM,
+                            t.to_string(),
+                            FontId::proportional(11.0),
+                            pal.weak_text,
+                        );
+                    }
+                }
+            });
+            if data.rows.is_empty() {
+                ui.weak("No dated people in this scope: see the Unknown / undated lane below.");
+            }
+            for row in &data.rows {
+                let is_selected = selected == Some(row.person);
+                ui.horizontal(|ui| {
+                    let name = row_name(ui, row, is_selected);
+                    if name.clicked() {
+                        action = Some(TimelineAction::Jump(row.person));
+                    }
+                    let (rect, chart) =
+                        ui.allocate_exact_size(vec2(chart_w, TIMELINE_ROW_HEIGHT), Sense::click());
+                    if let (Some(scale), Some(axis)) = (&scale, axis) {
+                        paint_row(ui.painter(), rect, scale, axis, row, &ticks, pal);
+                    }
+                    if chart.clicked() {
+                        action = Some(TimelineAction::Jump(row.person));
+                    }
+                    chart.on_hover_ui(|ui| row_tooltip(ui, row));
+                    #[cfg(test)]
+                    {
+                        panel.layout.rows.push((row.person, name.rect, rect));
+                        panel.layout.names.push((row.person, name.id));
+                    }
+                });
+            }
+            if !data.undated.is_empty() {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.strong(format!("Unknown / undated ({})", data.undated.len()));
+                ui.weak(
+                    "Birth and death are both blank, unknown or not understood, \
+                     so these people have no place on the axis.",
+                );
+                for row in &data.undated {
+                    let is_selected = selected == Some(row.person);
+                    ui.horizontal(|ui| {
+                        let name = row_name(ui, row, is_selected);
+                        if name.clicked() {
+                            action = Some(TimelineAction::Jump(row.person));
+                        }
+                        #[cfg(test)]
+                        {
+                            panel.layout.undated.push((row.person, name.rect));
+                            panel.layout.names.push((row.person, name.id));
+                        }
+                        ui.weak(format!(
+                            "birth: {} · death: {}",
+                            date_summary(&row.birth),
+                            date_summary(&row.death)
+                        ));
+                    });
+                }
+            }
+        });
+    action
+}
+
+/// A person's name button: selected when they are the canvas selection, with
+/// the row's tooltip on hover. It is a plain button, so Tab reaches it, the
+/// arrow keys move between neighbouring names (egui's own focus navigation),
+/// and Enter or Space selects the person.
+fn row_name(ui: &mut egui::Ui, row: &TimelineRow, selected: bool) -> egui::Response {
+    let resp = ui.add_sized(
+        [TIMELINE_NAME_WIDTH, TIMELINE_ROW_HEIGHT],
+        egui::Button::new(row.name.as_str()).selected(selected),
+    );
+    resp.on_hover_ui(|ui| row_tooltip(ui, row))
+}
+
+fn row_tooltip(ui: &mut egui::Ui, row: &TimelineRow) {
+    for (i, line) in timeline_view::row_tooltip_lines(row).iter().enumerate() {
+        if i == 0 {
+            ui.strong(line.as_str());
+        } else {
+            ui.label(line.as_str());
+        }
+    }
+}
+
+/// The original text of a date, or a dash when blank.
+fn date_summary(date: &lineage_core::DateAnalysis) -> String {
+    let text = date.original.trim();
+    if text.is_empty() {
+        "—".to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Paints one person's lifespan in its chart area: a thin line between the
+/// birth and death years (out to the axis where one is missing), a solid bar
+/// for the years certainly lived, hatched caps for uncertain birth or death,
+/// a diamond for each of birth and death and a dot for each marriage.
+fn paint_row(
+    painter: &egui::Painter,
+    rect: Rect,
+    scale: &YearScale,
+    axis: (i32, i32),
+    row: &TimelineRow,
+    ticks: &[i32],
+    pal: &Palette,
+) {
+    let painter = painter.with_clip_rect(rect);
+    let y = rect.center().y;
+    let x = |year: f32| rect.left() + scale.x(year);
+    let grid = Stroke::new(1.0, pal.connector.gamma_multiply(0.3));
+    for &t in ticks {
+        let gx = x(t as f32);
+        painter.line_segment([pos2(gx, rect.top()), pos2(gx, rect.bottom())], grid);
+    }
+
+    let start = timeline_view::point_year(row.band.start.as_ref());
+    let end = timeline_view::point_year(row.band.end.as_ref());
+    let line = Stroke::new(1.5, pal.weak_text.gamma_multiply(0.8));
+    painter.line_segment(
+        [
+            pos2(x(start.unwrap_or(axis.0 as f32)), y),
+            pos2(x(end.unwrap_or(axis.1 as f32)), y),
+        ],
+        line,
+    );
+
+    let bar = |from: f32, to: f32| {
+        let (a, b) = (x(from.min(to)), x(from.max(to)).max(x(from.min(to)) + 2.0));
+        Rect::from_min_max(
+            pos2(a, y - TIMELINE_BAR_HEIGHT / 2.0),
+            pos2(b, y + TIMELINE_BAR_HEIGHT / 2.0),
+        )
+    };
+    if let Some((from, to)) = row.band.certain_years() {
+        painter.rect_filled(bar(from as f32, to as f32), 2.0, pal.ribbon_accent);
+    }
+    for bound in [row.band.start.as_ref(), row.band.end.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some((from, to)) = timeline_view::uncertain_window(Some(bound), axis) {
+            let r = bar(from, to);
+            painter.rect_filled(r, 2.0, pal.ribbon_accent.gamma_multiply(0.18));
+            hatch(&painter, r, pal.ribbon_accent);
+        }
+    }
+
+    if let Some(year) = start {
+        diamond(&painter, pos2(x(year), y), 5.0, pal.text, true);
+    }
+    if let Some(year) = end {
+        diamond(&painter, pos2(x(year), y), 5.0, pal.text, false);
+    }
+    for m in &row.marriages {
+        if let Some(year) = timeline_view::point_year(m.year.as_ref()) {
+            painter.circle_filled(pos2(x(year), y - TIMELINE_BAR_HEIGHT), 3.5, pal.warning);
+        }
+    }
+}
+
+/// Diagonal hatching across `r` (painted clipped to `r`), marking uncertainty.
+fn hatch(painter: &egui::Painter, r: Rect, color: Color32) {
+    let stroke = Stroke::new(1.0, color.gamma_multiply(0.7));
+    let h = r.height();
+    let mut x = r.left() - h;
+    while x < r.right() {
+        painter.line_segment([pos2(x, r.bottom()), pos2(x + h, r.top())], stroke);
+        x += 5.0;
+    }
+}
+
+/// A diamond centred on `c`: filled for birth, outlined for death.
+fn diamond(painter: &egui::Painter, c: Pos2, radius: f32, color: Color32, filled: bool) {
+    let points = vec![
+        pos2(c.x, c.y - radius),
+        pos2(c.x + radius, c.y),
+        pos2(c.x, c.y + radius),
+        pos2(c.x - radius, c.y),
+    ];
+    let shape = if filled {
+        egui::Shape::convex_polygon(points, color, Stroke::NONE)
+    } else {
+        egui::Shape::convex_polygon(points, Color32::TRANSPARENT, Stroke::new(1.5, color))
+    };
+    painter.add(shape);
 }
 
 /// The "Validate Tree" window.
@@ -9510,6 +9987,7 @@ mod tests {
             MenuAction::FindDuplicates,
             MenuAction::FindRelationship,
             MenuAction::ValidateTree,
+            MenuAction::Timeline,
         ] {
             app.dispatch(&ctx, action);
         }
@@ -9520,6 +9998,7 @@ mod tests {
         assert!(app.duplicates.is_none());
         assert!(app.relationship.is_none());
         assert!(app.validation.is_none());
+        assert!(app.timeline.is_none());
     }
 
     #[test]
@@ -11235,7 +11714,7 @@ mod tests {
             Some(release) => assert_eq!(lineage_core::APP_VERSION, release),
             None => {
                 assert_eq!(lineage_core::APP_VERSION, env!("CARGO_PKG_VERSION"));
-                assert_eq!(lineage_core::APP_VERSION, "0.4.11-alpha");
+                assert_eq!(lineage_core::APP_VERSION, "0.5.0-alpha");
             }
         }
         let mut app = LineageApp::new(None);
@@ -11374,7 +11853,7 @@ mod tests {
                         ],
                     ),
                     ("Dynasty", &["Succession", "House Filter"]),
-                    ("Overview", &["Minimap"]),
+                    ("Overview", &["Minimap", "Timeline…"]),
                 ],
             ),
             (
@@ -11465,7 +11944,8 @@ mod tests {
                 "Descendants",
                 "Lineage",
                 "Expand All",
-                "Minimap"
+                "Minimap",
+                "Timeline…"
             ]
         );
         app.set_module_enabled(dynasty::ID, true);
@@ -14549,6 +15029,305 @@ mod tests {
         for (_, r) in links {
             assert!(window.contains_rect(r), "issue links inside 640px: {r:?}");
         }
+    }
+
+    // ----- Timeline ---------------------------------------------------------
+
+    /// Grandpa → Father (partnered with Mother, married 1878) → Kid, with a
+    /// Stranger from another line and an undated Loner. Kid's death is a
+    /// range. Returns the people in that order.
+    fn timeline_app() -> (LineageApp, [PersonId; 6], egui::Context) {
+        let mut d = TreeDocument::new();
+        let gp = d.add_person(dated("Grandpa", "Abt 1820", "1890")).unwrap();
+        let father = d
+            .add_child(gp, dated("Father", "1850", "Bef 1920"))
+            .unwrap();
+        let mother = d.add_person(dated("Mother", "1855", "1930")).unwrap();
+        d.link_partners(father, mother).unwrap();
+        d.set_marriage(
+            father,
+            mother,
+            MarriageData {
+                date: "1878".into(),
+                place: String::new(),
+            },
+        )
+        .unwrap();
+        let kid = d
+            .add_child(father, dated("Kid", "1902", "Bet 1950 and 1960"))
+            .unwrap();
+        let loner = d.add_person(PersonData::named("Loner")).unwrap();
+        let stranger = d.add_person(dated("Stranger", "1700", "1750")).unwrap();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        (app, [gp, father, mother, kid, loner, stranger], ctx)
+    }
+
+    /// The dated rows of the open timeline, in drawing order.
+    fn timeline_rows(app: &LineageApp) -> Vec<PersonId> {
+        app.timeline
+            .as_ref()
+            .and_then(|p| p.data.as_ref())
+            .map(|(_, d)| d.rows.iter().map(|r| r.person).collect())
+            .unwrap_or_default()
+    }
+
+    /// Where the open timeline drew a person's name button and chart area.
+    fn timeline_row_rects(app: &LineageApp, id: PersonId) -> (Rect, Rect) {
+        let panel = app.timeline.as_ref().expect("timeline open");
+        panel
+            .layout
+            .rows
+            .iter()
+            .find(|(p, _, _)| *p == id)
+            .map(|(_, name, chart)| (*name, *chart))
+            .unwrap_or_else(|| panic!("{id:?} drawn as a dated row"))
+    }
+
+    fn timeline_scope_rect(app: &LineageApp, scope: TimelineScope) -> Rect {
+        app.timeline
+            .as_ref()
+            .expect("timeline open")
+            .layout
+            .scopes
+            .iter()
+            .find(|(s, _)| *s == scope)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("{scope:?} button drawn"))
+    }
+
+    fn key_press(key: Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn timeline_opens_from_the_view_menu_and_changes_nothing() {
+        let (mut app, [_, father, ..], ctx) = timeline_app();
+        app.selected = Some(father);
+        let before = app.doc.clone();
+        dispatch_frame(&mut app, &ctx, MenuAction::Timeline);
+        run_frame(&mut app, &ctx, vec![]);
+        let panel = app.timeline.as_ref().expect("non-modal window opens");
+        assert_eq!(panel.scope, TimelineScope::SelectedFamily);
+        assert_eq!(panel.anchor, Some(father));
+        assert_eq!(app.doc, before, "the timeline never edits the tree");
+        assert!(!app.is_modified());
+        // Opening again keeps the window as the user shaped it.
+        app.timeline.as_mut().unwrap().scope = TimelineScope::WholeTree;
+        dispatch_frame(&mut app, &ctx, MenuAction::Timeline);
+        assert_eq!(
+            app.timeline.as_ref().unwrap().scope,
+            TimelineScope::WholeTree
+        );
+        app.close_timeline();
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.timeline.is_none());
+    }
+
+    #[test]
+    fn with_nobody_selected_the_timeline_starts_on_the_whole_tree() {
+        let (mut app, _, ctx) = timeline_app();
+        app.selected = None;
+        dispatch_frame(&mut app, &ctx, MenuAction::Timeline);
+        let panel = app.timeline.as_ref().unwrap();
+        assert_eq!(panel.scope, TimelineScope::WholeTree);
+        assert_eq!(panel.anchor, None);
+    }
+
+    #[test]
+    fn scopes_switch_and_keep_the_anchor() {
+        use TimelineScope as S;
+        let (mut app, [gp, father, mother, kid, loner, stranger], ctx) = timeline_app();
+        app.selected = Some(father);
+        dispatch_frame(&mut app, &ctx, MenuAction::Timeline);
+        run_frame(&mut app, &ctx, vec![]);
+        // Selected & Family: parent, the anchor, partner and child; no stranger.
+        assert_eq!(timeline_rows(&app), [gp, father, mother, kid]);
+
+        let at = timeline_scope_rect(&app, S::Ancestors).center();
+        click_at(&mut app, &ctx, at);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.timeline.as_ref().unwrap().scope, S::Ancestors);
+        assert_eq!(timeline_rows(&app), [gp, father]);
+        assert_eq!(app.timeline.as_ref().unwrap().anchor, Some(father));
+
+        let at = timeline_scope_rect(&app, S::Descendants).center();
+        click_at(&mut app, &ctx, at);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(timeline_rows(&app), [father, kid]);
+
+        let at = timeline_scope_rect(&app, S::WholeTree).center();
+        click_at(&mut app, &ctx, at);
+        run_frame(&mut app, &ctx, vec![]);
+        // Whole Tree: everyone dated, by first known year; Loner is undated.
+        assert_eq!(timeline_rows(&app), [stranger, gp, father, mother, kid]);
+        let undated: Vec<PersonId> = app
+            .timeline
+            .as_ref()
+            .unwrap()
+            .layout
+            .undated
+            .iter()
+            .map(|(p, _)| *p)
+            .collect();
+        assert_eq!(undated, [loner]);
+    }
+
+    #[test]
+    fn clicking_a_person_selects_them_and_reveals_them_on_the_canvas() {
+        let (mut app, [gp, _, _, kid, _, _], ctx) = timeline_app();
+        app.toggle_collapsed(gp);
+        run_frame(&mut app, &ctx, vec![]);
+        app.refresh_view();
+        assert!(
+            !app.view.is_visible(kid),
+            "Kid hidden in a collapsed branch"
+        );
+        dispatch_frame(&mut app, &ctx, MenuAction::Timeline);
+        app.timeline.as_mut().unwrap().scope = TimelineScope::WholeTree;
+        run_frame(&mut app, &ctx, vec![]);
+        // A click on the bar selects and reveals the person.
+        let (_, chart) = timeline_row_rects(&app, kid);
+        click_at(&mut app, &ctx, chart.center());
+        assert_eq!(app.selected, Some(kid));
+        app.refresh_view();
+        assert!(app.view.is_visible(kid), "collapsed branch expanded");
+        assert!(!app.collapsed.contains(&gp));
+        assert!(app.timeline.is_some(), "the window stays open");
+        // A click on the name does the same.
+        app.toggle_collapsed(gp);
+        run_frame(&mut app, &ctx, vec![]);
+        let (name, _) = timeline_row_rects(&app, gp);
+        click_at(&mut app, &ctx, name.center());
+        assert_eq!(app.selected, Some(gp));
+    }
+
+    #[test]
+    fn arrow_keys_move_between_people_and_enter_selects() {
+        let (mut app, [_, _, _, kid, loner, _], ctx) = timeline_app();
+        dispatch_frame(&mut app, &ctx, MenuAction::Timeline);
+        app.timeline.as_mut().unwrap().scope = TimelineScope::WholeTree;
+        run_frame(&mut app, &ctx, vec![]);
+        let name_of = |app: &LineageApp, id: PersonId| -> egui::Id {
+            app.timeline
+                .as_ref()
+                .unwrap()
+                .layout
+                .names
+                .iter()
+                .find(|(p, _)| *p == id)
+                .map(|(_, i)| *i)
+                .expect("name drawn")
+        };
+        // Focus lands on Kid's name, as Tab would leave it.
+        let kid_name = name_of(&app, kid);
+        ctx.memory_mut(|m| m.request_focus(kid_name));
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![key_press(Key::ArrowDown)]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(name_of(&app, loner)),
+            "ArrowDown moves to the next name, into the Unknown / undated lane"
+        );
+        run_frame(&mut app, &ctx, vec![key_press(Key::ArrowUp)]);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(kid_name),
+            "ArrowUp moves back"
+        );
+        // Enter on the focused name selects that person.
+        run_frame(&mut app, &ctx, vec![key_press(Key::Enter)]);
+        assert_eq!(app.selected, Some(kid), "Enter selects the focused person");
+    }
+
+    #[test]
+    fn the_unknown_lane_lists_undated_people_without_drawing_them() {
+        let (mut app, [_, _, _, _, loner, _], ctx) = timeline_app();
+        dispatch_frame(&mut app, &ctx, MenuAction::Timeline);
+        app.timeline.as_mut().unwrap().scope = TimelineScope::WholeTree;
+        run_frame(&mut app, &ctx, vec![]);
+        let panel = app.timeline.as_ref().unwrap();
+        let undated: Vec<PersonId> = panel.layout.undated.iter().map(|(p, _)| *p).collect();
+        assert_eq!(undated, [loner]);
+        assert!(
+            !panel.layout.rows.iter().any(|(p, _, _)| *p == loner),
+            "no bar for a person with no dates"
+        );
+        // The dark theme draws the lane too.
+        app.set_theme(Theme::Dark);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.timeline.as_ref().unwrap().layout.undated.len(), 1);
+    }
+
+    #[test]
+    fn the_timeline_follows_edits_and_undo() {
+        let (mut app, [_, _, _, kid, _, _], ctx) = timeline_app();
+        dispatch_frame(&mut app, &ctx, MenuAction::Timeline);
+        app.timeline.as_mut().unwrap().scope = TimelineScope::WholeTree;
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(timeline_rows(&app).contains(&kid));
+        // Blank Kid's dates: Kid moves to the Unknown / undated lane.
+        app.edit_text(kid, TextField::Birth, dated("Kid", "", ""));
+        app.end_text_edit();
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(!timeline_rows(&app).contains(&kid));
+        assert!(app
+            .timeline
+            .as_ref()
+            .unwrap()
+            .layout
+            .undated
+            .iter()
+            .any(|(p, _)| *p == kid));
+        app.undo();
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(timeline_rows(&app).contains(&kid), "undo brings Kid back");
+    }
+
+    #[test]
+    fn replacing_the_tree_drops_the_old_anchor() {
+        let (mut app, [_, father, ..], ctx) = timeline_app();
+        app.selected = Some(father);
+        dispatch_frame(&mut app, &ctx, MenuAction::Timeline);
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.timeline.as_ref().unwrap().anchor, Some(father));
+        app.replace_document(TreeDocument::new(), None);
+        run_frame(&mut app, &ctx, vec![]);
+        let panel = app.timeline.as_ref().unwrap();
+        assert_eq!(panel.anchor, None, "the old id names nobody in a new tree");
+        assert!(timeline_rows(&app).is_empty());
+    }
+
+    #[test]
+    fn timeline_is_reachable_on_the_explore_ribbon_at_the_minimum_width() {
+        let (mut app, [_, father, ..], ctx) = timeline_app();
+        app.selected = Some(father);
+        app.ribbon.tab = RibbonTab::Explore;
+        narrow_frame(&mut app, &ctx, vec![]);
+        narrow_frame(&mut app, &ctx, vec![]);
+        let window = Rect::from_min_size(Pos2::ZERO, NARROW);
+        let r = scroll_ribbon_to(&mut app, &ctx, "Timeline…");
+        assert!(window.contains_rect(r), "Timeline… reachable at 640px");
+        narrow_click(&mut app, &ctx, r.center());
+        assert!(app.timeline.is_some(), "opens once scrolled to");
+        assert_eq!(app.timeline.as_ref().unwrap().anchor, Some(father));
+    }
+
+    #[test]
+    fn date_fields_explain_what_their_text_states() {
+        assert!(date_hover_text("Abt 1850").contains("Approximate"));
+        assert!(date_hover_text("Bef 1900").contains("no earliest date"));
+        assert!(date_hover_text("spring 1920").starts_with("\"spring 1920\": Free text"));
+        assert!(date_hover_text("@#DJULIAN@ 1700").contains("not converted"));
+        assert!(date_hover_text("").starts_with("Type what is known"));
     }
 
     #[test]

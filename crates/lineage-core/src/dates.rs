@@ -837,6 +837,295 @@ fn gedcom_simple_date(words: &[&str]) -> bool {
     year.is_some_and(|y| Date::new(day, month, y).is_some())
 }
 
+// ----- structured analysis ----------------------------------------------
+
+/// How much of a day a date states. Ordered finest first, so the coarser of
+/// two ends is their `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DatePrecision {
+    /// A specific day is stated (`15 Feb 1944`).
+    Day,
+    /// A month is stated (`Feb 1944`).
+    Month,
+    /// Only a year is stated (`1944`).
+    Year,
+    /// Nothing is stated: blank text, free text or a non-Gregorian calendar.
+    Unknown,
+}
+
+/// How certain a date field is, as read by [`analyze_date`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateCertainty {
+    /// A specific day is stated (`15 Feb 1944`).
+    Exact,
+    /// Only a month or year is stated: the event happened somewhere in it.
+    Partial,
+    /// Stated as approximate (`Abt`, `Est`, `Cal`, `~`). The stated interval
+    /// is not widened; the timeline draws a soft margin instead.
+    Approximate,
+    /// Between two dates (`Bet … And …`, `From … To …`), or a numeric date
+    /// that reads two ways (`2/3/1944`).
+    Bounded,
+    /// One side is open (`Bef`, `Aft`, `To`, `From` without an end).
+    OpenEnded,
+    /// Free text, a dual date, or a non-Gregorian calendar. The text is
+    /// kept verbatim and its meaning is not read.
+    Unparsed,
+    /// Blank text.
+    Empty,
+}
+
+/// The days a date allows, as day numbers since 1 Jan 1970 (proleptic
+/// Gregorian, inclusive). `None` on a side means that side is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DateInterval {
+    /// The first day the date allows, or `None` when open.
+    pub earliest: Option<i64>,
+    /// The last day the date allows, or `None` when open.
+    pub latest: Option<i64>,
+}
+
+impl DateInterval {
+    /// The year of the first day the date allows.
+    pub fn earliest_year(self) -> Option<i32> {
+        self.earliest.map(year_of_day)
+    }
+
+    /// The year of the last day the date allows.
+    pub fn latest_year(self) -> Option<i32> {
+        self.latest.map(year_of_day)
+    }
+}
+
+fn year_of_day(day: i64) -> i32 {
+    civil_from_days(day).0 as i32
+}
+
+/// A date field read into what it states. The original text is always kept
+/// exactly as stored; nothing here rewrites it or invents a day it does not
+/// state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DateAnalysis {
+    /// The text exactly as stored.
+    pub original: String,
+    pub certainty: DateCertainty,
+    pub precision: DatePrecision,
+    /// The days the text allows. `None` for blank or unparsed text.
+    pub interval: Option<DateInterval>,
+    /// The non-Gregorian calendar named by an `@#D…@` marker, e.g.
+    /// `"JULIAN"` or `"HEBREW"`. `None` for Gregorian or no marker.
+    pub calendar: Option<String>,
+    /// A range written end first (`Bet 1890 and 1880`); the interval is the
+    /// range read either way round.
+    pub inverted: bool,
+    /// A numeric date valid both as month/day and day/month; the interval
+    /// covers both readings.
+    pub ambiguous: bool,
+}
+
+impl DateAnalysis {
+    /// The year of the earliest day allowed, if known.
+    pub fn earliest_year(&self) -> Option<i32> {
+        self.interval.and_then(DateInterval::earliest_year)
+    }
+
+    /// The year of the latest day allowed, if known.
+    pub fn latest_year(&self) -> Option<i32> {
+        self.interval.and_then(DateInterval::latest_year)
+    }
+
+    /// Years of soft margin the timeline draws beyond an approximate date
+    /// on each side; `0` for every other certainty.
+    pub fn margin_years(&self) -> i32 {
+        match self.certainty {
+            DateCertainty::Approximate => APPROXIMATE_YEARS as i32,
+            _ => 0,
+        }
+    }
+
+    /// Plain-language description of how certain the date is, for tooltips.
+    pub fn description(&self) -> String {
+        match self.certainty {
+            DateCertainty::Empty => "No date recorded".to_owned(),
+            DateCertainty::Unparsed => match &self.calendar {
+                Some(name) => format!(
+                    "Non-Gregorian calendar ({name}): kept exactly as written and not converted"
+                ),
+                None => "Free text: kept exactly as written; its meaning is not read".to_owned(),
+            },
+            DateCertainty::Exact => "Exact day".to_owned(),
+            DateCertainty::Partial => match self.precision {
+                DatePrecision::Month => "Partial: only the month is known".to_owned(),
+                _ => "Partial: only the year is known".to_owned(),
+            },
+            DateCertainty::Approximate => {
+                format!("Approximate: the timeline shows a soft ±{APPROXIMATE_YEARS} year margin")
+            }
+            DateCertainty::Bounded if self.ambiguous => {
+                "Numeric date that reads two ways (month/day or day/month); both are covered"
+                    .to_owned()
+            }
+            DateCertainty::Bounded => {
+                let range = format!(
+                    "{} and {}",
+                    year_text(self.earliest_year()),
+                    year_text(self.latest_year())
+                );
+                if self.inverted {
+                    format!("Range written end first: between {range}")
+                } else {
+                    format!("Between {range}")
+                }
+            }
+            DateCertainty::OpenEnded => match self.interval {
+                Some(DateInterval {
+                    earliest: None,
+                    latest: Some(_),
+                }) => format!(
+                    "Open-ended: no earliest date (before {})",
+                    year_text(self.latest_year())
+                ),
+                _ => format!(
+                    "Open-ended: no latest date (after {})",
+                    year_text(self.earliest_year())
+                ),
+            },
+        }
+    }
+}
+
+fn year_text(year: Option<i32>) -> String {
+    year.map_or_else(|| "?".to_owned(), |y| y.to_string())
+}
+
+impl Date {
+    fn precision(self) -> DatePrecision {
+        match (self.day, self.month) {
+            (Some(_), _) => DatePrecision::Day,
+            (None, Some(_)) => DatePrecision::Month,
+            _ => DatePrecision::Year,
+        }
+    }
+}
+
+impl Reading {
+    fn precision(self) -> DatePrecision {
+        match self {
+            Reading::Exact(d) => d.precision(),
+            Reading::Ambiguous { .. } => DatePrecision::Day,
+        }
+    }
+
+    fn is_ambiguous(self) -> bool {
+        matches!(self, Reading::Ambiguous { .. })
+    }
+}
+
+/// `(name, rest)` of an `@#D<NAME>@ rest` calendar marker. GEDCOM calendar
+/// names are upper-case words, some with a space (`@#DFRENCH R@`).
+fn calendar_marker(s: &str) -> Option<(&str, &str)> {
+    let rest = s.strip_prefix("@#D")?;
+    let end = rest.find('@')?;
+    let name = rest[..end].trim();
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'_')
+    {
+        return None;
+    }
+    Some((name, rest[end + 1..].trim_start()))
+}
+
+/// Reads a date field into a [`DateAnalysis`]: what it states, how precisely
+/// and how certainly, and the days it allows.
+///
+/// * `15 Feb 1944`, `2/15/1944` (unambiguous) → [`DateCertainty::Exact`];
+/// * `Feb 1944`, `1944` → [`DateCertainty::Partial`] (the whole month or year);
+/// * `Abt`, `Est`, `Cal`, `~`, `c.` → [`DateCertainty::Approximate`]. The
+///   stated interval is the year or day named; no extra precision is added;
+/// * `Bef`, `Aft`, `To`, `From` without an end → [`DateCertainty::OpenEnded`]
+///   with the open side set to `None`;
+/// * `Bet … And …` and `From … To …` → [`DateCertainty::Bounded`]. A range
+///   written end first is flagged [`DateAnalysis::inverted`];
+/// * a numeric date that reads two ways → `Bounded` and `ambiguous`;
+/// * `@#DJULIAN@ …`, `@#DHEBREW@ …` and other non-Gregorian markers, dual
+///   dates and free text → [`DateCertainty::Unparsed`], kept verbatim;
+/// * blank text → [`DateCertainty::Empty`].
+///
+/// `@#DGREGORIAN@` is read as Gregorian. The original text is always kept.
+pub fn analyze_date(raw: &str) -> DateAnalysis {
+    let mut out = DateAnalysis {
+        original: raw.to_owned(),
+        certainty: DateCertainty::Empty,
+        precision: DatePrecision::Unknown,
+        interval: None,
+        calendar: None,
+        inverted: false,
+        ambiguous: false,
+    };
+    let mut body = raw.trim();
+    if body.is_empty() {
+        return out;
+    }
+    if let Some((name, rest)) = calendar_marker(body) {
+        if !name.eq_ignore_ascii_case("GREGORIAN") {
+            out.calendar = Some(name.to_ascii_uppercase());
+            out.certainty = DateCertainty::Unparsed;
+            return out;
+        }
+        body = rest;
+    }
+    let Some(phrase) = parse_phrase(body, Tolerance::Exact) else {
+        out.certainty = DateCertainty::Unparsed;
+        return out;
+    };
+    let span = |(earliest, latest): (i64, i64)| DateInterval {
+        earliest: Some(earliest),
+        latest: Some(latest),
+    };
+    let open = |earliest: Option<i64>, latest: Option<i64>| DateInterval { earliest, latest };
+    match phrase {
+        Phrase::Plain(r) => {
+            out.ambiguous = r.is_ambiguous();
+            out.certainty = match r {
+                Reading::Exact(d) if d.day.is_some() => DateCertainty::Exact,
+                Reading::Exact(_) => DateCertainty::Partial,
+                Reading::Ambiguous { .. } => DateCertainty::Bounded,
+            };
+            out.precision = r.precision();
+            out.interval = Some(span(r.bounds()));
+        }
+        Phrase::Qualified(q, r) => {
+            out.ambiguous = r.is_ambiguous();
+            out.precision = r.precision();
+            let (a, b) = r.bounds();
+            match q {
+                Qualifier::Abt | Qualifier::Cal | Qualifier::Est => {
+                    out.certainty = DateCertainty::Approximate;
+                    out.interval = Some(span((a, b)));
+                }
+                Qualifier::Bef | Qualifier::To => {
+                    out.certainty = DateCertainty::OpenEnded;
+                    out.interval = Some(open(None, Some(b)));
+                }
+                Qualifier::Aft | Qualifier::From => {
+                    out.certainty = DateCertainty::OpenEnded;
+                    out.interval = Some(open(Some(a), None));
+                }
+            }
+        }
+        Phrase::Between(x, y) | Phrase::FromTo(x, y) => {
+            let ((ax, bx), (ay, by)) = (x.bounds(), y.bounds());
+            out.certainty = DateCertainty::Bounded;
+            out.precision = x.precision().max(y.precision());
+            out.inverted = ax > by;
+            out.interval = Some(span((ax.min(ay), bx.max(by))));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

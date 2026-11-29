@@ -134,6 +134,17 @@ the Relationship Finder opens with Person A set to the Home Person. The anchor i
 cleared when that person is deleted or left out of a private copy, and it moves to the kept
 person when the Home Person is merged away. Undo and redo cover it
 (`lineage_core::TreeDocument::set_home_person`).
+**Timeline / Lifespan view** (v0.5.0-alpha; Explore → *Timeline…*, or View → *Timeline…*) draws
+lifespans and marriages on one year axis for the selected family, the selected person's ancestors
+or descendants, or the whole tree. Each row is a person: a solid bar for the years they certainly
+lived, hatched caps where a birth or death is approximate (*Abt*, *Est*, *Cal*), before or after
+(*Bef*, *Aft*) or in a range (*Bet … And …*, *From … To …*), a diamond for birth and death, and a dot
+for each marriage. Hover a row for each date's exact original text and what it means. People whose
+birth and death are both blank or not understood are listed in an *Unknown / undated* lane instead of
+being placed. Click a name or bar to select that person and centre the tree on them; the arrow keys
+and Tab move through the list and Enter selects. The timeline only reads dates: it shows each stored
+text as it is, and never presents an approximate, partial or ranged date as an exact day
+(`lineage_core::analyze_date`, `lineage_core::TimelineData`).
 **Explore Sample Tree** (File menu, or the welcome card on an empty canvas) opens a fictional
 four-generation family of sixteen people as an unsaved buffer titled *Sample Tree (unsaved)*. It
 has no file behind it, so Save asks where to write and never overwrites a file of yours

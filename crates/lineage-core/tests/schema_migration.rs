@@ -398,3 +398,28 @@ fn reversed_partner_link_keeps_endpoint_relative_unknown_fields_with_their_perso
     save(&d, &path).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), text);
 }
+
+#[test]
+fn files_without_sex_load_as_unspecified_and_stay_byte_identical() {
+    for name in V1_FIXTURES.iter().chain(
+        [
+            "v2_with_unknown_fields.lineage",
+            "v2_reversed_partner_link.lineage",
+        ]
+        .iter(),
+    ) {
+        let text = fixture(name);
+        assert!(!text.contains("\"sex\""), "{name} predates sex");
+        let doc = from_json(&text).unwrap();
+        assert!(
+            doc.people()
+                .all(|p| p.data.sex == lineage_core::Sex::Unspecified),
+            "{name}"
+        );
+        let saved = to_json(&doc);
+        assert!(!saved.contains("\"sex\""), "{name}: nothing new is written");
+        if name.starts_with("v2_") {
+            assert_eq!(saved + "\n", text, "{name} saves back byte-for-byte");
+        }
+    }
+}

@@ -16,6 +16,9 @@
 //!   agree exactly or with a small typo; a typo or an initial counts only
 //!   together with an agreeing date or place;
 //! * different suffixes ("Jr." / "Sr.") mean different people;
+//! * a conflicting recorded sex (e.g. female / male, or other / male) counts
+//!   against a pair and caps its confidence at medium; an unspecified or
+//!   unknown sex is neutral;
 //! * clearly conflicting birth or death years outweigh a matching name;
 //!   different plain dates in the same year and different places count
 //!   against a pair;
@@ -28,7 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use crate::dates::normalize_date;
 use crate::fuzzy;
-use crate::model::{Person, PersonId, TreeDocument};
+use crate::model::{Person, PersonId, Sex, TreeDocument};
 use crate::places::normalize_place;
 
 /// Score a pair needs to be reported at all.
@@ -41,6 +44,9 @@ pub const DEFAULT_CANDIDATE_LIMIT: usize = 200;
 
 /// Year gap (between year ranges) still counted as "close".
 const CLOSE_YEARS: u32 = 2;
+/// Score penalty for two people with different known sexes.
+const SEX_CONFLICT_PENALTY: i32 = -40;
+
 /// Year gap from which dates clearly conflict.
 const CONFLICT_YEARS: u32 = 6;
 
@@ -72,7 +78,7 @@ pub struct DuplicateCandidate {
     pub score: i32,
     pub confidence: Confidence,
     /// Why the pair was flagged (and any facts that count against it), in
-    /// the order name, birth, death.
+    /// the order name, sex, birth, death.
     pub reasons: Vec<String>,
 }
 
@@ -418,6 +424,7 @@ struct Features {
     surname: String,
     surname_text: String,
     suffix: String,
+    sex: Sex,
     birth: DateFact,
     death: DateFact,
     birth_place: PlaceFact,
@@ -448,6 +455,7 @@ impl Features {
             surname,
             surname_text,
             suffix: words(&parts.suffix).concat(),
+            sex: p.data.sex,
             birth: DateFact::of(&p.data.birth),
             death: DateFact::of(&p.data.death),
             birth_place: PlaceFact::of(&p.data.birth_place),
@@ -568,6 +576,12 @@ fn compare(x: &Features, y: &Features) -> Option<DuplicateCandidate> {
         reasons.push(reason);
     }
     let mut support = false;
+
+    if x.sex.is_known() && y.sex.is_known() && x.sex != y.sex {
+        conflict = true;
+        score += SEX_CONFLICT_PENALTY;
+        reasons.push(format!("Different sex ({} / {})", x.sex, y.sex));
+    }
 
     for (label, dx, dy, weights) in [
         ("birth", &x.birth, &y.birth, (30, 20)),
@@ -853,6 +867,65 @@ mod tests {
             .reasons
             .iter()
             .any(|r| r.starts_with("Birth years differ by 4")));
+    }
+
+    fn sexed(name: &str, birth: &str, death: &str, sex: Sex) -> PersonData {
+        PersonData {
+            sex,
+            ..person(name, birth, death)
+        }
+    }
+
+    #[test]
+    fn conflicting_sex_is_penalised_and_unknown_is_neutral() {
+        let base = |a: Sex, b: Sex| {
+            let (d, _) = doc(&[
+                sexed("John Smith", "1900", "1970", a),
+                sexed("John Smith", "1900", "1970", b),
+            ]);
+            find_duplicate_candidates(&d)
+        };
+        let neutral = base(Sex::Unspecified, Sex::Unspecified);
+        assert_eq!(neutral.len(), 1);
+        assert_eq!(neutral[0].confidence, Confidence::High);
+
+        // Unspecified / Unknown against anything, and agreeing sexes, change
+        // nothing.
+        for (a, b) in [
+            (Sex::Unspecified, Sex::Male),
+            (Sex::Unknown, Sex::Female),
+            (Sex::Unknown, Sex::Other),
+            (Sex::Unknown, Sex::Unknown),
+            (Sex::Male, Sex::Male),
+            (Sex::Other, Sex::Other),
+        ] {
+            assert_eq!(base(a, b), neutral, "{a:?} / {b:?}");
+        }
+
+        // Different known sexes lower the score and cap the confidence.
+        for (a, b) in [
+            (Sex::Female, Sex::Male),
+            (Sex::Other, Sex::Male),
+            (Sex::Female, Sex::Other),
+        ] {
+            let c = base(a, b);
+            assert_eq!(c.len(), 1, "{a:?} / {b:?}");
+            assert_eq!(c[0].confidence, Confidence::Medium);
+            assert_eq!(c[0].score, neutral[0].score + SEX_CONFLICT_PENALTY);
+            assert!(c[0].reasons.contains(&format!("Different sex ({a} / {b})")));
+        }
+
+        // Without other evidence, a sex conflict drops a name-only match.
+        let (d, _) = doc(&[
+            sexed("Mary Jones", "", "", Sex::Female),
+            sexed("Mary Jones", "", "", Sex::Male),
+        ]);
+        assert!(find_duplicate_candidates(&d).is_empty());
+        let (d, _) = doc(&[
+            sexed("Mary Jones", "", "", Sex::Female),
+            sexed("Mary Jones", "", "", Sex::Unknown),
+        ]);
+        assert_eq!(find_duplicate_candidates(&d).len(), 1);
     }
 
     #[test]

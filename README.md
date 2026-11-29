@@ -61,7 +61,7 @@ Theme: the toolbar's Light/Dark Theme button, View → Toggle Light/Dark Theme o
 Shift+Ctrl/Cmd+L switches the window and canvas palette; Light is the default and the choice
 is remembered. On macOS a native menu bar (Lineage, File, Edit, View, Window) offers About,
 Quit (Cmd+Q, asks about unsaved changes), New/Open/Save/Save As, Import/Export GEDCOM,
-Export PNG/SVG/PDF, Undo/Redo (text undo while a text field is focused), Fit All (Cmd+0),
+Export PNG/SVG/PDF, Export Private Copy…, Undo/Redo (text undo while a text field is focused), Fit All (Cmd+0),
 Zoom In/Out (Cmd+= / Cmd+-) and the theme toggle.
 
 Canvas: drag to pan, Ctrl/Cmd+scroll or pinch to zoom, click to select.
@@ -110,6 +110,21 @@ severity filters, findings are grouped by severity, and each person link selects
 and centres the canvas on them, expanding collapsed branches or clearing a focus or house
 filter that hides them. Validation is strictly read-only: it never rewrites a date, link or any
 other data (`lineage_core::validation`).
+**Export Private Copy…** (v0.4.10-alpha; File menu, and Data ribbon → Export → Private Copy…)
+writes a copy of the tree for sharing with living people hidden. The dialog offers GEDCOM 5.5.1,
+GEDCOM 7.0, SVG, PNG and PDF, and three modes: **Redact living** (default: a living person stays
+in the tree as “Living” with their name, dates, places, notes, sex, house, title and ruler flag
+cleared; their family links are kept, with marriage details on those links cleared), **Exclude
+living** (living people and every link to them are left out), and **Anonymize everyone** (each
+person is “Person #N” with every fact and the ruler flag cleared; the family shape is kept). Living status is
+estimated from the dates alone and read conservatively: a non-empty death date means deceased; a
+birth date at least 110 years before today means deceased; a birth date that is readable and more
+recent means living; no readable birth date means presumed living. Each person has a tick box to
+override the estimate, and the dialog shows live counts of what the copy will contain. The copy is
+built in memory and only it is written: the open tree, its `.lineage` file and its saved state are
+never changed, and the open file cannot be chosen as the target. Notes and other text of deceased
+people are copied as they are, so check the copy before sharing it
+(`lineage_core::privacy`, `lineage_core::export_private`).
 A collapsible **Name parts** section breaks the name into prefix, given, surname prefix,
 surname and suffix (GEDCOM `NPFX`/`GIVN`/`SPFX`/`SURN`/`NSFX`), parsed automatically from the
 name — natural order or comma-inverted (`van der Berg, Dr. Jan, Jr.`). Editing a part stores the

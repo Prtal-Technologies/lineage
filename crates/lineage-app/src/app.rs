@@ -54,6 +54,14 @@ enum WelcomeAction {
     Dismiss,
 }
 
+/// The welcome card's start buttons, in the order they are laid out.
+const WELCOME_BUTTONS: [(WelcomeAction, &str); 4] = [
+    (WelcomeAction::AddFirstPerson, "+ Add First Person"),
+    (WelcomeAction::Open, "Open…"),
+    (WelcomeAction::ImportGedcom, "Import GEDCOM…"),
+    (WelcomeAction::ExploreSample, "Explore Sample Tree"),
+];
+
 /// The Home Person relationship line is recomputed only when one of these
 /// changes: the document revision, the Home Person, or the person shown.
 type HomeRelationKey = (u64, Option<PersonId>, PersonId);
@@ -866,6 +874,9 @@ pub struct LineageApp {
     /// Welcome card buttons drawn in the last frame, for tests.
     #[cfg(test)]
     welcome_buttons: Vec<(WelcomeAction, Rect)>,
+    /// Where the welcome card frame was drawn in the last frame, for tests.
+    #[cfg(test)]
+    welcome_card_rect: Option<Rect>,
     /// Where the inspector drew the Home Person toggle, for tests.
     #[cfg(test)]
     home_toggle: Option<Rect>,
@@ -982,6 +993,8 @@ impl LineageApp {
             #[cfg(test)]
             welcome_buttons: Vec::new(),
             #[cfg(test)]
+            welcome_card_rect: None,
+            #[cfg(test)]
             home_toggle: None,
             privacy_export: None,
             pack_message: None,
@@ -1024,6 +1037,8 @@ impl LineageApp {
         self.doc = doc;
         self.path = path;
         self.sample_tree = false;
+        // A new or opened tree shows the welcome card again while empty.
+        self.welcome_dismissed = false;
         self.history.reset();
         self.text_edit = None;
         self.text_focus = None;
@@ -1086,6 +1101,10 @@ impl LineageApp {
             (canvas.height() - 24.0).clamp(0.0, 330.0),
         );
         let card = Rect::from_center_size(canvas.center(), size);
+        #[cfg(test)]
+        {
+            self.welcome_card_rect = Some(card);
+        }
         ui.painter().rect(
             card,
             CornerRadius::same(10),
@@ -1093,41 +1112,9 @@ impl LineageApp {
             Stroke::new(1.0, pal.card_border),
             StrokeKind::Inside,
         );
-        let painter = ui.painter();
-        painter.text(
-            pos2(card.center().x, card.top() + 18.0),
-            Align2::CENTER_TOP,
-            "Welcome to Lineage",
-            FontId::proportional(20.0),
-            pal.text,
-        );
-        painter.text(
-            pos2(card.center().x, card.top() + 50.0),
-            Align2::CENTER_TOP,
-            "Start a family tree, or explore a fictional one.",
-            FontId::proportional(13.0),
-            pal.weak_text,
-        );
 
-        let buttons = [
-            (WelcomeAction::AddFirstPerson, "+ Add First Person"),
-            (WelcomeAction::Open, "Open…"),
-            (WelcomeAction::ImportGedcom, "Import GEDCOM…"),
-            (WelcomeAction::ExploreSample, "Explore Sample Tree"),
-        ];
         let mut clicked = None;
-        for (i, (action, label)) in buttons.into_iter().enumerate() {
-            let rect = Rect::from_center_size(
-                pos2(card.center().x, card.top() + 99.0 + i as f32 * 38.0),
-                vec2(240.0, 30.0),
-            );
-            if ui.put(rect, egui::Button::new(label)).clicked() {
-                clicked = Some(action);
-            }
-            #[cfg(test)]
-            self.welcome_buttons.push((action, rect));
-        }
-
+        // The dismiss button is pinned to the corner, above the body.
         let dismiss = Rect::from_min_size(card.right_top() + vec2(-30.0, 8.0), vec2(22.0, 22.0));
         if ui.put(dismiss, egui::Button::new("✕")).clicked() {
             clicked = Some(WelcomeAction::Dismiss);
@@ -1135,30 +1122,60 @@ impl LineageApp {
         #[cfg(test)]
         self.welcome_buttons.push((WelcomeAction::Dismiss, dismiss));
 
-        let painter = ui.painter();
-        let help = pal.weak_text;
-        painter.text(
-            pos2(card.center().x, card.top() + 262.0),
-            Align2::CENTER_TOP,
-            "Quick Help / Shortcuts",
-            FontId::proportional(12.0),
-            pal.text,
-        );
-        for (i, line) in [
-            "Ctrl/Cmd+N new · Ctrl/Cmd+O open · Ctrl/Cmd+S save",
-            "Ctrl/Cmd+Z undo · Shift+Ctrl/Cmd+Z redo · Ctrl/Cmd+0 fit all",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            painter.text(
-                pos2(card.center().x, card.top() + 282.0 + i as f32 * 16.0),
-                Align2::CENTER_TOP,
-                line,
-                FontId::proportional(11.5),
-                help,
-            );
-        }
+        // Everything else flows top to bottom inside the card. A card too
+        // short for its contents scrolls instead of spilling past its frame.
+        let body = Rect::from_min_max(card.min + vec2(16.0, 36.0), card.max - vec2(16.0, 8.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("welcome_card")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new("Welcome to Lineage")
+                                .size(20.0)
+                                .color(pal.text),
+                        );
+                        ui.label(
+                            egui::RichText::new("Start a family tree, or explore a fictional one.")
+                                .size(13.0)
+                                .color(pal.weak_text),
+                        );
+                    });
+                    ui.add_space(10.0);
+                    // Two columns that fill the body; narrower cards shrink
+                    // the buttons rather than overflow.
+                    let width =
+                        ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).min(160.0);
+                    for pair in WELCOME_BUTTONS.chunks(2) {
+                        ui.horizontal(|ui| {
+                            for &(action, label) in pair {
+                                let r = ui.add_sized([width, 28.0], egui::Button::new(label));
+                                if r.clicked() {
+                                    clicked = Some(action);
+                                }
+                                #[cfg(test)]
+                                self.welcome_buttons.push((action, r.rect));
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                    ui.add_space(8.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new("Quick Help / Shortcuts")
+                                .size(12.0)
+                                .color(pal.text),
+                        );
+                        for line in [
+                            "Ctrl/Cmd+N new · Ctrl/Cmd+O open · Ctrl/Cmd+S save",
+                            "Ctrl/Cmd+Z undo · Shift+Ctrl/Cmd+Z redo · Ctrl/Cmd+0 fit all",
+                        ] {
+                            ui.label(egui::RichText::new(line).size(11.5).color(pal.weak_text));
+                        }
+                    });
+                });
+        });
         clicked
     }
 
@@ -4553,6 +4570,7 @@ impl LineageApp {
             if !world.intersects(&view) {
                 continue;
             }
+            let is_home = self.doc.home_person() == Some(person.id);
             #[cfg(test)]
             self.canvas_layout.painted_cards.push(person.id);
             let r = to_s(world);
@@ -4632,13 +4650,14 @@ impl LineageApp {
                 self.canvas_layout.crowns.push((person.id, bounds));
                 let _ = bounds;
             }
-            if self.doc.home_person() == Some(person.id) {
-                // A star in the card's top-left corner, kept on screen size
-                // so it stays readable at every zoom.
-                let outer = (6.0 * z).clamp(4.0, 9.0);
-                let center = r.left_top() + vec2(outer + 4.0, outer + 4.0);
+            if is_home {
+                // The star sits in the card's top-left corner and scales
+                // with the card; the name keeps clear of it (see
+                // `card::HOME_NAME_INSET`).
+                let (cx, cy) = card::HOME_STAR_CENTRE;
+                let center = r.left_top() + vec2(cx, cy) * z;
                 painter.add(egui::Shape::convex_polygon(
-                    star_points(center, outer),
+                    star_points(center, card::HOME_STAR_RADIUS * z),
                     pal.crown,
                     Stroke::new(1.0, pal.card_border),
                 ));
@@ -4653,7 +4672,16 @@ impl LineageApp {
                 };
                 // Same lines and offsets as the image exports, fitted to
                 // the card with the widths egui actually draws.
-                let text = card_text(ui.ctx(), person, r.width() / z, z, features);
+                let text = card_text(
+                    ui.ctx(),
+                    person,
+                    r.width() / z,
+                    z,
+                    CardFeatures {
+                        home: is_home,
+                        ..features
+                    },
+                );
                 painter.text(
                     r.center() + vec2(0.0, text.name_offset() * z),
                     Align2::CENTER_CENTER,
@@ -14857,5 +14885,58 @@ mod tests {
             Some(t.aunt),
             "without a Home Person, A is the selection"
         );
+    }
+
+    #[test]
+    fn welcome_card_fits_inside_the_minimum_window() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        narrow_frame(&mut app, &ctx, vec![]);
+        narrow_frame(&mut app, &ctx, vec![]);
+        let card = app.welcome_card_rect.expect("the card is drawn");
+        assert!(Rect::from_min_size(Pos2::ZERO, NARROW).contains_rect(card));
+        for action in [
+            WelcomeAction::AddFirstPerson,
+            WelcomeAction::Open,
+            WelcomeAction::ImportGedcom,
+            WelcomeAction::ExploreSample,
+            WelcomeAction::Dismiss,
+        ] {
+            let r = welcome_rect(&app, action);
+            assert!(
+                card.contains_rect(r),
+                "{action:?} {r:?} must sit inside the card {card:?}"
+            );
+        }
+        let at = welcome_rect(&app, WelcomeAction::AddFirstPerson).center();
+        narrow_click(&mut app, &ctx, at);
+        assert_eq!(app.doc.len(), 1, "the first button works at 640x400");
+    }
+
+    #[test]
+    fn new_tree_brings_the_welcome_card_back_after_a_dismiss() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        let at = welcome_rect(&app, WelcomeAction::Dismiss).center();
+        click_at(&mut app, &ctx, at);
+        assert!(app.welcome_dismissed);
+        app.new_document();
+        assert!(!app.welcome_dismissed, "a new tree clears the dismissal");
+        run_frame(&mut app, &ctx, vec![]);
+        welcome_rect(&app, WelcomeAction::AddFirstPerson);
+    }
+
+    #[test]
+    fn long_home_names_keep_their_star_at_the_minimum_window() {
+        let mut d = TreeDocument::new();
+        let long = d.add_person(PersonData::named("W".repeat(60))).unwrap();
+        d.set_home_person(Some(long)).unwrap();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        let ctx = egui::Context::default();
+        narrow_frame(&mut app, &ctx, vec![]);
+        narrow_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.canvas_layout.home_stars, vec![long]);
     }
 }

@@ -36,6 +36,14 @@ impl Camera {
         Rect::from_min_size(min, vec2(r.w, r.h) * self.zoom)
     }
 
+    /// The world rectangle the canvas shows, grown by `margin_px` screen
+    /// pixels on every side (so strokes straddling the edge still draw).
+    pub fn visible_world(self, canvas: Rect, margin_px: f32) -> lineage_core::Rect {
+        let min = self.to_world(canvas, canvas.min - Vec2::splat(margin_px));
+        let max = self.to_world(canvas, canvas.max + Vec2::splat(margin_px));
+        lineage_core::Rect::new(min.x, min.y, max.x - min.x, max.y - min.y)
+    }
+
     /// Pans by a screen-space delta (e.g. a mouse drag).
     pub fn pan_screen(&mut self, delta: Vec2) {
         self.center -= delta / self.zoom;
@@ -78,6 +86,21 @@ mod tests {
 
     fn canvas() -> Rect {
         Rect::from_min_size(pos2(100.0, 50.0), vec2(800.0, 600.0))
+    }
+
+    #[test]
+    fn visible_world_inverts_the_screen_mapping() {
+        let cam = Camera {
+            center: pos2(500.0, -200.0),
+            zoom: 2.0,
+        };
+        let v = cam.visible_world(canvas(), 0.0);
+        assert_eq!((v.x, v.y, v.w, v.h), (300.0, -350.0, 400.0, 300.0));
+        let grown = cam.visible_world(canvas(), 10.0);
+        assert_eq!((grown.x, grown.w), (295.0, 410.0), "margin is in pixels");
+        let back = cam.rect_to_screen(canvas(), v);
+        assert!((back.min - canvas().min).length() < 1e-3);
+        assert!((back.max - canvas().max).length() < 1e-3);
     }
 
     #[test]

@@ -343,6 +343,44 @@ pub struct TreeDocument {
     pub(crate) partners: BTreeMap<(PersonId, PersonId), MarriageData>,
     /// Unknown fields read from the file, preserved on save.
     pub(crate) extensions: DocumentExtensions,
+    /// Reverse lookups derived from `parent_child` and `partners`, so
+    /// parents and partners of a person are found in O(log n) instead of
+    /// by scanning every link (which made large trees quadratic). Always
+    /// a pure function of the links, so derived equality is unaffected.
+    index: LinkIndex,
+}
+
+/// See [`TreeDocument::index`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LinkIndex {
+    /// (child, parent) for every (parent, child) link.
+    child_parent: BTreeSet<(PersonId, PersonId)>,
+    /// Both orientations of every partner link.
+    partner_of: BTreeSet<(PersonId, PersonId)>,
+}
+
+impl LinkIndex {
+    fn build(
+        parent_child: &BTreeSet<(PersonId, PersonId)>,
+        partners: &BTreeMap<(PersonId, PersonId), MarriageData>,
+    ) -> Self {
+        LinkIndex {
+            child_parent: parent_child.iter().map(|&(p, c)| (c, p)).collect(),
+            partner_of: partners
+                .keys()
+                .flat_map(|&(a, b)| [(a, b), (b, a)])
+                .collect(),
+        }
+    }
+}
+
+/// Every id paired with `id` as the first element of a pair set, ascending.
+fn range_of(
+    set: &BTreeSet<(PersonId, PersonId)>,
+    id: PersonId,
+) -> impl Iterator<Item = PersonId> + '_ {
+    set.range((id, PersonId(0))..=(id, PersonId(u64::MAX)))
+        .map(|&(_, x)| x)
 }
 
 /// Unknown fields kept for the document itself and for its links. Link
@@ -426,11 +464,7 @@ impl TreeDocument {
 
     /// Parents of `id`, ascending by id.
     pub fn parents_of(&self, id: PersonId) -> Vec<PersonId> {
-        self.parent_child
-            .iter()
-            .filter(|(_, c)| *c == id)
-            .map(|(p, _)| *p)
-            .collect()
+        range_of(&self.index.child_parent, id).collect()
     }
 
     /// Children of `id`, ascending by id.
@@ -443,21 +477,7 @@ impl TreeDocument {
 
     /// Partners of `id`, ascending by id.
     pub fn partners_of(&self, id: PersonId) -> Vec<PersonId> {
-        let mut v: Vec<PersonId> = self
-            .partners
-            .keys()
-            .filter_map(|&(a, b)| {
-                if a == id {
-                    Some(b)
-                } else if b == id {
-                    Some(a)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        v.sort();
-        v
+        range_of(&self.index.partner_of, id).collect()
     }
 
     pub fn are_partners(&self, a: PersonId, b: PersonId) -> bool {
@@ -718,9 +738,16 @@ impl TreeDocument {
         above.insert(parent);
         let mut below = self.descendants(child);
         below.insert(child);
-        let spans = self.partners.keys().any(|(a, b)| {
-            (above.contains(a) && below.contains(b)) || (above.contains(b) && below.contains(a))
-        });
+        // Walk the partners of the smaller side only: O(k log n) rather
+        // than a scan of every partnership in the tree.
+        let (small, large) = if above.len() <= below.len() {
+            (&above, &below)
+        } else {
+            (&below, &above)
+        };
+        let spans = small
+            .iter()
+            .any(|&x| range_of(&self.index.partner_of, x).any(|y| large.contains(&y)));
         if spans {
             return Err(TreeError::PartnerIsRelative);
         }
@@ -730,7 +757,7 @@ impl TreeDocument {
     /// Links two existing people as parent and child.
     pub fn link_parent(&mut self, parent: PersonId, child: PersonId) -> Result<(), TreeError> {
         self.can_link_parent(parent, child)?;
-        self.parent_child.insert((parent, child));
+        self.insert_parent_link(parent, child);
         Ok(())
     }
 
@@ -753,8 +780,7 @@ impl TreeDocument {
     /// Links two existing people as partners.
     pub fn link_partners(&mut self, a: PersonId, b: PersonId) -> Result<(), TreeError> {
         self.can_link_partners(a, b)?;
-        self.partners
-            .insert(partner_key(a, b), MarriageData::default());
+        self.insert_partner_link(a, b);
         Ok(())
     }
 
@@ -797,11 +823,10 @@ impl TreeDocument {
             return Err(TreeError::TooManyParents(child));
         }
         let id = self.add_person(data)?;
-        self.parent_child.insert((id, child));
+        self.insert_parent_link(id, child);
         if let ([other], true) = (existing.as_slice(), partner_with_existing) {
             // A brand-new person can never be a relative of `other`.
-            self.partners
-                .insert(partner_key(id, *other), MarriageData::default());
+            self.insert_partner_link(id, *other);
         }
         Ok(id)
     }
@@ -814,8 +839,7 @@ impl TreeDocument {
     ) -> Result<PersonId, TreeError> {
         self.require(person)?;
         let id = self.add_person(data)?;
-        self.partners
-            .insert(partner_key(id, person), MarriageData::default());
+        self.insert_partner_link(id, person);
         Ok(id)
     }
 
@@ -836,9 +860,9 @@ impl TreeDocument {
             }
         }
         let id = self.add_person(data)?;
-        self.parent_child.insert((parent, id));
+        self.insert_parent_link(parent, id);
         if let Some(cp) = co_parent {
-            self.parent_child.insert((cp, id));
+            self.insert_parent_link(cp, id);
         }
         Ok(id)
     }
@@ -859,6 +883,7 @@ impl TreeDocument {
     /// Removes the link between `parent` and `child`. Returns whether it existed.
     pub fn unlink_parent(&mut self, parent: PersonId, child: PersonId) -> bool {
         self.extensions.parent_links.remove(&(parent, child));
+        self.index.child_parent.remove(&(child, parent));
         self.parent_child.remove(&(parent, child))
     }
 
@@ -867,6 +892,8 @@ impl TreeDocument {
     pub fn unlink_partners(&mut self, a: PersonId, b: PersonId) -> bool {
         let key = partner_key(a, b);
         self.extensions.partner_links.remove(&key);
+        self.index.partner_of.remove(&(a, b));
+        self.index.partner_of.remove(&(b, a));
         self.partners.remove(&key).is_some()
     }
 
@@ -878,6 +905,8 @@ impl TreeDocument {
             .ok_or(TreeError::UnknownPerson(id))?;
         self.parent_child.retain(|&(p, c)| p != id && c != id);
         self.partners.retain(|&(a, b), _| a != id && b != id);
+        self.index.child_parent.retain(|&(c, p)| p != id && c != id);
+        self.index.partner_of.retain(|&(a, b)| a != id && b != id);
         let ext = &mut self.extensions;
         ext.parent_links.retain(|&(p, c), _| p != id && c != id);
         ext.partner_links.retain(|&(a, b), _| a != id && b != id);
@@ -887,7 +916,7 @@ impl TreeDocument {
     /// A copy holding only the people in `keep` and the links between
     /// them, ids unchanged. Used for read-only view projections.
     pub(crate) fn subset(&self, keep: &BTreeSet<PersonId>) -> TreeDocument {
-        TreeDocument {
+        let mut out = TreeDocument {
             next_id: self.next_id,
             people: self
                 .people
@@ -924,7 +953,39 @@ impl TreeDocument {
                     .map(|(k, e)| (*k, e.clone()))
                     .collect(),
             },
-        }
+            index: LinkIndex::default(),
+        };
+        out.rebuild_index();
+        out
+    }
+
+    /// Replaces every link at once (used by merging), keeping the reverse
+    /// index in step.
+    pub(crate) fn replace_links(
+        &mut self,
+        parent_child: BTreeSet<(PersonId, PersonId)>,
+        partners: BTreeMap<(PersonId, PersonId), MarriageData>,
+    ) {
+        self.parent_child = parent_child;
+        self.partners = partners;
+        self.rebuild_index();
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index = LinkIndex::build(&self.parent_child, &self.partners);
+    }
+
+    fn insert_parent_link(&mut self, parent: PersonId, child: PersonId) {
+        self.parent_child.insert((parent, child));
+        self.index.child_parent.insert((child, parent));
+    }
+
+    /// Adds a partner link with empty marriage details.
+    fn insert_partner_link(&mut self, a: PersonId, b: PersonId) {
+        self.partners
+            .insert(partner_key(a, b), MarriageData::default());
+        self.index.partner_of.insert((a, b));
+        self.index.partner_of.insert((b, a));
     }
 
     // ----- unknown fields (forward compatibility) ----------------------
@@ -1017,6 +1078,41 @@ impl TreeDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reverse link index must always equal one rebuilt from scratch,
+    /// whatever sequence of edits produced the document.
+    #[test]
+    fn link_index_tracks_every_mutation() {
+        fn check(d: &TreeDocument) {
+            assert_eq!(d.index, LinkIndex::build(&d.parent_child, &d.partners));
+        }
+        let mut d = TreeDocument::new();
+        let a = d.add_person(PersonData::named("A")).unwrap();
+        let b = d.add_partner(a, PersonData::named("B")).unwrap();
+        let c = d.add_child(a, PersonData::named("C")).unwrap();
+        let p = d.add_parent(a, PersonData::named("P")).unwrap();
+        let q = d.add_parent(a, PersonData::named("Q")).unwrap();
+        let e = d.add_person(PersonData::named("E")).unwrap();
+        d.link_partners(c, e).unwrap();
+        let f = d.add_person(PersonData::named("F")).unwrap();
+        d.link_parent(e, f).unwrap();
+        check(&d);
+        assert_eq!(d.parents_of(a), vec![p, q]);
+        assert_eq!(d.parents_of(c), vec![a, b]);
+        assert_eq!(d.partners_of(a), vec![b]);
+        assert_eq!(d.partners_of(p), vec![q]);
+        assert!(d.unlink_parent(b, c));
+        assert!(d.unlink_partners(c, e));
+        check(&d);
+        d.delete_person(a).unwrap();
+        check(&d);
+        assert!(d.partners_of(b).is_empty());
+        let keep: BTreeSet<PersonId> = [p, q, e].into();
+        check(&d.subset(&keep));
+        let big = crate::synthetic::generate(600, 9);
+        check(&big);
+        check(&crate::file::from_json(&crate::file::to_json(&big)).unwrap());
+    }
 
     fn named(n: &str) -> PersonData {
         PersonData::named(n)

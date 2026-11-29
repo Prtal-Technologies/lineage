@@ -2,7 +2,8 @@
 //! generational layout engine, the `.lineage` file format and GEDCOM
 //! 5.5.1 / 7.0 import and export, SVG / PNG / PDF image export of
 //! the whole tree, optional modules, declarative data packs, offline gazetteer packs
-//! and non-destructive relationship validation.
+//! non-destructive relationship validation and deterministic synthetic
+//! trees for large-tree performance baselines.
 //!
 //! This crate has no GUI dependencies so it can be tested and reused
 //! independently of the desktop application.
@@ -34,6 +35,7 @@ pub mod packs;
 pub mod places;
 pub mod relationships;
 pub mod render_export;
+pub mod synthetic;
 pub mod validation;
 
 pub use card::{CardFeatures, CardText};
@@ -92,6 +94,7 @@ pub use render_export::{
     missing_glyphs, missing_glyphs_with, save_tree_export, save_tree_export_with, ExportError,
     ExportFormat, ExportOptions,
 };
+pub use synthetic::{generate as generate_synthetic_tree, SyntheticConfig};
 pub use validation::{
     validate, validate_parts, validate_with, GraphParts, IssueKind, Severity, ValidationIssue,
     ValidationOptions, ValidationReport,

@@ -69,6 +69,19 @@ A **Sex / Gender** dropdown right after the name records Unspecified (the defaul
 Female, Male, Other / Non-binary or Unknown as one undoable step; it is used by GEDCOM and
 duplicate detection but not shown on cards, and an unspecified sex is not written to the file
 (older files load and save unchanged).
+**Merge People** (v0.4.7-alpha): each pair in **Find Duplicates…** has a **Merge…** button
+that opens a side-by-side dialog of Person A (kept, keeps their id) and Person B (absorbed):
+pick A or B for the name (with its name-part override), sex / gender, birth and death dates
+and places, and house / title / ruler (shown when either person has them or the Dynasty
+module is on, and preserved either way); notes can be kept from A, from B, or combined without
+repeating identical text. **Swap** exchanges who is kept. A preview lists the parents, children
+and partners after the merge (those moved from B are marked), how many shared links are
+combined, how marriage details with a shared partner are reconciled (A's non-empty date and
+place win, B fills the gaps), and any conflict that blocks the merge — merging a person with
+their own ancestor or descendant or with their partner, a third parent, or partners who would
+become ancestor and descendant. A blocked merge cannot be committed; a merge is one undo step,
+moves selection, focus and collapsed branches to the kept person, and carries over unknown
+file fields of the person and of their links (`lineage_core::merge`).
 A collapsible **Name parts** section breaks the name into prefix, given, surname prefix,
 surname and suffix (GEDCOM `NPFX`/`GIVN`/`SPFX`/`SURN`/`NSFX`), parsed automatically from the
 name — natural order or comma-inverted (`van der Berg, Dr. Jan, Jr.`). Editing a part stores the

@@ -30,6 +30,69 @@ impl std::fmt::Display for PersonId {
     }
 }
 
+/// A person's recorded sex / gender.
+///
+/// [`Sex::Unspecified`] (the default) means nothing has been recorded; it is
+/// omitted from `.lineage` files, so older files load unchanged and files
+/// without a recorded sex stay byte-identical. [`Sex::Unknown`] is an
+/// explicit "recorded as unknown" (GEDCOM `SEX U`), distinct from never
+/// having been set. Serialised in lowercase (`"female"`, `"male"`, ...).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sex {
+    /// Nothing recorded (the default; not written to files).
+    #[default]
+    Unspecified,
+    /// Female (GEDCOM `F`).
+    Female,
+    /// Male (GEDCOM `M`).
+    Male,
+    /// Other / non-binary (GEDCOM 7.0 `X`).
+    Other,
+    /// Explicitly recorded as unknown (GEDCOM `U`).
+    Unknown,
+}
+
+impl Sex {
+    /// Every value, in the order offered by the Inspector.
+    pub const ALL: [Sex; 5] = [
+        Sex::Unspecified,
+        Sex::Female,
+        Sex::Male,
+        Sex::Other,
+        Sex::Unknown,
+    ];
+
+    /// True for the default "nothing recorded" value.
+    pub fn is_unspecified(&self) -> bool {
+        *self == Sex::Unspecified
+    }
+
+    /// True for a definite sex ([`Sex::Female`], [`Sex::Male`] or
+    /// [`Sex::Other`]); [`Sex::Unspecified`] and [`Sex::Unknown`] carry no
+    /// information.
+    pub fn is_known(self) -> bool {
+        matches!(self, Sex::Female | Sex::Male | Sex::Other)
+    }
+
+    /// Human-readable label for the UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            Sex::Unspecified => "Unspecified",
+            Sex::Female => "Female",
+            Sex::Male => "Male",
+            Sex::Other => "Other / Non-binary",
+            Sex::Unknown => "Unknown",
+        }
+    }
+}
+
+impl std::fmt::Display for Sex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 /// Editable facts about a person. Dates are free text so that partial or
 /// approximate dates ("c. 1850", "1901-03") are representable.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +105,11 @@ pub struct PersonData {
     /// unchanged and files without overrides stay byte-identical.
     #[serde(default, skip_serializing_if = "NameParts::is_empty")]
     pub name_parts: NameParts,
+    /// Recorded sex / gender. [`Sex::Unspecified`] (the default) is omitted
+    /// from files, so older files load unchanged and files without a
+    /// recorded sex stay byte-identical.
+    #[serde(default, skip_serializing_if = "Sex::is_unspecified")]
+    pub sex: Sex,
     #[serde(default)]
     pub birth: String,
     /// Free-text place of birth. Omitted from files when empty, so older
@@ -1508,5 +1576,41 @@ mod tests {
         let p = Person::new(PersonId(1), full);
         assert_eq!(p.house(), Some("Y"));
         assert_eq!(p.title(), Some("Duke"));
+    }
+
+    #[test]
+    fn unspecified_sex_is_omitted_and_files_stay_byte_identical() {
+        let plain = PersonData::named("Ada");
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("sex"), "{json}");
+        // A legacy record without `sex` loads as Unspecified and saves back
+        // byte-for-byte.
+        let legacy = r#"{"name":"Ada","birth":"1815","death":"","notes":""}"#;
+        let back: PersonData = serde_json::from_str(legacy).unwrap();
+        assert_eq!(back.sex, Sex::Unspecified);
+        assert_eq!(serde_json::to_string(&back).unwrap(), legacy);
+    }
+
+    #[test]
+    fn sex_round_trips_through_serde() {
+        for sex in Sex::ALL {
+            let data = PersonData {
+                sex,
+                ..PersonData::named("X")
+            };
+            let json = serde_json::to_string(&data).unwrap();
+            assert_eq!(json.contains("\"sex\""), !sex.is_unspecified(), "{json}");
+            let back: PersonData = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, data);
+        }
+        let json = serde_json::to_string(&PersonData {
+            sex: Sex::Other,
+            ..PersonData::named("X")
+        })
+        .unwrap();
+        assert!(json.contains(r#""sex":"other""#), "{json}");
+        assert!(Sex::Female.is_known() && Sex::Other.is_known());
+        assert!(!Sex::Unknown.is_known() && !Sex::Unspecified.is_known());
+        assert_eq!(Sex::Other.to_string(), "Other / Non-binary");
     }
 }

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/lineage-core", "crates/lineage-app"]
 
 [workspace.package]
-version = "0.4.5-alpha"
+version = "0.4.6-alpha"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.85"

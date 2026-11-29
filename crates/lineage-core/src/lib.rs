@@ -60,7 +60,7 @@ pub use history::{resolve_selection, History, Restored, DEFAULT_HISTORY_CAPACITY
 pub use layout::{Junction, LayoutConfig, NodeLayout, Rect, TreeLayout, TreeLayoutEngine};
 pub use model::{
     house_color_index, normalize_house, Extensions, MarriageData, Person, PersonData, PersonId,
-    TreeDocument, TreeError, HOUSE_PALETTE_LEN, MAX_PARENTS,
+    Sex, TreeDocument, TreeError, HOUSE_PALETTE_LEN, MAX_PARENTS,
 };
 pub use modules::{
     Capability, ModuleDescriptor, ModuleError, ModuleRegistry, ModuleSet, Resolution,

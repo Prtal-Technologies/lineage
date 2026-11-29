@@ -65,6 +65,10 @@ Adding a child to someone with partners or co-parents, or adding a second parent
 co-parent to use (or none) and whether to also link the parents as partners.
 The inspector also edits birth and death places and, under each partner, the marriage date
 and place (each an undoable step; cards on the canvas still show only name and dates).
+A **Sex / Gender** dropdown right after the name records Unspecified (the default),
+Female, Male, Other / Non-binary or Unknown as one undoable step; it is used by GEDCOM and
+duplicate detection but not shown on cards, and an unspecified sex is not written to the file
+(older files load and save unchanged).
 A collapsible **Name parts** section breaks the name into prefix, given, surname prefix,
 surname and suffix (GEDCOM `NPFX`/`GIVN`/`SPFX`/`SURN`/`NSFX`), parsed automatically from the
 name — natural order or comma-inverted (`van der Berg, Dr. Jan, Jr.`). Editing a part stores the
@@ -95,7 +99,8 @@ the toolbar or View → Auto-format Places and Dates on macOS.
 
 GEDCOM: **Import GEDCOM…** replaces the tree with a GEDCOM 5.5.1 or 7.0 file (names
 with their `NPFX`/`GIVN`/`SPFX`/`SURN`/`NSFX` pieces, which are exported again for people with
-name-part overrides, birth/death dates and places (`BIRT`/`DEAT` `DATE`/`PLAC`), notes including shared
+name-part overrides, `SEX` (`M`/`F`/`X`/`U`, any case; a repeated or unrecognised
+`SEX` is reported), birth/death dates and places (`BIRT`/`DEAT` `DATE`/`PLAC`), notes including shared
 `NOTE`/`SNOTE` records, `FAM` partners with their `MARR` date and place, and children). The result is an unsaved tree with a fresh undo history, and any skipped tags or
 relationships are listed in a scrollable, copyable warnings panel (reopen it from the status
 bar). Save As refuses to overwrite the imported `.ged` file with a `.lineage` file. Files with ancestry cycles or partners who
@@ -111,6 +116,9 @@ extensions so Lineage
 reads them back exactly; the export lists them, as other programs see only the normalised form.
 Titles / epithets are written as the standard `TITL` (with a `_FULLTITLE` extension when the
 text needs it), and houses and rulers as the Lineage `_HOUSE` / `_RULER Y` extension tags.
+Sex is written as `SEX F` / `M` / `U` (none when unspecified); Other / Non-binary is `SEX X` in
+GEDCOM 7.0, and in 5.5.1 — which only defines `M`/`F`/`U` — the standard `SEX U` plus a
+`_SEX X` extension that Lineage reads back exactly (listed in the export report).
 
 Optional modules: **View → Modules…** (also on the ribbon's View tab) lists Lineage's optional
 feature modules with their version, description and dependencies, and switches each on or off.

@@ -824,6 +824,10 @@ pub struct LineageApp {
     /// Where the inspector drew the "Ruler / Succession" box, for tests.
     #[cfg(test)]
     ruler_checkbox: Option<Rect>,
+    /// Where the inspector drew the "Sex / Gender" dropdown and, while it
+    /// is open, each of its options, for tests.
+    #[cfg(test)]
+    sex_combo: Option<(Rect, Vec<(lineage_core::Sex, Rect)>)>,
     #[cfg(test)]
     modules_layout: ModulesLayout,
     #[cfg(test)]
@@ -919,6 +923,8 @@ impl LineageApp {
             canvas_layout: CanvasLayout::default(),
             #[cfg(test)]
             ruler_checkbox: None,
+            #[cfg(test)]
+            sex_combo: None,
             #[cfg(test)]
             modules_layout: ModulesLayout::default(),
             #[cfg(test)]
@@ -1894,6 +1900,22 @@ impl LineageApp {
             } else {
                 format!("{} is no longer marked as a ruler", self.name_of(id))
             };
+        }
+    }
+
+    /// Sets the recorded sex / gender of `id`, as its own undo step.
+    fn set_sex(&mut self, id: PersonId, sex: lineage_core::Sex) {
+        let r = self.mutate(|d| {
+            let data = d
+                .person_data_mut(id)
+                .ok_or(lineage_core::TreeError::UnknownPerson(id))?;
+            data.sex = sex;
+            Ok::<_, lineage_core::TreeError>(())
+        });
+        if r.is_ok() {
+            self.history.drop_last_if_unchanged(&self.doc);
+            self.revision += 1;
+            self.status = format!("Set sex / gender of {} to {sex}", self.name_of(id));
         }
     }
 
@@ -3358,6 +3380,8 @@ impl LineageApp {
                 }
             };
             let focus_name = std::mem::take(&mut self.focus_name);
+            let mut sex = data.sex;
+            let mut _sex_rects = (Rect::NOTHING, Vec::new());
             egui::Grid::new("person_fields")
                 .num_columns(2)
                 .spacing([8.0, 6.0])
@@ -3372,6 +3396,18 @@ impl LineageApp {
                         r.request_focus();
                     }
                     track(&r, TextField::Name);
+                    ui.end_row();
+                    ui.label("Sex / Gender");
+                    let r = egui::ComboBox::from_id_salt("person_sex")
+                        .selected_text(sex.label())
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            for option in lineage_core::Sex::ALL {
+                                let r = ui.selectable_value(&mut sex, option, option.label());
+                                _sex_rects.1.push((option, r.rect));
+                            }
+                        });
+                    _sex_rects.0 = r.response.rect;
                     ui.end_row();
                     ui.label("Born");
                     let r = date_field(ui, &mut data.birth, TextField::Birth);
@@ -3428,6 +3464,12 @@ impl LineageApp {
                 self.apply_name_action(id, action);
             } else if let Some(ruler) = ruler_toggle {
                 self.set_ruler(id, ruler);
+            } else if sex != data.sex {
+                self.set_sex(id, sex);
+            }
+            #[cfg(test)]
+            {
+                self.sex_combo = Some(_sex_rects);
             }
         }
 
@@ -7313,7 +7355,7 @@ mod tests {
     }
 
     const SAMPLE_GED: &str = "0 HEAD\n1 GEDC\n2 VERS 5.5.1\n1 CHAR UTF-8\n\
-        0 @P1@ INDI\n1 NAME Ada /Lovelace/\n1 SEX F\n0 @P2@ INDI\n1 NAME Byron\n\
+        0 @P1@ INDI\n1 NAME Ada /Lovelace/\n1 SEX F\n1 OCCU Mathematician\n0 @P2@ INDI\n1 NAME Byron\n\
         0 @F1@ FAM\n1 HUSB @P1@\n1 CHIL @P2@\n0 TRLR\n";
 
     fn write_ged(tag: &str, text: &str) -> PathBuf {
@@ -7379,7 +7421,11 @@ mod tests {
         assert!(app.status.contains("2 people"), "{}", app.status);
         assert!(app.status.contains("1 warning"), "{}", app.status);
         assert_eq!(app.import_warnings.len(), 1);
-        assert!(app.import_warnings[0].contains("INDI.SEX"));
+        assert!(app.import_warnings[0].contains("INDI.OCCU"));
+        assert_eq!(
+            app.doc.person(PersonId(1)).unwrap().data.sex,
+            lineage_core::Sex::Female
+        );
 
         // Edits are undoable, and undoing back to the import stays unsaved.
         app.add_unconnected();
@@ -9794,7 +9840,7 @@ mod tests {
             Some(release) => assert_eq!(lineage_core::APP_VERSION, release),
             None => {
                 assert_eq!(lineage_core::APP_VERSION, env!("CARGO_PKG_VERSION"));
-                assert_eq!(lineage_core::APP_VERSION, "0.4.5-alpha");
+                assert_eq!(lineage_core::APP_VERSION, "0.4.6-alpha");
             }
         }
         let mut app = LineageApp::new(None);
@@ -11484,6 +11530,46 @@ mod tests {
         app.redo();
         app.redo();
         assert_eq!(data_of(&app, a).title, "the Great");
+    }
+
+    #[test]
+    fn sex_dropdown_is_its_own_undo_step() {
+        use lineage_core::Sex;
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        let start = app.history.undo_len();
+        let rev = app.revision;
+        assert_eq!(data_of(&app, a).sex, Sex::Unspecified);
+        let (combo, options) = app.sex_combo.clone().expect("inspector shows the dropdown");
+        assert!(options.is_empty(), "closed until clicked");
+        click_at(&mut app, &ctx, combo.center());
+        let (_, options) = app.sex_combo.clone().unwrap();
+        assert_eq!(
+            options.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            Sex::ALL,
+            "every option is offered, in order"
+        );
+        let other = options.iter().find(|(s, _)| *s == Sex::Other).unwrap().1;
+        click_at(&mut app, &ctx, other.center());
+        assert_eq!(data_of(&app, a).sex, Sex::Other, "picking sets the sex");
+        assert_eq!(app.history.undo_len(), start + 1, "one step");
+        assert!(app.revision > rev);
+        assert!(app.is_modified());
+        app.undo();
+        assert_eq!(data_of(&app, a).sex, Sex::Unspecified);
+        app.redo();
+        assert_eq!(data_of(&app, a).sex, Sex::Other);
+        // Setting the same value again records nothing.
+        app.set_sex(a, Sex::Other);
+        assert_eq!(app.history.undo_len(), start + 1);
+        app.set_sex(a, Sex::Female);
+        assert_eq!(app.history.undo_len(), start + 2);
+        app.undo();
+        assert_eq!(data_of(&app, a).sex, Sex::Other);
+        // Back to Unspecified leaves no trace in the saved file.
+        app.set_sex(a, Sex::Unspecified);
+        assert!(!lineage_core::file::to_json(&app.doc).contains("sex"));
     }
 
     #[test]

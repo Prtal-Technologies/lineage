@@ -2,7 +2,7 @@
 //!
 //! Import understands the subset of GEDCOM that maps onto the Lineage
 //! model: `INDI` records (name with its `NPFX` / `GIVN` / `SPFX` / `SURN` /
-//! `NSFX` pieces, birth and death date and place, notes, `TITL` title or
+//! `NSFX` pieces, `SEX`, birth and death date and place, notes, `TITL` title or
 //! epithet, and the Lineage `_HOUSE` / `_RULER` extensions for house and
 //! ruler status),
 //! `FAM` records (`HUSB`/`WIFE` partners, marriage date and place, `CHIL`
@@ -27,6 +27,13 @@
 //! Jr.") only when a person has an explicit override, so the pieces of
 //! other programs' files survive a round trip. Without an override the
 //! `NAME` value is built from the parts parsed from the display name.
+//!
+//! Sex is written as `SEX F` / `M` / `U`, and [`Sex::Other`] as `SEX X`
+//! in 7.0. GEDCOM 5.5.1 only defines `M`, `F` and `U`, so there it is
+//! written as the standard `SEX U` plus a `_SEX X` extension that Lineage
+//! reads back exactly (listed by [`export_gedcom_report`]). An unspecified
+//! sex writes no `SEX` line. Import accepts `M`/`F`/`X`/`U` in either
+//! version, case-insensitively.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -37,7 +44,7 @@ use std::path::Path;
 use thiserror::Error;
 
 use crate::file::write_atomic;
-use crate::model::{MarriageData, PersonData, PersonId, TreeDocument, TreeError};
+use crate::model::{MarriageData, PersonData, PersonId, Sex, TreeDocument, TreeError};
 use crate::names::{complete_gedcom_parts, NamePart, NameParts};
 
 /// Conventional GEDCOM file extension (without the dot).
@@ -74,6 +81,10 @@ const HOUSE_TAG: &str = "_HOUSE";
 /// Extension tag on `INDI` (value `Y`) marking a ruler for the
 /// succession line.
 const RULER_TAG: &str = "_RULER";
+
+/// Extension tag under a 5.5.1 `SEX U` (value `X`) marking
+/// [`Sex::Other`], which 5.5.1 has no standard value for.
+const EXACT_SEX_TAG: &str = "_SEX";
 
 /// Sub-tag of the exact-value extensions naming how their value
 /// is encoded. Without it the value is taken literally.
@@ -665,6 +676,58 @@ impl Importer {
         full.unwrap_or_else(|| node.text.clone())
     }
 
+    /// Reads a `SEX` value (`M` / `F` / `X` / `U`, trimmed, any case),
+    /// honouring the 5.5.1 [`EXACT_SEX_TAG`] marker under `SEX U`. An
+    /// unrecognised value is discarded with a warning.
+    fn read_sex(&mut self, node: &Node) -> Sex {
+        let value = node.raw.trim();
+        let mut sex = match value.to_ascii_uppercase().as_str() {
+            "F" => Sex::Female,
+            "M" => Sex::Male,
+            "X" => Sex::Other,
+            "U" => Sex::Unknown,
+            _ => {
+                self.warnings.push(GedcomWarning::DiscardedValue {
+                    line: node.line,
+                    path: "INDI.SEX".into(),
+                    value: value.to_owned(),
+                });
+                Sex::Unspecified
+            }
+        };
+        let mut exact_seen = false;
+        for gc in &node.children {
+            if gc.tag != EXACT_SEX_TAG {
+                self.skip("INDI.SEX", gc);
+                continue;
+            }
+            let path = format!("INDI.SEX.{EXACT_SEX_TAG}");
+            if exact_seen {
+                self.warnings.push(GedcomWarning::ExtraValue {
+                    line: gc.line,
+                    path,
+                });
+                continue;
+            }
+            exact_seen = true;
+            for ggc in &gc.children {
+                self.skip(&path, ggc);
+            }
+            // The marker is valid only as `_SEX X` beneath `SEX U`.
+            let exact = gc.raw.trim();
+            if exact.eq_ignore_ascii_case("X") && sex == Sex::Unknown {
+                sex = Sex::Other;
+            } else {
+                self.warnings.push(GedcomWarning::DiscardedValue {
+                    line: gc.line,
+                    path,
+                    value: exact.to_owned(),
+                });
+            }
+        }
+        sex
+    }
+
     fn read_indi(
         &mut self,
         indi: &Node,
@@ -674,6 +737,7 @@ impl Importer {
         let mut memberships = Vec::new();
         let (mut name_seen, mut birt_seen, mut deat_seen) = (false, false, false);
         let (mut titl_seen, mut house_seen, mut ruler_seen) = (false, false, false);
+        let mut sex_seen = false;
         let mut note_parts = Vec::new();
         for c in &indi.children {
             match c.tag.as_str() {
@@ -689,6 +753,17 @@ impl Importer {
                     let (name, parts) = self.read_name(c);
                     data.name = name;
                     data.name_parts = parts;
+                }
+                "SEX" => {
+                    if sex_seen {
+                        self.warnings.push(GedcomWarning::ExtraValue {
+                            line: c.line,
+                            path: "INDI.SEX".into(),
+                        });
+                        continue;
+                    }
+                    sex_seen = true;
+                    data.sex = self.read_sex(c);
                 }
                 "BIRT" | "DEAT" => {
                     let seen = if c.tag == "BIRT" {
@@ -1497,6 +1572,22 @@ pub fn export_gedcom_report(doc: &TreeDocument, version: GedcomVersion) -> Gedco
                 ));
             }
         }
+        match (p.data.sex, version) {
+            (Sex::Unspecified, _) => {}
+            (Sex::Female, _) => w.line(1, None, "SEX", "F"),
+            (Sex::Male, _) => w.line(1, None, "SEX", "M"),
+            (Sex::Unknown, _) => w.line(1, None, "SEX", "U"),
+            (Sex::Other, GedcomVersion::V70) => w.line(1, None, "SEX", "X"),
+            (Sex::Other, GedcomVersion::V551) => {
+                // 5.5.1 has no `X`: standard `U` plus the exact extension.
+                w.line(1, None, "SEX", "U");
+                w.line(2, None, EXACT_SEX_TAG, "X");
+                lossy.push(format!(
+                    "{} sex Other / Non-binary is written as U for other programs (GEDCOM 5.5.1 has no X)",
+                    p.id
+                ));
+            }
+        }
         for (tag, label, date, place) in [
             ("BIRT", "birth", &p.data.birth, &p.data.birth_place),
             ("DEAT", "death", &p.data.death, &p.data.death_place),
@@ -1767,6 +1858,136 @@ mod tests {
         );
     }
 
+    fn sexed() -> TreeDocument {
+        let mut d = TreeDocument::new();
+        for (name, sex) in [
+            ("Nobody", Sex::Unspecified),
+            ("Ada", Sex::Female),
+            ("Byron", Sex::Male),
+            ("Sam", Sex::Other),
+            ("Anon", Sex::Unknown),
+        ] {
+            d.add_person(PersonData {
+                sex,
+                ..PersonData::named(name)
+            })
+            .unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn sex_round_trips_551() {
+        let d = sexed();
+        let report = export_gedcom_report(&d, GedcomVersion::V551);
+        let ged = &report.text;
+        assert!(
+            ged.contains("1 NAME Nobody\n0 @I2@"),
+            "no SEX when unspecified"
+        );
+        assert!(ged.contains("1 NAME Ada\n1 SEX F\n"));
+        assert!(ged.contains("1 NAME Byron\n1 SEX M\n"));
+        assert!(ged.contains("1 NAME Sam\n1 SEX U\n2 _SEX X\n"));
+        assert!(ged.contains("1 NAME Anon\n1 SEX U\n0 "));
+        assert!(!ged.contains("1 SEX X"), "X is not a 5.5.1 value");
+        assert_eq!(report.lossy.len(), 1, "{:?}", report.lossy);
+        assert!(report.lossy[0].contains("#4 sex Other"));
+        let r = import(ged);
+        assert_eq!(r.warnings, vec![]);
+        assert_eq!(r.document, d);
+        assert_eq!(export_gedcom(&r.document), *ged, "deterministic");
+    }
+
+    #[test]
+    fn sex_round_trips_70() {
+        let d = sexed();
+        let report = export_gedcom_report(&d, GedcomVersion::V70);
+        let ged = &report.text;
+        assert!(ged.contains("1 NAME Sam\n1 SEX X\n"));
+        assert!(ged.contains("1 NAME Anon\n1 SEX U\n"));
+        assert!(!ged.contains("_SEX"));
+        assert_eq!(report.lossy, Vec::<String>::new());
+        let r = import(ged);
+        assert_eq!(r.version, GedcomVersion::V70);
+        assert_eq!(r.warnings, vec![]);
+        assert_eq!(r.document, d);
+        assert_eq!(export_gedcom_as(&r.document, GedcomVersion::V70), *ged);
+    }
+
+    #[test]
+    fn sex_import_is_lenient_in_case_and_space_and_accepts_x_in_551() {
+        for head in [HEAD551, HEAD70] {
+            let ged = format!(
+                "{head}0 @I1@ INDI\n1 SEX  f \n0 @I2@ INDI\n1 SEX m\n0 @I3@ INDI\n1 SEX x\n0 @I4@ INDI\n1 SEX u\n0 TRLR\n"
+            );
+            let r = import(&ged);
+            assert_eq!(r.warnings, vec![]);
+            let sexes: Vec<Sex> = r.document.people().map(|p| p.data.sex).collect();
+            assert_eq!(sexes, [Sex::Female, Sex::Male, Sex::Other, Sex::Unknown]);
+        }
+    }
+
+    #[test]
+    fn invalid_and_duplicate_sex_are_warned() {
+        let ged = format!(
+            "{HEAD551}0 @I1@ INDI\n1 SEX Q\n0 @I2@ INDI\n1 SEX F\n1 SEX M\n\
+             0 @I3@ INDI\n1 SEX M\n2 _SEX X\n2 _FOO y\n0 @I4@ INDI\n1 SEX U\n2 _SEX X\n2 _SEX X\n\
+             0 @I5@ INDI\n1 SEX X\n2 _SEX X\n0 @I6@ INDI\n1 SEX U\n2 _SEX Y\n0 TRLR\n"
+        );
+        let r = import(&ged);
+        let sexes: Vec<Sex> = r.document.people().map(|p| p.data.sex).collect();
+        assert_eq!(
+            sexes,
+            [
+                Sex::Unspecified,
+                Sex::Female,
+                Sex::Male,
+                Sex::Other,
+                Sex::Other,
+                Sex::Unknown
+            ]
+        );
+        assert_eq!(
+            r.warnings,
+            vec![
+                GedcomWarning::DiscardedValue {
+                    line: 6,
+                    path: "INDI.SEX".into(),
+                    value: "Q".into()
+                },
+                GedcomWarning::ExtraValue {
+                    line: 9,
+                    path: "INDI.SEX".into()
+                },
+                GedcomWarning::DiscardedValue {
+                    line: 12,
+                    path: "INDI.SEX._SEX".into(),
+                    value: "X".into()
+                },
+                GedcomWarning::ExtraValue {
+                    line: 17,
+                    path: "INDI.SEX._SEX".into()
+                },
+                // `_SEX X` is valid only beneath `SEX U`.
+                GedcomWarning::DiscardedValue {
+                    line: 20,
+                    path: "INDI.SEX._SEX".into(),
+                    value: "X".into()
+                },
+                GedcomWarning::DiscardedValue {
+                    line: 23,
+                    path: "INDI.SEX._SEX".into(),
+                    value: "Y".into()
+                },
+                GedcomWarning::UnsupportedTag {
+                    path: "INDI.SEX._FOO".into(),
+                    line: 13,
+                    count: 1
+                },
+            ]
+        );
+    }
+
     #[test]
     fn unsupported_tags_are_reported_once_per_path() {
         let ged = format!(
@@ -1785,11 +2006,6 @@ mod tests {
                 GedcomWarning::UnresolvedPointer {
                     line: 15,
                     pointer: "@I7@".into()
-                },
-                GedcomWarning::UnsupportedTag {
-                    path: "INDI.SEX".into(),
-                    line: 6,
-                    count: 2
                 },
                 GedcomWarning::UnsupportedTag {
                     path: "INDI.BIRT.AGE".into(),

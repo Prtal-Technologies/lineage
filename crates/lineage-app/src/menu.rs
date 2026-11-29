@@ -41,13 +41,15 @@ pub enum MenuAction {
     ExploreSample,
     /// Select the Home Person and bring them into view.
     GoToHome,
+    /// Open the non-modal Timeline / Lifespan window.
+    Timeline,
 }
 
 // Only the native macOS menu (and tests) read the menu metadata; elsewhere
 // the toolbar calls the same actions directly.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl MenuAction {
-    pub const ALL: [MenuAction; 27] = [
+    pub const ALL: [MenuAction; 28] = [
         MenuAction::About,
         MenuAction::Quit,
         MenuAction::New,
@@ -75,6 +77,7 @@ impl MenuAction {
         MenuAction::DataPacks,
         MenuAction::ExploreSample,
         MenuAction::GoToHome,
+        MenuAction::Timeline,
     ];
 
     /// Stable menu item id.
@@ -107,6 +110,7 @@ impl MenuAction {
             MenuAction::DataPacks => "view.data_packs",
             MenuAction::ExploreSample => "file.explore_sample",
             MenuAction::GoToHome => "view.go_home",
+            MenuAction::Timeline => "view.timeline",
         }
     }
 
@@ -144,6 +148,7 @@ impl MenuAction {
             MenuAction::DataPacks => "Data Packs…",
             MenuAction::ExploreSample => "Explore Sample Tree",
             MenuAction::GoToHome => "Go to Home Person",
+            MenuAction::Timeline => "Timeline…",
         }
     }
 
@@ -210,6 +215,7 @@ impl MenuAction {
                     Some(A::ZoomIn),
                     Some(A::ZoomOut),
                     Some(A::ToggleMinimap),
+                    Some(A::Timeline),
                     None,
                     Some(A::ToggleTheme),
                     Some(A::ToggleAutoFormatPlaces),
@@ -488,6 +494,7 @@ mod tests {
                 Some(MenuAction::ZoomIn),
                 Some(MenuAction::ZoomOut),
                 Some(MenuAction::ToggleMinimap),
+                Some(MenuAction::Timeline),
                 None,
                 Some(MenuAction::ToggleTheme),
                 Some(MenuAction::ToggleAutoFormatPlaces),

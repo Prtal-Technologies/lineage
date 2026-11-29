@@ -38,10 +38,14 @@ pub mod relationships;
 pub mod render_export;
 pub mod sample;
 pub mod synthetic;
+pub mod timeline;
 pub mod validation;
 
 pub use card::{CardFeatures, CardText};
-pub use dates::{normalize_date, suggest_dates, DateHint, DateSuggestion};
+pub use dates::{
+    analyze_date, normalize_date, suggest_dates, DateAnalysis, DateCertainty, DateHint,
+    DateInterval, DatePrecision, DateSuggestion,
+};
 pub use duplicates::{
     find_duplicate_candidates, scan_duplicates, scan_duplicates_with, Confidence,
     DuplicateCandidate, DuplicateScan, ScanOptions, DEFAULT_CANDIDATE_LIMIT,
@@ -104,6 +108,9 @@ pub use render_export::{
 };
 pub use sample::{sample_tree, SAMPLE_HOME_PERSON, SAMPLE_TITLE};
 pub use synthetic::{generate as generate_synthetic_tree, SyntheticConfig};
+pub use timeline::{
+    LifespanBand, TimelineData, TimelineMarriage, TimelineRow, TimelineScope, YearBound,
+};
 pub use validation::{
     validate, validate_parts, validate_with, GraphParts, IssueKind, Severity, ValidationIssue,
     ValidationOptions, ValidationReport,

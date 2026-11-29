@@ -61,12 +61,14 @@ pub enum RibbonIcon {
     PrivateCopy,
     /// The Home Person: a house with a star in it.
     HomePerson,
+    /// Timeline: a year axis with two lifespan bars.
+    Timeline,
 }
 
 impl RibbonIcon {
     /// Every icon, for tests and previews.
     #[cfg(test)]
-    pub const ALL: [RibbonIcon; 32] = [
+    pub const ALL: [RibbonIcon; 33] = [
         RibbonIcon::New,
         RibbonIcon::Open,
         RibbonIcon::Save,
@@ -99,6 +101,7 @@ impl RibbonIcon {
         RibbonIcon::DataPacks,
         RibbonIcon::PrivateCopy,
         RibbonIcon::HomePerson,
+        RibbonIcon::Timeline,
     ];
 }
 
@@ -309,6 +312,29 @@ pub fn paint(painter: &Painter, rect: Rect, icon: RibbonIcon, colors: IconColors
             painter.circle(g.p(18.5, 18.0), g.len(3.5), soft(colors.ink), ink);
             line(&[(13.0, 4.0), (21.0, 4.0)], ink);
             line(&[(13.0, 8.0), (19.0, 8.0)], ink);
+        }
+        RibbonIcon::Timeline => {
+            // A year axis along the bottom, two lifespan bars above it.
+            line(&[(3.0, 20.0), (21.0, 20.0)], ink);
+            line(&[(6.0, 19.0), (6.0, 21.5)], ink);
+            line(&[(12.0, 19.0), (12.0, 21.5)], ink);
+            line(&[(18.0, 19.0), (18.0, 21.5)], ink);
+            let early = g.rect(3.0, 5.0, 13.0, 9.0);
+            painter.rect(
+                early,
+                g.len(1.0),
+                soft(colors.accent),
+                accent,
+                egui::StrokeKind::Middle,
+            );
+            let late = g.rect(9.0, 11.5, 21.0, 15.5);
+            painter.rect(
+                late,
+                g.len(1.0),
+                soft(colors.accent),
+                accent,
+                egui::StrokeKind::Middle,
+            );
         }
         RibbonIcon::FindDuplicates => {
             let back = g.rect(2.5, 3.0, 15.5, 15.0);

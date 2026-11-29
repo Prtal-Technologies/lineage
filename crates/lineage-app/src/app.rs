@@ -21,6 +21,7 @@ use lineage_core::{
     TreeError, TreeLayout, TreeLayoutEngine, TreeView, DEFAULT_CANDIDATE_LIMIT, FILE_EXTENSION,
     GEDCOM_EXTENSION, MAX_PARENTS, MAX_RELATIONSHIP_PATHS,
 };
+use lineage_core::{validate_with, Severity, ValidationIssue, ValidationOptions, ValidationReport};
 
 use crate::camera::Camera;
 use crate::menu::MenuAction;
@@ -453,6 +454,7 @@ const DATA_GROUPS: &[RibbonGroup] = &[
         ],
     ),
     group("Export", &[RibbonItem::ExportImage]),
+    group("Quality", &[RibbonItem::Action(MenuAction::ValidateTree)]),
 ];
 
 const VIEW_GROUPS: &[RibbonGroup] = &[
@@ -767,6 +769,8 @@ pub struct LineageApp {
     /// The open "Find Relationship" window, if any. Its active path is
     /// highlighted on the canvas while it is open.
     relationship: Option<RelationshipPanel>,
+    /// The open "Validate Tree" diagnostics window, if any.
+    validation: Option<ValidationPanel>,
     /// Frame the highlighted relationship path on the next canvas frame.
     fit_path_requested: bool,
     /// Active ribbon tab and whether its body is collapsed.
@@ -898,6 +902,7 @@ impl LineageApp {
             dismissed_duplicates: BTreeSet::new(),
             merge: None,
             relationship: None,
+            validation: None,
             fit_path_requested: false,
             ribbon: Ribbon::default(),
             #[cfg(test)]
@@ -1712,6 +1717,7 @@ impl LineageApp {
             MenuAction::Redo => self.redo(),
             MenuAction::FindDuplicates => self.request_duplicate_scan(),
             MenuAction::FindRelationship => self.open_relationship_finder(),
+            MenuAction::ValidateTree => self.open_validation(),
             MenuAction::FitAll => self.fit_requested = true,
             MenuAction::ZoomIn => self.request_zoom(KEY_ZOOM_STEP),
             MenuAction::ZoomOut => self.request_zoom(1.0 / KEY_ZOOM_STEP),
@@ -2712,6 +2718,211 @@ impl LineageApp {
         if self.duplicates.is_some() {
             self.request_duplicate_scan();
         }
+    }
+
+    // ----- tree validation ------------------------------------------------
+
+    /// Opens the "Validate Tree" window (or keeps it open) and validates.
+    fn open_validation(&mut self) {
+        self.validation.get_or_insert_with(ValidationPanel::default);
+        self.refresh_validation();
+    }
+
+    fn close_validation(&mut self) {
+        self.validation = None;
+    }
+
+    /// Re-validates whenever the document revision changed, so the open
+    /// window always describes the current tree. Validation only reads
+    /// the document: it never changes or "fixes" anything.
+    fn refresh_validation(&mut self) {
+        let Some(panel) = &mut self.validation else {
+            return;
+        };
+        if panel
+            .report
+            .as_ref()
+            .is_some_and(|(rev, _)| *rev == self.revision)
+        {
+            return;
+        }
+        let report = validate_with(&self.doc, &ValidationOptions::new());
+        panel.report = Some((self.revision, report));
+    }
+
+    /// The current report of the open window (tests only).
+    #[cfg(test)]
+    fn validation_report(&self) -> Option<&ValidationReport> {
+        self.validation.as_ref()?.report.as_ref().map(|(_, r)| r)
+    }
+
+    /// The non-modal "Validate Tree" window: counts per severity (each a
+    /// filter), then the findings grouped by severity with a link to each
+    /// person involved.
+    fn validation_panel(&mut self, ctx: &egui::Context) {
+        self.refresh_validation();
+        let Some(mut panel) = self.validation.take() else {
+            return;
+        };
+        #[cfg(test)]
+        {
+            panel.filters = [None; 3];
+        }
+        let pal = self.palette();
+        let mut open = true;
+        let mut jump = None;
+        let mut links = Vec::new();
+        egui::Window::new("Validate Tree")
+            .id(egui::Id::unique("validate_tree"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(480.0)
+            .default_height(440.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    "Checks relationships and dates for structural errors and historical \
+                     implausibilities. Lineage never changes anything on its own: jump to \
+                     the people involved to review each finding.",
+                );
+                let Some((_, report)) = &panel.report else {
+                    return;
+                };
+                let counts = Severity::ALL.map(|s| report.count(s));
+                ui.horizontal_wrapped(|ui| {
+                    for (i, sev) in Severity::ALL.into_iter().enumerate() {
+                        let text = egui::RichText::new(severity_count(sev, counts[i]))
+                            .color(severity_color(pal, sev))
+                            .strong();
+                        let _r = ui
+                            .checkbox(&mut panel.shown[i], text)
+                            .on_hover_text(format!(
+                                "Show or hide {}",
+                                severity_count(sev, 2).trim_start_matches("2 ")
+                            ));
+                        #[cfg(test)]
+                        {
+                            panel.filters[i] = Some(_r.rect);
+                        }
+                    }
+                });
+                ui.weak(format!(
+                    "{} {} checked · updates as you edit",
+                    report.people_checked,
+                    if report.people_checked == 1 {
+                        "person"
+                    } else {
+                        "people"
+                    }
+                ));
+                ui.separator();
+                if report.issues.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(12.0);
+                        ui.heading("No problems found");
+                        ui.label("Every relationship and date looks consistent.");
+                        ui.add_space(12.0);
+                    });
+                    return;
+                }
+                if report.is_clean() {
+                    ui.label("No errors or warnings; only informational notes remain.");
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, true])
+                    .max_height((ctx.content_rect().height() - 240.0).max(120.0))
+                    .show(ui, |ui| {
+                        let mut any = false;
+                        for (i, sev) in Severity::ALL.into_iter().enumerate() {
+                            if !panel.shown[i] || counts[i] == 0 {
+                                continue;
+                            }
+                            any = true;
+                            let title = egui::RichText::new(severity_count(sev, counts[i]))
+                                .color(severity_color(pal, sev))
+                                .strong();
+                            egui::CollapsingHeader::new(title)
+                                .id_salt(("validation_group", i))
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    for issue in report.issues.iter().filter(|x| x.severity == sev)
+                                    {
+                                        if let Some(id) =
+                                            self.validation_row(ui, pal, issue, &mut links)
+                                        {
+                                            jump = Some(id);
+                                        }
+                                    }
+                                });
+                        }
+                        if !any {
+                            ui.weak("Every finding is hidden by the filters above.");
+                        }
+                    });
+            });
+        #[cfg(test)]
+        {
+            panel.links = links;
+        }
+        #[cfg(not(test))]
+        drop(links);
+        self.validation = Some(panel);
+        if !open {
+            self.close_validation();
+            return;
+        }
+        if let Some(id) = jump {
+            self.jump_to(id);
+            self.status = format!("Showing {}", self.name_of(id));
+        }
+    }
+
+    /// One finding of the "Validate Tree" window; returns the person whose
+    /// link was clicked.
+    fn validation_row(
+        &self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        issue: &ValidationIssue,
+        links: &mut Vec<(PersonId, Rect)>,
+    ) -> Option<PersonId> {
+        const SHOWN: usize = 6;
+        let mut jump = None;
+        ui.group(|ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new(issue.kind.label())
+                    .color(severity_color(pal, issue.severity))
+                    .strong(),
+            )
+            .on_hover_text(issue.kind.code());
+            ui.label(&issue.message);
+            ui.horizontal_wrapped(|ui| {
+                for &id in issue.people.iter().take(SHOWN) {
+                    match self.doc.person(id) {
+                        Some(p) => {
+                            let r = ui
+                                .small_button(format!("→ {}", p.display_name()))
+                                .on_hover_text("Select this person and show them on the canvas");
+                            links.push((id, r.rect));
+                            if r.clicked() {
+                                jump = Some(id);
+                            }
+                        }
+                        None => {
+                            ui.add_enabled(
+                                false,
+                                egui::Button::new(format!("{id} (missing)")).small(),
+                            );
+                        }
+                    }
+                }
+                if issue.people.len() > SHOWN {
+                    ui.weak(format!("+{} more", issue.people.len() - SHOWN));
+                }
+            });
+        });
+        jump
     }
 
     // ----- relationship finder --------------------------------------------
@@ -5539,6 +5750,7 @@ impl LineageApp {
         self.duplicates_panel(ctx);
         self.merge_dialog(ctx);
         self.relationship_panel(ctx);
+        self.validation_panel(ctx);
         self.warnings_panel(ctx);
         self.about_dialog(ctx);
         self.modules_dialog(ctx);
@@ -5868,6 +6080,7 @@ fn ribbon_item_icon(item: RibbonItem, theme: Theme) -> RibbonIcon {
             MenuAction::ZoomIn => RibbonIcon::ZoomIn,
             MenuAction::FindRelationship => RibbonIcon::FindRelationship,
             MenuAction::FindDuplicates => RibbonIcon::FindDuplicates,
+            MenuAction::ValidateTree => RibbonIcon::ValidateTree,
             MenuAction::ImportGedcom => RibbonIcon::ImportGedcom,
             MenuAction::ExportGedcom => RibbonIcon::ExportGedcom,
             MenuAction::ToggleMinimap => RibbonIcon::Minimap,
@@ -6156,6 +6369,7 @@ fn ribbon_item_label(item: RibbonItem, theme: Theme, zoom: f32) -> String {
             MenuAction::ZoomIn => "+".into(),
             MenuAction::FindRelationship => "Find Relationship…".into(),
             MenuAction::FindDuplicates => "Find Duplicates…".into(),
+            MenuAction::ValidateTree => "Validate Tree…".into(),
             MenuAction::ImportGedcom => "Import GEDCOM…".into(),
             MenuAction::ExportGedcom => "Export GEDCOM…".into(),
             MenuAction::ToggleMinimap => "Minimap".into(),
@@ -6243,6 +6457,11 @@ fn ribbon_action_hint(action: MenuAction, theme: Theme) -> String {
             "Show how two people are related and highlight the path".into()
         }
         MenuAction::FindDuplicates => "List people who may have been entered twice".into(),
+        MenuAction::ValidateTree => {
+            "Check relationships and dates for errors and implausibilities; nothing is \
+             changed automatically"
+                .into()
+        }
         MenuAction::ImportGedcom => "Replace this tree with a GEDCOM 5.5.1 / 7.0 file".into(),
         MenuAction::ExportGedcom => "Save a copy as GEDCOM 5.5.1 (.ged)".into(),
         MenuAction::ToggleMinimap => {
@@ -6639,6 +6858,52 @@ fn date_field(ui: &mut egui::Ui, text: &mut String, field: TextField) -> egui::R
         response.mark_changed();
     }
     response
+}
+
+/// The "Validate Tree" window.
+#[derive(Debug, Clone)]
+struct ValidationPanel {
+    /// Which severities are listed, in [`Severity::ALL`] order.
+    shown: [bool; 3],
+    /// The report for the document revision it was computed at.
+    report: Option<(u64, ValidationReport)>,
+    /// Person links drawn in the last frame (tests only).
+    #[cfg(test)]
+    links: Vec<(PersonId, Rect)>,
+    /// Severity filter checkboxes drawn in the last frame (tests only).
+    #[cfg(test)]
+    filters: [Option<Rect>; 3],
+}
+
+impl Default for ValidationPanel {
+    fn default() -> Self {
+        ValidationPanel {
+            shown: [true; 3],
+            report: None,
+            #[cfg(test)]
+            links: Vec::new(),
+            #[cfg(test)]
+            filters: [None; 3],
+        }
+    }
+}
+
+/// "1 error", "3 warnings", "2 notes".
+fn severity_count(severity: Severity, n: usize) -> String {
+    let word = match severity {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+        Severity::Info => "note",
+    };
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+fn severity_color(pal: &Palette, severity: Severity) -> Color32 {
+    match severity {
+        Severity::Error => pal.danger,
+        Severity::Warning => pal.warning,
+        Severity::Info => pal.ribbon_accent,
+    }
 }
 
 /// State of the open "Find Duplicates" panel.
@@ -8638,6 +8903,7 @@ mod tests {
             MenuAction::About,
             MenuAction::FindDuplicates,
             MenuAction::FindRelationship,
+            MenuAction::ValidateTree,
         ] {
             app.dispatch(&ctx, action);
         }
@@ -8647,6 +8913,7 @@ mod tests {
         assert!(!app.show_about);
         assert!(app.duplicates.is_none());
         assert!(app.relationship.is_none());
+        assert!(app.validation.is_none());
     }
 
     #[test]
@@ -10362,7 +10629,7 @@ mod tests {
             Some(release) => assert_eq!(lineage_core::APP_VERSION, release),
             None => {
                 assert_eq!(lineage_core::APP_VERSION, env!("CARGO_PKG_VERSION"));
-                assert_eq!(lineage_core::APP_VERSION, "0.4.7-alpha");
+                assert_eq!(lineage_core::APP_VERSION, "0.4.8-alpha");
             }
         }
         let mut app = LineageApp::new(None);
@@ -10509,6 +10776,7 @@ mod tests {
                 &[
                     ("GEDCOM", &["Import GEDCOM…", "Export GEDCOM…"]),
                     ("Export", &["Export Image / PDF…"]),
+                    ("Quality", &["Validate Tree…"]),
                 ],
             ),
             (
@@ -10602,7 +10870,7 @@ mod tests {
         );
 
         click_tab(&mut app, &ctx, RibbonTab::Data);
-        assert_eq!(group_labels(&app), ["GEDCOM", "Export"]);
+        assert_eq!(group_labels(&app), ["GEDCOM", "Export", "Quality"]);
 
         click_tab(&mut app, &ctx, RibbonTab::View);
         assert_eq!(group_labels(&app), ["Appearance", "Preferences"]);
@@ -13346,5 +13614,180 @@ mod tests {
         assert!(app.packs.is_active(id));
         assert_eq!(place_texts(&mut app, "reval")[0], tallinn);
         assert!(app.place_gazetteer().errors.is_empty());
+    }
+
+    // ----- Validate Tree ----------------------------------------------------
+
+    fn dated(name: &str, birth: &str, death: &str) -> PersonData {
+        PersonData {
+            birth: birth.into(),
+            death: death.into(),
+            ..PersonData::named(name)
+        }
+    }
+
+    /// Grandma → Mom → Kid (Kid dies before being born) plus a Loner.
+    fn validation_app() -> (LineageApp, [PersonId; 4], egui::Context) {
+        let mut d = TreeDocument::new();
+        let grandma = d.add_person(dated("Grandma", "1850", "1920")).unwrap();
+        let mom = d.add_child(grandma, dated("Mom", "1880", "1950")).unwrap();
+        let kid = d.add_child(mom, dated("Kid", "1910", "1900")).unwrap();
+        let loner = d.add_person(dated("Loner", "", "")).unwrap();
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        (app, [grandma, mom, kid, loner], ctx)
+    }
+
+    fn validation_kinds(app: &LineageApp) -> Vec<lineage_core::IssueKind> {
+        app.validation_report()
+            .expect("report")
+            .issues
+            .iter()
+            .map(|i| i.kind)
+            .collect()
+    }
+
+    #[test]
+    fn validate_tree_opens_from_the_menu_with_counts_and_changes_nothing() {
+        use lineage_core::IssueKind as K;
+        let (mut app, [_, _, kid, loner], ctx) = validation_app();
+        let before = app.doc.clone();
+        dispatch_frame(&mut app, &ctx, MenuAction::ValidateTree);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.validation.is_some(), "non-modal window opens");
+        let report = app.validation_report().unwrap();
+        assert_eq!(report.error_count(), 0);
+        assert_eq!(report.warning_count(), 1);
+        assert_eq!(report.info_count(), 1);
+        assert_eq!(
+            validation_kinds(&app),
+            [K::DeathBeforeBirth, K::IsolatedPerson]
+        );
+        assert_eq!(report.issues[0].people, [kid]);
+        assert_eq!(report.issues[1].people, [loner]);
+        assert_eq!(app.doc, before, "validation never edits the tree");
+        assert!(!app.is_modified());
+        // Every listed person gets a link.
+        let links: Vec<PersonId> = app
+            .validation
+            .as_ref()
+            .unwrap()
+            .links
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(links, [kid, loner]);
+        // The window is non-modal: the canvas still takes commands, and
+        // dispatching again keeps the one window.
+        dispatch_frame(&mut app, &ctx, MenuAction::ValidateTree);
+        assert!(app.validation.is_some());
+        // A clean tree says so; dark theme renders too.
+        app.set_theme(Theme::Dark);
+        app.new_document();
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.validation_report().unwrap().issues.is_empty());
+        app.close_validation();
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.validation.is_none());
+    }
+
+    #[test]
+    fn clicking_an_issue_selects_and_reveals_the_person() {
+        let (mut app, [grandma, _, kid, _], ctx) = validation_app();
+        app.toggle_collapsed(grandma);
+        run_frame(&mut app, &ctx, vec![]);
+        app.refresh_view();
+        assert!(
+            !app.view.is_visible(kid),
+            "kid hidden in a collapsed branch"
+        );
+        dispatch_frame(&mut app, &ctx, MenuAction::ValidateTree);
+        run_frame(&mut app, &ctx, vec![]);
+        let (_, r) = *app
+            .validation
+            .as_ref()
+            .unwrap()
+            .links
+            .iter()
+            .find(|(id, _)| *id == kid)
+            .expect("link to Kid drawn");
+        click_at(&mut app, &ctx, r.center());
+        assert_eq!(app.selected, Some(kid));
+        app.refresh_view();
+        assert!(app.view.is_visible(kid), "collapsed branch expanded");
+        assert!(!app.collapsed.contains(&grandma));
+        assert!(app.validation.is_some(), "window stays open");
+    }
+
+    #[test]
+    fn severity_filters_hide_and_show_groups() {
+        let (mut app, [_, _, kid, loner], ctx) = validation_app();
+        dispatch_frame(&mut app, &ctx, MenuAction::ValidateTree);
+        run_frame(&mut app, &ctx, vec![]);
+        let links = |app: &LineageApp| -> Vec<PersonId> {
+            let panel = app.validation.as_ref().unwrap();
+            panel.links.iter().map(|(id, _)| *id).collect()
+        };
+        assert_eq!(links(&app), [kid, loner]);
+        let warnings = app.validation.as_ref().unwrap().filters[1].expect("drawn");
+        click_at(&mut app, &ctx, warnings.center());
+        assert_eq!(app.validation.as_ref().unwrap().shown, [true, false, true]);
+        assert_eq!(links(&app), [loner], "warnings hidden");
+        let info = app.validation.as_ref().unwrap().filters[2].expect("drawn");
+        click_at(&mut app, &ctx, info.center());
+        assert!(links(&app).is_empty(), "everything hidden");
+        click_at(&mut app, &ctx, warnings.center());
+        assert_eq!(links(&app), [kid], "warnings shown again");
+        // The counts stay those of the whole report.
+        assert_eq!(app.validation_report().unwrap().info_count(), 1);
+    }
+
+    #[test]
+    fn validation_refreshes_live_when_the_tree_changes() {
+        use lineage_core::IssueKind as K;
+        let (mut app, [_, mom, kid, loner], ctx) = validation_app();
+        dispatch_frame(&mut app, &ctx, MenuAction::ValidateTree);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(validation_kinds(&app).contains(&K::DeathBeforeBirth));
+        // Fix the death date: the warning disappears without reopening.
+        let fixed = dated("Kid", "1910", "1990");
+        app.edit_text(kid, TextField::Death, fixed);
+        app.end_text_edit();
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(validation_kinds(&app), [K::IsolatedPerson]);
+        // Linking the loner as a partner connects them.
+        app.link_existing(mom, loner, LinkKind::Partner);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(validation_kinds(&app).is_empty());
+        // Undo brings the note back.
+        app.undo();
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(validation_kinds(&app), [K::IsolatedPerson]);
+        // A deleted person's issues vanish with them.
+        app.undo();
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(validation_kinds(&app).contains(&K::DeathBeforeBirth));
+    }
+
+    #[test]
+    fn validate_tree_is_reachable_on_the_data_ribbon_at_the_minimum_width() {
+        let (mut app, _, ctx) = validation_app();
+        app.ribbon.tab = RibbonTab::Data;
+        narrow_frame(&mut app, &ctx, vec![]);
+        narrow_frame(&mut app, &ctx, vec![]);
+        assert_eq!(group_labels(&app), ["GEDCOM", "Export", "Quality"]);
+        let window = Rect::from_min_size(Pos2::ZERO, NARROW);
+        let r = scroll_ribbon_to(&mut app, &ctx, "Validate Tree…");
+        assert!(window.contains_rect(r), "Validate Tree… reachable at 640px");
+        narrow_click(&mut app, &ctx, r.center());
+        assert!(app.validation.is_some(), "opens once scrolled to");
+        narrow_frame(&mut app, &ctx, vec![]);
+        let links = app.validation.as_ref().unwrap().links.clone();
+        assert!(!links.is_empty());
+        for (_, r) in links {
+            assert!(window.contains_rect(r), "issue links inside 640px: {r:?}");
+        }
     }
 }

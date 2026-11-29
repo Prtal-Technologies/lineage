@@ -611,6 +611,143 @@ fn parse_words(s: &str, tolerance: Tolerance) -> Option<Date> {
     }
 }
 
+/// How many years an approximate date (`Abt`, `Cal`, `Est`, `~`) is
+/// widened by on each side before it is compared with another date, so
+/// plausibility checks never flag what an approximation can explain.
+pub(crate) const APPROXIMATE_YEARS: i64 = 5;
+
+/// What a date field says about when something happened, as inclusive day
+/// numbers (days since 1 Jan 1970 in the proleptic Gregorian calendar).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DateSpan {
+    /// The field is blank.
+    Empty,
+    /// Free text, a non-Gregorian calendar, a dual date or anything else
+    /// this module does not understand. Never compared.
+    Unknown,
+    /// The earliest and latest day the text allows (`None`: open ended,
+    /// as in `Bef 1900` or `Aft 1900`).
+    Known {
+        earliest: Option<i64>,
+        latest: Option<i64>,
+        /// A qualified approximation (`Abt`, `Cal`, `Est`), already widened
+        /// by [`APPROXIMATE_YEARS`].
+        approximate: bool,
+        /// A range written end first (`Bet 1890 and 1880`). The bounds are
+        /// then those of the range read either way round.
+        inverted: bool,
+    },
+}
+
+impl DateSpan {
+    pub(crate) fn earliest(self) -> Option<i64> {
+        match self {
+            DateSpan::Known { earliest, .. } => earliest,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn latest(self) -> Option<i64> {
+        match self {
+            DateSpan::Known { latest, .. } => latest,
+            _ => None,
+        }
+    }
+}
+
+/// Days since 1 Jan 1970 of a proleptic Gregorian date (Howard Hinnant's
+/// `days_from_civil`).
+pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+impl Date {
+    /// First and last day this (possibly partial) date covers.
+    fn bounds(self) -> (i64, i64) {
+        let y = i64::from(self.year);
+        match (self.month, self.day) {
+            (Some(m), Some(d)) => {
+                let n = days_from_civil(y, u32::from(m), u32::from(d));
+                (n, n)
+            }
+            (Some(m), None) => (
+                days_from_civil(y, u32::from(m), 1),
+                days_from_civil(y, u32::from(m), u32::from(days_in_month(m, self.year))),
+            ),
+            _ => (days_from_civil(y, 1, 1), days_from_civil(y, 12, 31)),
+        }
+    }
+}
+
+impl Reading {
+    /// Bounds of the reading; an ambiguous numeric date covers both.
+    fn bounds(self) -> (i64, i64) {
+        match self {
+            Reading::Exact(d) => d.bounds(),
+            Reading::Ambiguous {
+                month_first,
+                day_first,
+            } => {
+                let (a, b) = (month_first.bounds(), day_first.bounds());
+                (a.0.min(b.0), a.1.max(b.1))
+            }
+        }
+    }
+}
+
+/// Reads a date field conservatively into the span of days it allows.
+/// Only text [`normalize_date`] understands exactly is read; typos are
+/// never guessed at.
+pub(crate) fn date_span(raw: &str) -> DateSpan {
+    if raw.trim().is_empty() {
+        return DateSpan::Empty;
+    }
+    let Some(phrase) = parse_phrase(raw, Tolerance::Exact) else {
+        return DateSpan::Unknown;
+    };
+    let known = |earliest, latest| DateSpan::Known {
+        earliest,
+        latest,
+        approximate: false,
+        inverted: false,
+    };
+    match phrase {
+        Phrase::Plain(r) => {
+            let (a, b) = r.bounds();
+            known(Some(a), Some(b))
+        }
+        Phrase::Qualified(q, r) => {
+            let (a, b) = r.bounds();
+            let widen = APPROXIMATE_YEARS * 366;
+            match q {
+                Qualifier::Abt | Qualifier::Cal | Qualifier::Est => DateSpan::Known {
+                    earliest: Some(a - widen),
+                    latest: Some(b + widen),
+                    approximate: true,
+                    inverted: false,
+                },
+                Qualifier::Bef | Qualifier::To => known(None, Some(b)),
+                Qualifier::Aft | Qualifier::From => known(Some(a), None),
+            }
+        }
+        Phrase::Between(x, y) | Phrase::FromTo(x, y) => {
+            let (x, y) = (x.bounds(), y.bounds());
+            DateSpan::Known {
+                earliest: Some(x.0.min(y.0)),
+                latest: Some(x.1.max(y.1)),
+                approximate: false,
+                inverted: x.0 > y.1,
+            }
+        }
+    }
+}
+
 /// True for a structured GEDCOM date value: upper-case keywords and
 /// months, single spaces, and a valid Gregorian date in each position —
 /// `1850`, `DEC 1815`, `12 DEC 1815`, `ABT 1850` (also `CAL`, `EST`,
@@ -664,6 +801,55 @@ fn gedcom_simple_date(words: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn date_spans_are_read_conservatively() {
+        let day = |y, m, d| days_from_civil(y, m, d);
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+        assert_eq!(date_span("  "), DateSpan::Empty);
+        assert_eq!(date_span("spring 1920"), DateSpan::Unknown);
+        assert_eq!(date_span("@#DJULIAN@ 1750"), DateSpan::Unknown);
+        let s = date_span("15 Feb 1944");
+        assert_eq!(
+            (s.earliest(), s.latest()),
+            (Some(day(1944, 2, 15)), Some(day(1944, 2, 15)))
+        );
+        let s = date_span("Feb 1944");
+        assert_eq!(
+            (s.earliest(), s.latest()),
+            (Some(day(1944, 2, 1)), Some(day(1944, 2, 29)))
+        );
+        let s = date_span("1944");
+        assert_eq!(
+            (s.earliest(), s.latest()),
+            (Some(day(1944, 1, 1)), Some(day(1944, 12, 31)))
+        );
+        let s = date_span("Abt 1900");
+        assert!(s.earliest().unwrap() < day(1895, 1, 2));
+        assert!(s.latest().unwrap() > day(1905, 12, 30));
+        assert_eq!(date_span("BEF 1900").earliest(), None);
+        assert_eq!(date_span("after 1900").latest(), None);
+        let s = date_span("Bet 1890 and 1880");
+        assert!(matches!(s, DateSpan::Known { inverted: true, .. }));
+        assert_eq!(
+            (s.earliest(), s.latest()),
+            (Some(day(1880, 1, 1)), Some(day(1890, 12, 31)))
+        );
+        assert!(matches!(
+            date_span("Bet 1880 and 1890"),
+            DateSpan::Known {
+                inverted: false,
+                ..
+            }
+        ));
+        // An ambiguous numeric date covers both readings.
+        let s = date_span("2/3/1944");
+        assert_eq!(
+            (s.earliest(), s.latest()),
+            (Some(day(1944, 2, 3)), Some(day(1944, 3, 2)))
+        );
+    }
 
     #[test]
     fn gedcom_date_grammar_and_calendar_validity() {

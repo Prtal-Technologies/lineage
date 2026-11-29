@@ -257,6 +257,35 @@ and the partners of its members. Both are view settings: they never change the t
 history or the saved file. The new fields are left out of `.lineage` files when unused, so older
 files load unchanged and are saved byte-identically apart from the schema version.
 
+### Local person portraits
+
+Select a person and choose **Attach Portrait…** in the Inspector to copy in a PNG or JPEG.
+Lineage keeps a local PNG no larger than 256 × 256 pixels, preserves the aspect ratio, and
+strips source metadata. The original is not changed or needed after attachment. To replace a
+portrait, attach another image; if the asset is missing or unreadable, the Inspector offers
+**Re-link Portrait…** and **Clear Portrait**. Attach, replace and clear can be undone. **View →
+Show Portraits on Cards** (also in ribbon Settings) shows thumbnails or gender-coded placeholders
+when no image is available. Turning it off removes the slot without changing the tree or the
+Inspector preview. The Inspector shows a placeholder for an unattached portrait and a warning
+for a missing or unreadable attachment.
+
+Portrait files sit in a sidecar folder alongside the tree: `Family.lineage` uses
+`Family.portraits/`, and the JSON stores only relative references. Until Save or Save As,
+new attachments are staged in memory. **Save As** copies the readable portraits currently
+referenced by the tree into the new tree’s sidecar; the old tree is left alone. Missing or
+corrupt images do not stop a tree from opening. To move or back up a tree, keep the `.lineage`
+file, its matching `.portraits/` folder, and any `.lineage.bak` together, with their names
+unchanged. The `.bak` is a JSON backup, not a separate copy of the images. Lineage does not
+automatically delete old portrait files: an undo step or backup can still refer to them. In an
+open session, undo after Save As can still use historical assets at their original location.
+
+**Sharing and privacy:** A sidecar may contain photos of living people and old portraits no
+longer shown in the current tree. Do not share it as a private copy. Redacting living people
+clears their portrait references; excluding them removes their records; anonymizing everyone
+clears all references. GEDCOM 5.5.1 and 7.0 do not import or export these attachments, and
+SVG/PNG/PDF tree exports do not include portraits. Neither regular nor private exports copy
+sidecar files.
+
 File format versions: `.lineage` files carry a schema version (currently 2) that is separate from
 the release version. Files from older Lineage releases (version 1) open normally. Saving upgrades
 them, and the original is first kept as `<name>.lineage.v1.bak` next to the usual

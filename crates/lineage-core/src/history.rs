@@ -11,7 +11,7 @@
 //! simply "current generation != saved generation": undoing back to the
 //! saved state clears it and redoing away from it sets it again.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::model::{PersonId, TreeDocument};
 
@@ -119,6 +119,40 @@ impl History {
     /// Used when a document is created or opened.
     pub fn reset(&mut self) {
         *self = Self::new(self.capacity);
+    }
+
+    /// Applies Save As reference changes without creating an edit or changing
+    /// the meaning of a snapshot. Historical-only assets stay at their source.
+    pub fn remap_portraits(&mut self, paths: &BTreeMap<String, String>) {
+        let discarded = self.last_discarded.iter_mut();
+        for entry in self
+            .undo
+            .iter_mut()
+            .chain(&mut self.redo)
+            .chain(discarded.flat_map(|d| d.redo.iter_mut().chain(&mut d.evicted)))
+        {
+            entry.doc.remap_portraits(paths);
+        }
+    }
+
+    /// Finalizes a step that can no longer be withdrawn as a no-op.
+    /// Returns whether history lost snapshots that could still own assets.
+    pub fn finish_step(&mut self) -> bool {
+        self.last_discarded
+            .take()
+            .is_some_and(|d| d.evicted.is_some() || !d.redo.is_empty())
+    }
+
+    pub(crate) fn snapshots(&self) -> impl Iterator<Item = &TreeDocument> {
+        self.undo
+            .iter()
+            .chain(&self.redo)
+            .chain(
+                self.last_discarded
+                    .iter()
+                    .flat_map(|d| d.redo.iter().chain(&d.evicted)),
+            )
+            .map(|entry| &entry.doc)
     }
 
     fn fresh_generation(&mut self) -> u64 {

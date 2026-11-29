@@ -36,6 +36,7 @@ pub mod places;
 pub mod privacy;
 pub mod relationships;
 pub mod render_export;
+pub mod sample;
 pub mod synthetic;
 pub mod validation;
 
@@ -101,6 +102,7 @@ pub use render_export::{
     missing_glyphs, missing_glyphs_with, save_tree_export, save_tree_export_with, ExportError,
     ExportFormat, ExportOptions,
 };
+pub use sample::{sample_tree, SAMPLE_HOME_PERSON, SAMPLE_TITLE};
 pub use synthetic::{generate as generate_synthetic_tree, SyntheticConfig};
 pub use validation::{
     validate, validate_parts, validate_with, GraphParts, IssueKind, Severity, ValidationIssue,

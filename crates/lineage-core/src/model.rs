@@ -341,6 +341,11 @@ pub struct TreeDocument {
     /// Keeping the details in the partner map means removing a partnership
     /// (unlinking or deleting a person) removes its details too.
     pub(crate) partners: BTreeMap<(PersonId, PersonId), MarriageData>,
+    /// The project's Home Person: the anchor that relationship summaries and
+    /// the Relationship Finder start from. Always a person in `people`
+    /// (cleared when that person is deleted, merged away or left out of a
+    /// copy). Omitted from files when unset.
+    pub(crate) home_person: Option<PersonId>,
     /// Unknown fields read from the file, preserved on save.
     pub(crate) extensions: DocumentExtensions,
     /// Reverse lookups derived from `parent_child` and `partners`, so
@@ -897,12 +902,31 @@ impl TreeDocument {
         self.partners.remove(&key).is_some()
     }
 
-    /// Deletes a person and every relationship that references them.
+    /// The Home Person, if one is set.
+    pub fn home_person(&self) -> Option<PersonId> {
+        self.home_person
+    }
+
+    /// Sets or clears the Home Person. Fails, leaving the anchor unchanged,
+    /// when `id` is not a person in this tree.
+    pub fn set_home_person(&mut self, id: Option<PersonId>) -> Result<(), TreeError> {
+        if let Some(id) = id {
+            self.require(id)?;
+        }
+        self.home_person = id;
+        Ok(())
+    }
+
+    /// Deletes a person and every relationship that references them. A
+    /// deleted Home Person leaves the anchor unset.
     pub fn delete_person(&mut self, id: PersonId) -> Result<Person, TreeError> {
         let person = self
             .people
             .remove(&id)
             .ok_or(TreeError::UnknownPerson(id))?;
+        if self.home_person == Some(id) {
+            self.home_person = None;
+        }
         self.parent_child.retain(|&(p, c)| p != id && c != id);
         self.partners.retain(|&(a, b), _| a != id && b != id);
         self.index.child_parent.retain(|&(c, p)| p != id && c != id);
@@ -953,6 +977,8 @@ impl TreeDocument {
                     .map(|(k, e)| (*k, e.clone()))
                     .collect(),
             },
+            // A Home Person left out of the copy leaves the anchor unset.
+            home_person: self.home_person.filter(|h| keep.contains(h)),
             index: LinkIndex::default(),
         };
         out.rebuild_index();
@@ -1043,12 +1069,14 @@ impl TreeDocument {
     }
 
     /// Rebuilds a document from raw parts, validating every invariant.
-    /// Each partner link carries its marriage details.
+    /// Each partner link carries its marriage details. A Home Person must
+    /// be one of `people`: a dangling anchor is rejected, not dropped.
     pub(crate) fn from_parts(
         next_id: u64,
         people: Vec<Person>,
         parent_child: Vec<(PersonId, PersonId)>,
         partners: Vec<(PersonId, PersonId, MarriageData)>,
+        home_person: Option<PersonId>,
     ) -> Result<Self, String> {
         let mut doc = TreeDocument::new();
         for p in people {
@@ -1070,6 +1098,12 @@ impl TreeDocument {
             doc.link_partners(a, b)
                 .map_err(|e| format!("invalid partner link {} - {}: {e}", a.0, b.0))?;
             doc.partners.insert(partner_key(a, b), marriage);
+        }
+        if let Some(home) = home_person {
+            if !doc.people.contains_key(&home) {
+                return Err(format!("home person {} does not exist", home.0));
+            }
+            doc.home_person = Some(home);
         }
         Ok(doc)
     }
@@ -1400,6 +1434,55 @@ mod tests {
     }
 
     #[test]
+    fn home_person_must_be_a_real_person() {
+        let mut d = TreeDocument::new();
+        let a = d.add_person(named("A")).unwrap();
+        assert_eq!(d.home_person(), None);
+        assert_eq!(
+            d.set_home_person(Some(PersonId(99))),
+            Err(TreeError::UnknownPerson(PersonId(99)))
+        );
+        assert_eq!(d.home_person(), None, "a rejected set changes nothing");
+        d.set_home_person(Some(a)).unwrap();
+        assert_eq!(d.home_person(), Some(a));
+        d.set_home_person(None).unwrap();
+        assert_eq!(d.home_person(), None);
+    }
+
+    #[test]
+    fn deleting_the_home_person_clears_the_anchor() {
+        let mut d = TreeDocument::new();
+        let a = d.add_person(named("A")).unwrap();
+        let b = d.add_person(named("B")).unwrap();
+        d.set_home_person(Some(a)).unwrap();
+        d.delete_person(b).unwrap();
+        assert_eq!(d.home_person(), Some(a), "other people leave it alone");
+        d.delete_person(a).unwrap();
+        assert_eq!(d.home_person(), None);
+    }
+
+    #[test]
+    fn subset_drops_an_anchor_outside_the_copy() {
+        let mut d = TreeDocument::new();
+        let a = d.add_person(named("A")).unwrap();
+        let b = d.add_person(named("B")).unwrap();
+        d.set_home_person(Some(a)).unwrap();
+        assert_eq!(d.subset(&[b].into()).home_person(), None);
+        assert_eq!(d.subset(&[a, b].into()).home_person(), Some(a));
+    }
+
+    #[test]
+    fn from_parts_rejects_a_dangling_home_person() {
+        let p = |id: u64| Person::new(PersonId(id), named("x"));
+        let err =
+            TreeDocument::from_parts(1, vec![p(1)], vec![], vec![], Some(PersonId(9))).unwrap_err();
+        assert!(err.contains("home person 9"), "{err}");
+        let doc =
+            TreeDocument::from_parts(1, vec![p(1)], vec![], vec![], Some(PersonId(1))).unwrap();
+        assert_eq!(doc.home_person(), Some(PersonId(1)));
+    }
+
+    #[test]
     fn from_parts_keeps_marriage_details() {
         let p = |id: u64| Person::new(PersonId(id), named("x"));
         let doc = TreeDocument::from_parts(
@@ -1407,6 +1490,7 @@ mod tests {
             vec![p(1), p(2)],
             vec![],
             vec![(PersonId(2), PersonId(1), wed("1900", "Ely"))],
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1421,6 +1505,7 @@ mod tests {
                 (PersonId(1), PersonId(2), wed("1900", "")),
                 (PersonId(2), PersonId(1), wed("1910", "")),
             ],
+            None,
         )
         .is_err());
     }
@@ -1498,27 +1583,34 @@ mod tests {
     #[test]
     fn from_parts_validates() {
         let p = |id: u64| Person::new(PersonId(id), named("x"));
-        assert!(TreeDocument::from_parts(0, vec![p(1), p(1)], vec![], vec![]).is_err());
+        assert!(TreeDocument::from_parts(0, vec![p(1), p(1)], vec![], vec![], None).is_err());
         assert!(TreeDocument::from_parts(
             0,
             vec![p(1), p(2)],
             vec![(PersonId(1), PersonId(2)), (PersonId(2), PersonId(1))],
-            vec![]
+            vec![],
+            None,
         )
         .is_err());
-        assert!(
-            TreeDocument::from_parts(0, vec![p(1)], vec![(PersonId(1), PersonId(5))], vec![])
-                .is_err()
-        );
-        let mut exhausted = TreeDocument::from_parts(u64::MAX, vec![p(1)], vec![], vec![]).unwrap();
+        assert!(TreeDocument::from_parts(
+            0,
+            vec![p(1)],
+            vec![(PersonId(1), PersonId(5))],
+            vec![],
+            None
+        )
+        .is_err());
+        let mut exhausted =
+            TreeDocument::from_parts(u64::MAX, vec![p(1)], vec![], vec![], None).unwrap();
         assert_eq!(
             exhausted.add_person(named("x")),
             Err(TreeError::IdsExhausted)
         );
-        let mut max_id = TreeDocument::from_parts(0, vec![p(u64::MAX)], vec![], vec![]).unwrap();
+        let mut max_id =
+            TreeDocument::from_parts(0, vec![p(u64::MAX)], vec![], vec![], None).unwrap();
         assert_eq!(max_id.next_id(), u64::MAX);
         assert_eq!(max_id.add_person(named("x")), Err(TreeError::IdsExhausted));
-        let doc = TreeDocument::from_parts(0, vec![p(7)], vec![], vec![]).unwrap();
+        let doc = TreeDocument::from_parts(0, vec![p(7)], vec![], vec![], None).unwrap();
         assert_eq!(
             doc.next_id(),
             7,

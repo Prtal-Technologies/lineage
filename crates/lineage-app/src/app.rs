@@ -39,8 +39,24 @@ enum PendingAction {
     New,
     Open,
     ImportGedcom,
+    ExploreSample,
     Quit,
 }
+
+/// A button of the first-run welcome card on an empty canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WelcomeAction {
+    AddFirstPerson,
+    Open,
+    ImportGedcom,
+    ExploreSample,
+    /// Hide the card for this session; the empty-tree prompt stays.
+    Dismiss,
+}
+
+/// The Home Person relationship line is recomputed only when one of these
+/// changes: the document revision, the Home Person, or the person shown.
+type HomeRelationKey = (u64, Option<PersonId>, PersonId);
 
 /// A `.lineage` file that failed to open but has a valid backup, waiting
 /// for the user to choose whether to open the backup instead.
@@ -416,6 +432,7 @@ const HOME_GROUPS: &[RibbonGroup] = &[
         "Navigate",
         &[
             RibbonItem::Action(MenuAction::FitAll),
+            RibbonItem::Action(MenuAction::GoToHome),
             RibbonItem::Action(MenuAction::ZoomOut),
             RibbonItem::ZoomLevel,
             RibbonItem::Action(MenuAction::ZoomIn),
@@ -655,6 +672,8 @@ struct CanvasLayout {
     house_bars: Vec<(PersonId, Rect, Color32)>,
     /// Ruler crowns drawn: person and the crown's screen bounds.
     crowns: Vec<(PersonId, Rect)>,
+    /// Home Person stars drawn.
+    home_stars: Vec<PersonId>,
     /// Cards outlined by the Succession highlight.
     succession_cards: Vec<PersonId>,
     /// Connector segments of the Succession highlight.
@@ -835,6 +854,21 @@ pub struct LineageApp {
     custom_pack_dir: Option<PathBuf>,
     /// The Data Packs… dialog is open.
     show_packs: bool,
+    /// The open tree is the fictional sample: an unsaved buffer with no
+    /// file behind it, so Save asks where to save and never overwrites one.
+    sample_tree: bool,
+    /// The first-run welcome card was dismissed; the plain empty prompt
+    /// shows instead until a tree is opened or made.
+    welcome_dismissed: bool,
+    /// The Home Person relationship line shown in the inspector, cached by
+    /// [`HomeRelationKey`]; `None` text when there is no recorded relation.
+    home_relation: Option<(HomeRelationKey, Option<String>)>,
+    /// Welcome card buttons drawn in the last frame, for tests.
+    #[cfg(test)]
+    welcome_buttons: Vec<(WelcomeAction, Rect)>,
+    /// Where the inspector drew the Home Person toggle, for tests.
+    #[cfg(test)]
+    home_toggle: Option<Rect>,
     /// The Export Private Copy… dialog, while it is open.
     privacy_export: Option<PrivacyExportDialog>,
     /// Outcome of the last data pack action, shown in the dialog.
@@ -942,6 +976,13 @@ impl LineageApp {
             default_pack_dir: None,
             custom_pack_dir: None,
             show_packs: false,
+            sample_tree: false,
+            welcome_dismissed: false,
+            home_relation: None,
+            #[cfg(test)]
+            welcome_buttons: Vec::new(),
+            #[cfg(test)]
+            home_toggle: None,
             privacy_export: None,
             pack_message: None,
             confirm_pack_remove: None,
@@ -982,6 +1023,7 @@ impl LineageApp {
         self.revision += 1;
         self.doc = doc;
         self.path = path;
+        self.sample_tree = false;
         self.history.reset();
         self.text_edit = None;
         self.text_focus = None;
@@ -1008,6 +1050,145 @@ impl LineageApp {
     fn new_document(&mut self) {
         self.replace_document(TreeDocument::new(), None);
         self.status = "New tree".into();
+    }
+
+    /// Opens the fictional sample tree as an unsaved buffer. It has no file,
+    /// so Save asks where to save and a user's file is never written over.
+    fn explore_sample(&mut self) {
+        self.replace_document(lineage_core::sample_tree(), None);
+        self.sample_tree = true;
+        self.status = "Opened the sample tree (unsaved). Save As… keeps a copy; nothing is \
+                       written to a file until you choose one."
+            .into();
+    }
+
+    /// Runs a button of the welcome card.
+    fn apply_welcome(&mut self, action: WelcomeAction) {
+        match action {
+            WelcomeAction::AddFirstPerson => self.add_unconnected(),
+            WelcomeAction::Open => self.request(PendingAction::Open),
+            WelcomeAction::ImportGedcom => self.request(PendingAction::ImportGedcom),
+            WelcomeAction::ExploreSample => self.request(PendingAction::ExploreSample),
+            WelcomeAction::Dismiss => self.welcome_dismissed = true,
+        }
+    }
+
+    /// The first-run card on an empty canvas: the ways to start a tree, and
+    /// a compact keyboard hint. Returns the button clicked this frame.
+    fn welcome_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        canvas: Rect,
+        pal: &Palette,
+    ) -> Option<WelcomeAction> {
+        let size = vec2(
+            (canvas.width() - 24.0).clamp(0.0, 360.0),
+            (canvas.height() - 24.0).clamp(0.0, 330.0),
+        );
+        let card = Rect::from_center_size(canvas.center(), size);
+        ui.painter().rect(
+            card,
+            CornerRadius::same(10),
+            pal.card_fill,
+            Stroke::new(1.0, pal.card_border),
+            StrokeKind::Inside,
+        );
+        let painter = ui.painter();
+        painter.text(
+            pos2(card.center().x, card.top() + 18.0),
+            Align2::CENTER_TOP,
+            "Welcome to Lineage",
+            FontId::proportional(20.0),
+            pal.text,
+        );
+        painter.text(
+            pos2(card.center().x, card.top() + 50.0),
+            Align2::CENTER_TOP,
+            "Start a family tree, or explore a fictional one.",
+            FontId::proportional(13.0),
+            pal.weak_text,
+        );
+
+        let buttons = [
+            (WelcomeAction::AddFirstPerson, "+ Add First Person"),
+            (WelcomeAction::Open, "Open…"),
+            (WelcomeAction::ImportGedcom, "Import GEDCOM…"),
+            (WelcomeAction::ExploreSample, "Explore Sample Tree"),
+        ];
+        let mut clicked = None;
+        for (i, (action, label)) in buttons.into_iter().enumerate() {
+            let rect = Rect::from_center_size(
+                pos2(card.center().x, card.top() + 99.0 + i as f32 * 38.0),
+                vec2(240.0, 30.0),
+            );
+            if ui.put(rect, egui::Button::new(label)).clicked() {
+                clicked = Some(action);
+            }
+            #[cfg(test)]
+            self.welcome_buttons.push((action, rect));
+        }
+
+        let dismiss = Rect::from_min_size(card.right_top() + vec2(-30.0, 8.0), vec2(22.0, 22.0));
+        if ui.put(dismiss, egui::Button::new("✕")).clicked() {
+            clicked = Some(WelcomeAction::Dismiss);
+        }
+        #[cfg(test)]
+        self.welcome_buttons.push((WelcomeAction::Dismiss, dismiss));
+
+        let painter = ui.painter();
+        let help = pal.weak_text;
+        painter.text(
+            pos2(card.center().x, card.top() + 262.0),
+            Align2::CENTER_TOP,
+            "Quick Help / Shortcuts",
+            FontId::proportional(12.0),
+            pal.text,
+        );
+        for (i, line) in [
+            "Ctrl/Cmd+N new · Ctrl/Cmd+O open · Ctrl/Cmd+S save",
+            "Ctrl/Cmd+Z undo · Shift+Ctrl/Cmd+Z redo · Ctrl/Cmd+0 fit all",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            painter.text(
+                pos2(card.center().x, card.top() + 282.0 + i as f32 * 16.0),
+                Align2::CENTER_TOP,
+                line,
+                FontId::proportional(11.5),
+                help,
+            );
+        }
+        clicked
+    }
+
+    /// A strip across the top of the canvas marking the open sample tree as
+    /// an unsaved buffer, with a Save As… button.
+    fn sample_banner(&mut self, ui: &mut egui::Ui, canvas: Rect, pal: &Palette) {
+        let width = (canvas.width() - 24.0).clamp(0.0, 360.0);
+        let strip = Rect::from_min_size(
+            pos2(canvas.center().x - width / 2.0, canvas.top() + 10.0),
+            vec2(width, 30.0),
+        );
+        ui.painter().rect(
+            strip,
+            CornerRadius::same(6),
+            pal.card_fill,
+            Stroke::new(1.0, pal.card_border),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            strip.left_center() + vec2(10.0, 0.0),
+            Align2::LEFT_CENTER,
+            lineage_core::SAMPLE_TITLE,
+            FontId::proportional(12.5),
+            pal.text,
+        );
+        let button =
+            Rect::from_center_size(strip.right_center() - vec2(56.0, 0.0), vec2(92.0, 22.0));
+        if ui.put(button, egui::Button::new("Save As…")).clicked() {
+            self.save_as();
+        }
     }
 
     /// Folder of the open tree, else of the GEDCOM it was imported from.
@@ -1330,6 +1511,9 @@ impl LineageApp {
         match lineage_core::save_with_report(&self.doc, path) {
             Ok(report) => {
                 self.path = Some(path.to_path_buf());
+                // The sample is now a real file the user chose: no longer a
+                // disposable buffer.
+                self.sample_tree = false;
                 self.history.mark_saved();
                 self.status = format!("Saved {}", display_file(path));
                 if let Some(from) = report.upgraded_from {
@@ -1381,6 +1565,7 @@ impl LineageApp {
             PendingAction::New => self.new_document(),
             PendingAction::Open => self.open_dialog(),
             PendingAction::ImportGedcom => self.import_dialog(),
+            PendingAction::ExploreSample => self.explore_sample(),
             PendingAction::Quit => self.allow_close = true,
         }
     }
@@ -1702,6 +1887,8 @@ impl LineageApp {
             }
             MenuAction::New => self.request(PendingAction::New),
             MenuAction::Open => self.request(PendingAction::Open),
+            MenuAction::ExploreSample => self.request(PendingAction::ExploreSample),
+            MenuAction::GoToHome => self.go_to_home(),
             MenuAction::Save => {
                 self.save();
             }
@@ -1911,6 +2098,95 @@ impl LineageApp {
                 n => format!("Highlighting {n} rulers and their succession"),
             }
         };
+    }
+
+    /// Makes `id` the Home Person, or clears the anchor with `None`, as its
+    /// own undo step.
+    fn set_home_person(&mut self, id: Option<PersonId>) {
+        let r = self.mutate(|d| d.set_home_person(id));
+        if r.is_ok() {
+            self.history.drop_last_if_unchanged(&self.doc);
+            self.revision += 1;
+            self.status = match id {
+                Some(h) => format!("{} is now the Home Person", self.name_of(h)),
+                None => "Cleared the Home Person".into(),
+            };
+        }
+    }
+
+    /// Selects the Home Person, widens the view so they are shown, and
+    /// centres the canvas on them. Without a Home Person it says how to set one.
+    fn go_to_home(&mut self) {
+        let Some(home) = self.doc.home_person() else {
+            self.status = "No Home Person yet: select a person and choose Set as Home Person \
+                           in the Inspector"
+                .into();
+            return;
+        };
+        self.selected = Some(home);
+        self.ensure_visible(home);
+        self.center_requested = Some(home);
+        self.status = format!("Home Person: {}", self.name_of(home));
+    }
+
+    /// The Inspector's Home Person row: a toggle for `id`, and, when another
+    /// person is the Home Person, a line with their relationship to them.
+    fn home_person_controls(&mut self, ui: &mut egui::Ui, id: PersonId) {
+        let home = self.doc.home_person();
+        let mut change = None;
+        let mut toggle = Rect::NOTHING;
+        ui.horizontal_wrapped(|ui| {
+            if home == Some(id) {
+                let r = ui
+                    .button("Home Person ★")
+                    .on_hover_text("Clear the Home Person");
+                toggle = r.rect;
+                if r.clicked() {
+                    change = Some(None);
+                }
+            } else {
+                let r = ui.button("Set as Home Person").on_hover_text(
+                    "The anchor relationships are measured from; Go to Home selects it",
+                );
+                toggle = r.rect;
+                if r.clicked() {
+                    change = Some(Some(id));
+                }
+            }
+        });
+        #[cfg(test)]
+        {
+            self.home_toggle = Some(toggle);
+        }
+        if let Some(text) = self.home_relation_text(id) {
+            let shown = egui::RichText::new(&text).weak();
+            ui.add(egui::Label::new(shown).truncate())
+                .on_hover_text(text);
+        }
+        if let Some(next) = change {
+            self.set_home_person(next);
+        }
+    }
+
+    /// "Relationship to <Home>: <relationship>" for `id`, or `None` when
+    /// there is no Home Person or `id` is the Home Person. Cached until the
+    /// document, the Home Person or the person shown changes.
+    fn home_relation_text(&mut self, id: PersonId) -> Option<String> {
+        let home = self.doc.home_person()?;
+        if home == id {
+            return None;
+        }
+        let key = (self.revision, Some(home), id);
+        if let Some((cached, text)) = &self.home_relation {
+            if *cached == key {
+                return text.clone();
+            }
+        }
+        let text = lineage_core::find_relationships(&self.doc, home, id)
+            .ok()
+            .map(|s| format!("Relationship to {}: {}", self.name_of(home), s.headline()));
+        self.home_relation = Some((key, text.clone()));
+        text
     }
 
     /// Sets whether `id` is a ruler, as its own undo step.
@@ -2960,11 +3236,12 @@ impl LineageApp {
     // ----- relationship finder --------------------------------------------
 
     /// Opens the "Find Relationship" window. A new window starts with the
-    /// selected person (if any) as person A.
+    /// Home Person as person A when one is set, else the selected person.
+    /// An open window is left as the user shaped it.
     fn open_relationship_finder(&mut self) {
         if self.relationship.is_none() {
             self.relationship = Some(RelationshipPanel {
-                a: self.selected,
+                a: self.doc.home_person().or(self.selected),
                 ..RelationshipPanel::default()
             });
         }
@@ -3143,11 +3420,14 @@ impl LineageApp {
     // ----- UI ------------------------------------------------------------
 
     fn update_title(&mut self, ctx: &egui::Context) {
-        let name = self
-            .path
-            .as_deref()
-            .map(display_file)
-            .unwrap_or_else(|| "Untitled".into());
+        let name = if self.sample_tree {
+            lineage_core::SAMPLE_TITLE.into()
+        } else {
+            self.path
+                .as_deref()
+                .map(display_file)
+                .unwrap_or_else(|| "Untitled".into())
+        };
         let title = format!(
             "{}{name} — Lineage",
             if self.is_modified() { "• " } else { "" }
@@ -3509,6 +3789,7 @@ impl LineageApp {
         let enabled = match item {
             RibbonItem::Action(MenuAction::Undo) => self.history.can_undo(),
             RibbonItem::Action(MenuAction::Redo) => self.history.can_redo(),
+            RibbonItem::Action(MenuAction::GoToHome) => self.doc.home_person().is_some(),
             RibbonItem::Focus(FocusMode::All) => true,
             RibbonItem::Focus(_) => self.selected.is_some_and(|id| self.doc.contains(id)),
             RibbonItem::ExpandAll => !self.collapsed.is_empty(),
@@ -3827,6 +4108,7 @@ impl LineageApp {
         }
 
         ui.add_space(8.0);
+        self.home_person_controls(ui, id);
         let parents = self.doc.parents_of(id);
         ui.horizontal_wrapped(|ui| {
             let can_parent = parents.len() < MAX_PARENTS;
@@ -4119,19 +4401,29 @@ impl LineageApp {
         }
 
         // --- empty state
+        #[cfg(test)]
+        self.welcome_buttons.clear();
         if self.doc.is_empty() {
-            painter.text(
-                canvas.center() - vec2(0.0, 20.0),
-                Align2::CENTER_CENTER,
-                "This tree is empty",
-                FontId::proportional(20.0),
-                pal.weak_text,
-            );
-            let btn = Rect::from_center_size(canvas.center() + vec2(0.0, 20.0), vec2(160.0, 32.0));
-            if ui.put(btn, egui::Button::new("Add first person")).clicked() {
-                self.add_unconnected();
+            if self.welcome_dismissed {
+                painter.text(
+                    canvas.center() - vec2(0.0, 20.0),
+                    Align2::CENTER_CENTER,
+                    "This tree is empty",
+                    FontId::proportional(20.0),
+                    pal.weak_text,
+                );
+                let btn =
+                    Rect::from_center_size(canvas.center() + vec2(0.0, 20.0), vec2(160.0, 32.0));
+                if ui.put(btn, egui::Button::new("Add first person")).clicked() {
+                    self.add_unconnected();
+                }
+            } else if let Some(action) = self.welcome_card(ui, canvas, pal) {
+                self.apply_welcome(action);
             }
             return;
+        }
+        if self.sample_tree {
+            self.sample_banner(ui, canvas, pal);
         }
 
         let cam = self.camera;
@@ -4339,6 +4631,19 @@ impl LineageApp {
                 #[cfg(test)]
                 self.canvas_layout.crowns.push((person.id, bounds));
                 let _ = bounds;
+            }
+            if self.doc.home_person() == Some(person.id) {
+                // A star in the card's top-left corner, kept on screen size
+                // so it stays readable at every zoom.
+                let outer = (6.0 * z).clamp(4.0, 9.0);
+                let center = r.left_top() + vec2(outer + 4.0, outer + 4.0);
+                painter.add(egui::Shape::convex_polygon(
+                    star_points(center, outer),
+                    pal.crown,
+                    Stroke::new(1.0, pal.card_border),
+                ));
+                #[cfg(test)]
+                self.canvas_layout.home_stars.push(person.id);
             }
             if z >= CARD_TEXT_MIN_ZOOM {
                 let text_color = if selected {
@@ -6297,6 +6602,7 @@ fn ribbon_item_icon(item: RibbonItem, theme: Theme) -> RibbonIcon {
             MenuAction::ImportGedcom => RibbonIcon::ImportGedcom,
             MenuAction::ExportGedcom => RibbonIcon::ExportGedcom,
             MenuAction::ExportPrivate => RibbonIcon::PrivateCopy,
+            MenuAction::GoToHome => RibbonIcon::HomePerson,
             MenuAction::ToggleMinimap => RibbonIcon::Minimap,
             MenuAction::Modules => RibbonIcon::Modules,
             MenuAction::DataPacks => RibbonIcon::DataPacks,
@@ -6590,6 +6896,7 @@ fn ribbon_item_label(item: RibbonItem, theme: Theme, zoom: f32) -> String {
             MenuAction::ToggleMinimap => "Minimap".into(),
             MenuAction::Modules => "Modules…".into(),
             MenuAction::DataPacks => "Data Packs…".into(),
+            MenuAction::GoToHome => "Go to Home".into(),
             MenuAction::ToggleTheme => format!("{} Theme", theme.toggled().label()),
             other => format!("{other:?}"),
         },
@@ -6676,6 +6983,9 @@ fn ribbon_action_hint(action: MenuAction, theme: Theme) -> String {
             "Check relationships and dates for errors and implausibilities; nothing is \
              changed automatically"
                 .into()
+        }
+        MenuAction::GoToHome => {
+            "Select the Home Person and centre the view on them; set one in the Inspector".into()
         }
         MenuAction::ImportGedcom => "Replace this tree with a GEDCOM 5.5.1 / 7.0 file".into(),
         MenuAction::ExportGedcom => "Save a copy as GEDCOM 5.5.1 (.ged)".into(),
@@ -6847,6 +7157,22 @@ fn dynasty_fields(
             ui.end_row();
         });
     (toggled, checkbox)
+}
+
+/// Corners of a five-pointed star of radius `outer` around `center`, for
+/// the Home Person badge.
+fn star_points(center: Pos2, outer: f32) -> Vec<Pos2> {
+    let inner = outer * 0.42;
+    (0..10)
+        .map(|i| {
+            let radius = if i % 2 == 0 { outer } else { inner };
+            let angle = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+            pos2(
+                center.x + radius * angle.cos(),
+                center.y + radius * angle.sin(),
+            )
+        })
+        .collect()
 }
 
 /// Whether `path` names a GEDCOM file, by its extension (any case).
@@ -10881,7 +11207,7 @@ mod tests {
             Some(release) => assert_eq!(lineage_core::APP_VERSION, release),
             None => {
                 assert_eq!(lineage_core::APP_VERSION, env!("CARGO_PKG_VERSION"));
-                assert_eq!(lineage_core::APP_VERSION, "0.4.10-alpha");
+                assert_eq!(lineage_core::APP_VERSION, "0.4.11-alpha");
             }
         }
         let mut app = LineageApp::new(None);
@@ -11002,7 +11328,7 @@ mod tests {
                 &[
                     ("File", &["New", "Open…", "Save", "Save As…"]),
                     ("Edit", &["Undo", "Redo", "+ Person"]),
-                    ("Navigate", &["Fit All", "−", "100%", "+"]),
+                    ("Navigate", &["Fit All", "Go to Home", "−", "100%", "+"]),
                 ],
             ),
             (
@@ -14241,5 +14567,295 @@ mod tests {
             .unwrap();
         click_at(&mut app, &ctx, r.center());
         assert_eq!(app.selected, Some(last), "the 8th person is reachable");
+    }
+
+    // ----- first run: welcome card and sample tree --------------------------
+
+    fn welcome_rect(app: &LineageApp, action: WelcomeAction) -> Rect {
+        app.welcome_buttons
+            .iter()
+            .find(|(a, _)| *a == action)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("the welcome card shows {action:?}"))
+    }
+
+    fn person_named(doc: &TreeDocument, name: &str) -> PersonId {
+        doc.people()
+            .find(|p| p.data.name == name)
+            .map(|p| p.id)
+            .unwrap_or_else(|| panic!("no person named {name}"))
+    }
+
+    #[test]
+    fn welcome_card_offers_every_way_to_start_until_there_are_people() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        for action in [
+            WelcomeAction::AddFirstPerson,
+            WelcomeAction::Open,
+            WelcomeAction::ImportGedcom,
+            WelcomeAction::ExploreSample,
+            WelcomeAction::Dismiss,
+        ] {
+            welcome_rect(&app, action);
+        }
+        let at = welcome_rect(&app, WelcomeAction::AddFirstPerson).center();
+        click_at(&mut app, &ctx, at);
+        assert_eq!(app.doc.len(), 1, "+ Add First Person adds one person");
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.welcome_buttons.is_empty(),
+            "the card goes with the first person"
+        );
+    }
+
+    #[test]
+    fn welcome_card_dismiss_leaves_the_plain_empty_prompt() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        let at = welcome_rect(&app, WelcomeAction::Dismiss).center();
+        click_at(&mut app, &ctx, at);
+        assert!(app.welcome_dismissed);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.welcome_buttons.is_empty(), "dismissed for this session");
+        assert!(app.doc.is_empty());
+    }
+
+    #[test]
+    fn explore_sample_from_the_welcome_card_opens_an_unsaved_buffer() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        let at = welcome_rect(&app, WelcomeAction::ExploreSample).center();
+        click_at(&mut app, &ctx, at);
+        assert!(app.sample_tree);
+        assert_eq!(app.doc.len(), 16);
+        assert!(app.path.is_none(), "the sample has no file");
+        assert!(!app.is_modified(), "opening the sample is not an edit");
+        let home = person_named(&app.doc, lineage_core::SAMPLE_HOME_PERSON);
+        assert_eq!(app.doc.home_person(), Some(home));
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.welcome_buttons.is_empty());
+        app.update_title(&ctx);
+        assert!(
+            app.title_shown.contains("Sample Tree (unsaved)"),
+            "{}",
+            app.title_shown
+        );
+    }
+
+    #[test]
+    fn exploring_the_sample_asks_before_discarding_edits() {
+        let (mut app, _a) = app_with_person();
+        app.request(PendingAction::ExploreSample);
+        assert_eq!(app.confirm_discard, Some(PendingAction::ExploreSample));
+        assert!(!app.sample_tree);
+        assert_eq!(
+            app.doc.len(),
+            1,
+            "the edits are kept until the user decides"
+        );
+    }
+
+    #[test]
+    fn file_menu_explore_sample_is_the_same_command() {
+        let ctx = egui::Context::default();
+        let mut app = LineageApp::new(None);
+        app.dispatch(&ctx, MenuAction::ExploreSample);
+        assert!(app.sample_tree);
+        assert_eq!(
+            MenuAction::from_id("file.explore_sample"),
+            Some(MenuAction::ExploreSample)
+        );
+    }
+
+    #[test]
+    fn saving_the_sample_only_ever_writes_the_chosen_file() {
+        let dir = tempfile_dir("sample-save");
+        let user_file = dir.join("family.lineage");
+        let mut mine = TreeDocument::new();
+        mine.add_person(PersonData::named("Someone Real")).unwrap();
+        lineage_core::save(&mine, &user_file).unwrap();
+        let before = std::fs::read(&user_file).unwrap();
+
+        let mut app = LineageApp::new(None);
+        app.explore_sample();
+        assert!(app.path.is_none(), "Save has no file to write to");
+        let chosen = dir.join("sample copy.lineage");
+        assert!(app.save_to(&chosen), "Save As writes where the user chose");
+        assert!(!app.sample_tree, "a saved copy is an ordinary tree");
+        assert_eq!(app.path.as_deref(), Some(chosen.as_path()));
+        assert_eq!(
+            std::fs::read(&user_file).unwrap(),
+            before,
+            "user file untouched"
+        );
+        let reread = lineage_core::load(&chosen).unwrap();
+        assert_eq!(reread.len(), 16);
+        assert_eq!(
+            reread.home_person(),
+            Some(person_named(&reread, lineage_core::SAMPLE_HOME_PERSON))
+        );
+    }
+
+    #[test]
+    fn leaving_sample_mode_by_opening_or_making_a_tree() {
+        let dir = tempfile_dir("sample-leave");
+        let file = dir.join("other.lineage");
+        lineage_core::save(&TreeDocument::new(), &file).unwrap();
+        let mut app = LineageApp::new(None);
+        app.explore_sample();
+        app.open_path(&file);
+        assert!(!app.sample_tree);
+        app.explore_sample();
+        app.new_document();
+        assert!(!app.sample_tree);
+        assert!(app.path.is_none());
+    }
+
+    // ----- Home Person ------------------------------------------------------
+
+    #[test]
+    fn home_person_is_an_undoable_anchor() {
+        let (mut app, a) = app_with_person();
+        let start = app.history.undo_len();
+        app.set_home_person(Some(a));
+        assert_eq!(app.doc.home_person(), Some(a));
+        assert_eq!(app.history.undo_len(), start + 1, "one undo step");
+        app.set_home_person(Some(a));
+        assert_eq!(
+            app.history.undo_len(),
+            start + 1,
+            "the same value records nothing"
+        );
+        app.undo();
+        assert_eq!(app.doc.home_person(), None);
+        app.redo();
+        assert_eq!(app.doc.home_person(), Some(a));
+        app.set_home_person(None);
+        app.undo();
+        assert_eq!(app.doc.home_person(), Some(a));
+        let before = app.history.undo_len();
+        app.set_home_person(Some(PersonId(999)));
+        assert_eq!(
+            app.history.undo_len(),
+            before,
+            "an unknown person records nothing"
+        );
+        assert_eq!(app.doc.home_person(), Some(a));
+    }
+
+    #[test]
+    fn inspector_toggle_sets_and_clears_the_home_person() {
+        let (mut app, a) = app_with_person();
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+        let at = app
+            .home_toggle
+            .expect("the inspector shows the Home Person toggle")
+            .center();
+        click_at(&mut app, &ctx, at);
+        assert_eq!(app.doc.home_person(), Some(a));
+        run_frame(&mut app, &ctx, vec![]);
+        let at = app.home_toggle.expect("the toggle now clears").center();
+        click_at(&mut app, &ctx, at);
+        assert_eq!(app.doc.home_person(), None);
+    }
+
+    #[test]
+    fn inspector_states_the_relationship_to_the_home_person() {
+        let (mut app, t, ctx) = relationship_app();
+        app.set_home_person(Some(t.kid));
+        assert_eq!(
+            app.home_relation_text(t.kid),
+            None,
+            "no line about the Home Person"
+        );
+        let headline = lineage_core::find_relationships(&app.doc, t.kid, t.aunt)
+            .unwrap()
+            .headline();
+        let home = app.name_of(t.kid);
+        assert_eq!(
+            app.home_relation_text(t.aunt),
+            Some(format!("Relationship to {home}: {headline}"))
+        );
+        app.selected = Some(t.aunt);
+        run_frame(&mut app, &ctx, vec![]);
+        app.set_home_person(Some(t.grandma));
+        assert!(
+            app.home_relation_text(t.aunt)
+                .unwrap()
+                .starts_with("Relationship to Grandma:"),
+            "the line follows the Home Person"
+        );
+        app.set_home_person(None);
+        assert_eq!(app.home_relation_text(t.aunt), None);
+    }
+
+    #[test]
+    fn sample_tree_relates_everyone_to_its_home_person() {
+        let mut app = LineageApp::new(None);
+        app.explore_sample();
+        let lars = person_named(&app.doc, "Lars Lindqvist");
+        assert_eq!(
+            app.home_relation_text(lars),
+            Some("Relationship to Juno Hale: Second cousin".into())
+        );
+    }
+
+    #[test]
+    fn go_to_home_selects_shows_and_centres_the_home_person() {
+        let (mut app, t, ctx) = relationship_app();
+        app.go_to_home();
+        assert!(app.status.contains("No Home Person"), "{}", app.status);
+        assert_eq!(app.selected, None);
+        app.set_home_person(Some(t.kid));
+        app.focus = BranchFocus::Ancestors(t.cousin);
+        app.layout_dirty = true;
+        run_frame(&mut app, &ctx, vec![]);
+        app.refresh_view();
+        assert!(
+            !app.view.is_visible(t.kid),
+            "the focus hides the Home Person"
+        );
+        app.go_to_home();
+        assert_eq!(app.selected, Some(t.kid));
+        run_frame(&mut app, &ctx, vec![]);
+        app.refresh_view();
+        assert!(app.view.is_visible(t.kid), "Go to Home brings them back");
+    }
+
+    #[test]
+    fn home_person_card_is_marked_on_the_canvas() {
+        let (mut app, t, ctx) = relationship_app();
+        app.set_home_person(Some(t.kid));
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.canvas_layout.home_stars, vec![t.kid]);
+    }
+
+    #[test]
+    fn relationship_finder_starts_from_the_home_person() {
+        let (mut app, t, _ctx) = relationship_app();
+        app.set_home_person(Some(t.kid));
+        app.selected = Some(t.aunt);
+        app.open_relationship_finder();
+        assert_eq!(app.relationship.as_ref().unwrap().a, Some(t.kid));
+        app.relationship.as_mut().unwrap().a = Some(t.aunt);
+        app.open_relationship_finder();
+        assert_eq!(
+            app.relationship.as_ref().unwrap().a,
+            Some(t.aunt),
+            "an open window keeps the user's choice"
+        );
+        app.close_relationship_finder();
+        app.set_home_person(None);
+        app.open_relationship_finder();
+        assert_eq!(
+            app.relationship.as_ref().unwrap().a,
+            Some(t.aunt),
+            "without a Home Person, A is the selection"
+        );
     }
 }

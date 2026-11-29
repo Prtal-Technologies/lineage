@@ -59,12 +59,14 @@ pub enum RibbonIcon {
     DataPacks,
     /// Export Private Copy: a page with a padlock.
     PrivateCopy,
+    /// The Home Person: a house with a star in it.
+    HomePerson,
 }
 
 impl RibbonIcon {
     /// Every icon, for tests and previews.
     #[cfg(test)]
-    pub const ALL: [RibbonIcon; 31] = [
+    pub const ALL: [RibbonIcon; 32] = [
         RibbonIcon::New,
         RibbonIcon::Open,
         RibbonIcon::Save,
@@ -96,6 +98,7 @@ impl RibbonIcon {
         RibbonIcon::Modules,
         RibbonIcon::DataPacks,
         RibbonIcon::PrivateCopy,
+        RibbonIcon::HomePerson,
     ];
 }
 
@@ -573,6 +576,28 @@ pub fn paint(painter: &Painter, rect: Rect, icon: RibbonIcon, colors: IconColors
                 ],
                 accent,
             );
+        }
+        RibbonIcon::HomePerson => {
+            // A house outline with a star in its body: the Home Person.
+            line(&[(3.5, 11.5), (12.0, 3.5), (20.5, 11.5)], ink);
+            line(&[(6.0, 10.0), (6.0, 20.5), (18.0, 20.5), (18.0, 10.0)], ink);
+            let star = [
+                (12.0, 11.9),
+                (12.88, 14.29),
+                (15.42, 14.39),
+                (13.43, 15.96),
+                (14.12, 18.41),
+                (12.0, 17.0),
+                (9.88, 18.41),
+                (10.57, 15.96),
+                (8.58, 14.39),
+                (11.12, 14.29),
+            ];
+            painter.add(Shape::convex_polygon(
+                g.pts(&star),
+                colors.accent,
+                Stroke::NONE,
+            ));
         }
     }
 }

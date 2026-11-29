@@ -357,6 +357,8 @@ pub fn sanitize(doc: &TreeDocument, opts: &PrivacyOptions) -> SanitizedTree {
                 }
             }
             clear_links_touching(&mut out, &hidden);
+            // The Home Person anchor stays: a redacted person is still in the
+            // copy, with no name or facts, so the anchor reveals nothing new.
             // Unknown document-level fields may describe the living too.
             out.extensions = DocumentExtensions::default();
         }

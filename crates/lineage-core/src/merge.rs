@@ -490,6 +490,10 @@ fn build(doc: &TreeDocument, plan: &MergePlan) -> Result<(TreeDocument, MergePre
     // The person: chosen facts, unknown fields of both (kept side wins).
     let merged = plan.choices.apply(&kept_person.data, &absorbed_person.data);
     let absorbed = out.people.remove(&absorb).expect("checked above");
+    // The anchor follows the person: the kept record is the one that remains.
+    if out.home_person == Some(absorb) {
+        out.home_person = Some(keep);
+    }
     {
         let kept = out.people.get_mut(&keep).expect("checked above");
         kept.data = merged.clone();

@@ -1,7 +1,8 @@
 //! Lineage core: a headless genealogy domain model, a deterministic
 //! generational layout engine, the `.lineage` file format and GEDCOM
 //! 5.5.1 / 7.0 import and export, SVG / PNG / PDF image export of
-//! the whole tree, optional modules, declarative data packs and offline gazetteer packs.
+//! the whole tree, optional modules, declarative data packs, offline gazetteer packs
+//! and non-destructive relationship validation.
 //!
 //! This crate has no GUI dependencies so it can be tested and reused
 //! independently of the desktop application.
@@ -33,6 +34,7 @@ pub mod packs;
 pub mod places;
 pub mod relationships;
 pub mod render_export;
+pub mod validation;
 
 pub use card::{CardFeatures, CardText};
 pub use dates::{normalize_date, suggest_dates, DateHint, DateSuggestion};
@@ -89,4 +91,8 @@ pub use render_export::{
     export_tree, export_tree_pdf, export_tree_png, export_tree_svg, export_tree_with,
     missing_glyphs, missing_glyphs_with, save_tree_export, save_tree_export_with, ExportError,
     ExportFormat, ExportOptions,
+};
+pub use validation::{
+    validate, validate_parts, validate_with, GraphParts, IssueKind, Severity, ValidationIssue,
+    ValidationOptions, ValidationReport,
 };

@@ -82,6 +82,25 @@ their own ancestor or descendant or with their partner, a third parent, or partn
 become ancestor and descendant. A blocked merge cannot be committed; a merge is one undo step,
 moves selection, focus and collapsed branches to the kept person, and carries over unknown
 file fields of the person and of their links (`lineage_core::merge`).
+**Validate Tree…** (v0.4.8-alpha; Data ribbon → Quality, and the Edit menu) opens a
+non-modal diagnostics window that checks the whole tree and refreshes live as you edit, undo
+or redo. **Errors** are structural problems — ancestry cycles, self-referential links,
+duplicate parent-child or partner links, dangling person references, marriage details without
+a partnership, more than two parents, partners who are each other's ancestor (the editor
+prevents these, so they appear mainly in imported or damaged data; `validate_parts` checks raw
+graph parts before a document is built). **Warnings** are historical implausibilities: death
+before birth, lifespans over 120 years, dates in the future, inverted ranges
+(`Bet 1890 and 1880`), a parent born after their child, younger than 12 or older than 85 at
+the birth (a mother older than 55), a child born more than a year after a parent's death, and
+marriages dated before a partner's birth or after their death. **Notes** (informational)
+list unreadable dates, dates before the year 1000, and isolated people or branches not
+connected to the main tree. Dates are read conservatively — partial dates span every day they
+allow, `Abt`/`Cal`/`Est` dates are widened by five years, `Bef`/`Aft` are open ended and free
+text is never compared — so only certain implausibilities are flagged. Counts double as
+severity filters, findings are grouped by severity, and each person link selects that person
+and centres the canvas on them, expanding collapsed branches or clearing a focus or house
+filter that hides them. Validation is strictly read-only: it never rewrites a date, link or any
+other data (`lineage_core::validation`).
 A collapsible **Name parts** section breaks the name into prefix, given, surname prefix,
 surname and suffix (GEDCOM `NPFX`/`GIVN`/`SPFX`/`SURN`/`NSFX`), parsed automatically from the
 name — natural order or comma-inverted (`van der Berg, Dr. Jan, Jr.`). Editing a part stores the

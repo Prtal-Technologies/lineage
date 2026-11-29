@@ -146,6 +146,18 @@ an unknown format is left out with a clear message, and suggestions fall back to
 gazetteer. Everything stays offline. See
 [docs/architecture/gazetteer-packs.md](docs/architecture/gazetteer-packs.md).
 
+Ready-made US packs (v0.4.5-alpha): the repository's `packs/` folder holds two complete
+gazetteer packs built from the public-domain US Census Bureau 2024 Gazetteer Files.
+`packs/us-counties` has all 3,222 counties and county equivalents (parishes, boroughs, census
+areas, independent cities, Puerto Rico municipios, Connecticut planning regions, DC), and
+`packs/us-populated-places` has all 32,333 incorporated places and census-designated places, all
+with coordinates. To use them, open **View → Data Packs… → Install from Folder…**, choose
+`packs/us-counties` or `packs/us-populated-places`, then enable the pack. After that,
+`Autauga County, Alabama, United States`, `Orleans Parish, Louisiana, United States` or
+`Abbeville, South Carolina, United States` show up as you type. The packs are not compiled into
+the app, so they do not add to its size. `scripts/build_us_gazetteer_packs.py` regenerates them
+from the Census files reproducibly (`--check` verifies the committed copies).
+
 Houses, titles and succession (the opt-in **Dynasty** module): the Inspector's **Dynasty &
 Title** section holds a **House**
 (completing the houses already in the tree), a **Title / Epithet**, and a **Ruler / Succession**

@@ -3,10 +3,19 @@
 All 32,333 US populated places of the 2024 Census Gazetteer:
 incorporated cities, towns, villages and boroughs, census-designated places
 (CDPs) and Puerto Rico comunidades and zonas urbanas. The Census suffix becomes
-the place's kind (`Abbeville city` is `Abbeville, Alabama, United States`, a
-city); places that would otherwise read the same in one state keep their Census
-name. Census places carry no county, so pair this pack with `us-counties` for
-county-level jurisdictions.
+the place's kind (`Abbeville city` is `Abbeville, Henry County, Alabama, United
+States`, a city).
+
+The county comes from the 2020 Census Place-by-County relationship file
+(`national_place_by_county2020.txt`, public domain). The 30,525 places lying in
+exactly one county carry it (`Crockett, Houston County, Texas, United States`;
+Connecticut places keep their historical county); the other
+1,808 have none: places spanning several counties
+(`San Antonio, Texas, United States`), places missing from the 2020 file, and
+places that are their own county equivalent (`Alexandria, Virginia, United
+States`, an independent city). Places that
+would otherwise read the same keep their Census name. Pair this pack with
+`us-counties` for county-level jurisdictions.
 
 Install in Lineage with **Data Packs… → Install from Folder…**, choose this
 folder, then enable the pack. Place autocomplete uses it immediately; nothing

@@ -854,16 +854,18 @@ static BASE_INDEX: LazyLock<Arc<PlaceIndex>> = LazyLock::new(|| {
 });
 
 impl PlaceIndex {
-    /// Indexes `records` in order. Records whose text is empty or equal
-    /// (ignoring case and spacing) to an earlier one are dropped, as are
-    /// aliases equal to the place itself or repeated.
+    /// Indexes `records` in order. Records whose text is empty are dropped;
+    /// one equal (ignoring case and spacing) to an earlier record merges
+    /// into it: the earlier text and position stay, the first record with
+    /// pack details gives them, and the aliases of both are kept. Aliases
+    /// equal to the place itself or repeated are dropped.
     ///
     /// A pack place of three or more parts that another record names with
     /// one more level right after the place's own name (the Census places
     /// pack's `"Tyler, Texas, United States"` and the base gazetteer's
     /// `"Tyler, Smith County, Texas, United States"`) takes that fuller
-    /// text, keeping its pack details and aliases, so the place is listed
-    /// once. It is left as it is when several records qualify it that way.
+    /// text and so merges with it as above, whichever comes first, and the
+    /// place is listed once with the pack details and every alias. It is left as it is when several records qualify it that way.
     pub fn new(records: impl IntoIterator<Item = PlaceRecord>) -> Self {
         let mut index = PlaceIndex {
             entries: Vec::new(),
@@ -883,12 +885,27 @@ impl PlaceIndex {
                 }
             }
         }
-        let mut primary = HashSet::new();
+        // Records naming the same place merge into the first, whatever
+        // their order: the first pack details win and aliases are united.
+        let mut slots: HashMap<String, usize> = HashMap::new();
+        let mut merged: Vec<(String, String, PlaceRecord)> = Vec::new();
         for (text, record) in records {
             let key = match_key(&text);
-            if key.is_empty() || !primary.insert(key.clone()) {
+            if key.is_empty() {
                 continue;
             }
+            if let Some(&i) = slots.get(&key) {
+                let first = &mut merged[i].2;
+                first.aliases.extend(record.aliases);
+                if first.pack.is_none() {
+                    first.pack = record.pack;
+                }
+            } else {
+                slots.insert(key.clone(), merged.len());
+                merged.push((text, key, record));
+            }
+        }
+        for (text, key, record) in merged {
             let Ok(entry) = u32::try_from(index.entries.len()) else {
                 break;
             };
@@ -1949,6 +1966,62 @@ mod tests {
         );
         // No county-qualified counterpart: kept as the pack wrote it.
         assert!(texts.contains(&"Tyler, Minnesota, United States"));
+    }
+
+    fn plain_record(text: &str, aliases: &[&str]) -> PlaceRecord {
+        PlaceRecord {
+            text: text.to_owned(),
+            aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
+            pack: None,
+        }
+    }
+
+    /// The folded pack place and the fuller plain place keep each other's
+    /// metadata whichever is indexed first.
+    #[test]
+    fn folded_pack_place_merges_metadata_in_either_order() {
+        let fuller = "Tyler, Smith County, Texas, United States";
+        let pack = || pack_record("Tyler, Texas, United States", "city", &["Tylerton"]);
+        let plain = || plain_record(fuller, &["Rose City", "Tylerton"]);
+        for (name, records) in [
+            ("fuller plain place first", vec![plain(), pack()]),
+            ("pack place first", vec![pack(), plain()]),
+        ] {
+            let index = PlaceIndex::new(records);
+            assert_eq!(index.texts().collect::<Vec<_>>(), [fuller], "{name}");
+            assert_eq!(index.pack_len(), 1, "{name}");
+            let details = index.pack_place(fuller).expect(name);
+            assert_eq!(details.kind.as_deref(), Some("city"), "{name}");
+            assert_eq!(&*details.pack_id, "places", "{name}");
+            for (query, alias) in [("tylerton", "Tylerton"), ("rose city", "Rose City")] {
+                let s = suggest_places_with(query, &[], &index, 5);
+                assert_eq!(s.len(), 1, "{name}: {query} once: {s:?}");
+                assert_eq!(s[0].text, fuller, "{name}: {query}");
+                assert_eq!(s[0].matched_alias.as_deref(), Some(alias), "{name}");
+                assert_eq!(s[0].source, PlaceSource::Pack, "{name}: {query}");
+            }
+        }
+    }
+
+    /// Equal places merge the same way: the first pack details win and
+    /// aliases are united.
+    #[test]
+    fn equal_places_merge_aliases_and_first_pack_details() {
+        let index = PlaceIndex::new([
+            plain_record("Bytown, Canada", &["Old Bytown"]),
+            pack_record("bytown,  canada", "town", &["Ottawa Village"]),
+            pack_record("Bytown, Canada", "city", &[]),
+        ]);
+        assert_eq!(index.texts().collect::<Vec<_>>(), ["Bytown, Canada"]);
+        assert_eq!(
+            index.pack_place("Bytown, Canada").unwrap().kind.as_deref(),
+            Some("town")
+        );
+        for query in ["old bytown", "ottawa village"] {
+            let s = suggest_places_with(query, &[], &index, 5);
+            assert_eq!(s.len(), 1, "{query}: {s:?}");
+            assert_eq!(s[0].text, "Bytown, Canada");
+        }
     }
 
     #[test]

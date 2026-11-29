@@ -25,6 +25,10 @@ use lineage_core::{validate_with, Severity, ValidationIssue, ValidationOptions, 
 
 use crate::camera::Camera;
 use crate::menu::MenuAction;
+use crate::privacy_export::{
+    copy_summary, mode_effect, mode_hint, tree_summary, with_choice_extension, ExportChoice,
+    PrivacyExportDialog, DISCLOSURE, OFFERED_MODES,
+};
 use crate::ribbon_icons::{self, IconColors, RibbonIcon};
 use crate::theme::{Palette, Theme};
 
@@ -453,7 +457,13 @@ const DATA_GROUPS: &[RibbonGroup] = &[
             RibbonItem::Action(MenuAction::ExportGedcom),
         ],
     ),
-    group("Export", &[RibbonItem::ExportImage]),
+    group(
+        "Export",
+        &[
+            RibbonItem::ExportImage,
+            RibbonItem::Action(MenuAction::ExportPrivate),
+        ],
+    ),
     group("Quality", &[RibbonItem::Action(MenuAction::ValidateTree)]),
 ];
 
@@ -825,6 +835,8 @@ pub struct LineageApp {
     custom_pack_dir: Option<PathBuf>,
     /// The Data Packs… dialog is open.
     show_packs: bool,
+    /// The Export Private Copy… dialog, while it is open.
+    privacy_export: Option<PrivacyExportDialog>,
     /// Outcome of the last data pack action, shown in the dialog.
     pack_message: Option<String>,
     /// Pack the Data Packs… dialog asks to confirm removing.
@@ -930,6 +942,7 @@ impl LineageApp {
             default_pack_dir: None,
             custom_pack_dir: None,
             show_packs: false,
+            privacy_export: None,
             pack_message: None,
             confirm_pack_remove: None,
             pan_target: None,
@@ -1700,6 +1713,7 @@ impl LineageApp {
             MenuAction::ExportPng => self.image_export_dialog(ExportFormat::Png),
             MenuAction::ExportSvg => self.image_export_dialog(ExportFormat::Svg),
             MenuAction::ExportPdf => self.image_export_dialog(ExportFormat::Pdf),
+            MenuAction::ExportPrivate => self.privacy_export = Some(PrivacyExportDialog::new()),
             MenuAction::Undo | MenuAction::Redo if ctx.text_edit_focused() => {
                 // The menu's Cmd+Z took the key away from the focused text
                 // field: hand it back so the field does its own text undo.
@@ -5361,6 +5375,7 @@ impl LineageApp {
             || self.show_about
             || self.show_modules
             || self.show_packs
+            || self.privacy_export.is_some()
             || self.merge.is_some()
     }
 
@@ -5482,6 +5497,162 @@ impl LineageApp {
         if modal.inner || modal.should_close() {
             self.show_about = false;
         }
+    }
+
+    /// The Export Private Copy… dialog: what happens to living people, the
+    /// format, a per-person override for each one, a live count of what the
+    /// copy will contain, and then the save.
+    fn privacy_export_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.privacy_export.take() else {
+            return;
+        };
+        dialog.refresh(&self.doc);
+        let before = (dialog.mode, dialog.choice);
+        let mut toggles: Vec<(PersonId, bool, bool)> = Vec::new();
+        let mut export_clicked = false;
+        let mut cancel_clicked = false;
+        let modal = egui::Modal::new(egui::Id::unique("privacy_export")).show(ctx, |ui| {
+            ui.set_max_width(580.0);
+            ui.heading("Export Private Copy");
+            ui.label(DISCLOSURE);
+            ui.add_space(6.0);
+            ui.strong("Living people");
+            for mode in OFFERED_MODES {
+                ui.radio_value(&mut dialog.mode, mode, mode.label());
+                ui.indent(mode.label(), |ui| ui.weak(mode_hint(mode)));
+            }
+            ui.add_space(4.0);
+            ui.strong("Format");
+            ui.horizontal_wrapped(|ui| {
+                for choice in ExportChoice::ALL {
+                    ui.radio_value(&mut dialog.choice, choice, choice.label());
+                }
+            });
+            ui.separator();
+            if let Some(snap) = &dialog.snapshot {
+                ui.label(tree_summary(&snap.report));
+                ui.strong(copy_summary(&snap.report));
+            }
+            ui.separator();
+            ui.strong("Each person (tick to hide them; the dates decide unless you change it)");
+            if let Some(snap) = &dialog.snapshot {
+                let row_h = ui.spacing().interact_size.y;
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row_h, snap.people.len(), |ui, range| {
+                        for entry in &snap.people[range] {
+                            let mut hidden = entry.effective.is_living();
+                            let note = if entry.overridden.is_some() {
+                                " · set by you"
+                            } else {
+                                ""
+                            };
+                            let text =
+                                format!("{} — {}{note}", entry.name, entry.effective.label());
+                            if ui.checkbox(&mut hidden, text).changed() {
+                                toggles.push((entry.id, entry.automatic.is_living(), hidden));
+                            }
+                        }
+                    });
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Export…").clicked() {
+                    export_clicked = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel_clicked = true;
+                }
+            });
+        });
+        let changed = !toggles.is_empty() || (dialog.mode, dialog.choice) != before;
+        for (id, automatic, hidden) in toggles {
+            dialog.set_hidden(id, automatic, hidden);
+        }
+        if cancel_clicked || modal.should_close() {
+            return;
+        }
+        // The counts shown above were drawn before this frame's change:
+        // recount now, and ask for another frame so they show it.
+        dialog.refresh(&self.doc);
+        if changed {
+            ctx.request_repaint();
+        }
+        // A successful save closes the dialog; a failed one keeps it open so
+        // the error can be read and the choice changed.
+        if export_clicked && self.privacy_export_save(&dialog) {
+            return;
+        }
+        self.privacy_export = Some(dialog);
+    }
+
+    /// Asks where to write the private copy, then writes it. Returns true
+    /// when a file was written.
+    fn privacy_export_save(&mut self, dialog: &PrivacyExportDialog) -> bool {
+        let ext = dialog.choice.extension();
+        let mut picker = rfd::FileDialog::new()
+            .set_title("Export Private Copy")
+            .set_file_name(dialog.default_file_name())
+            .add_filter(dialog.choice.label(), &[ext]);
+        if let Some(dir) = self.current_dir() {
+            picker = picker.set_directory(dir);
+        }
+        let Some(picked) = picker.save_file() else {
+            return false;
+        };
+        let path = with_choice_extension(&picked, dialog.choice);
+        self.privacy_export_to(dialog, &path)
+    }
+
+    /// Writes the private copy of the tree to `path`. Only the copy is
+    /// serialised, so the open tree, its file and its saved state are
+    /// untouched. Refuses to overwrite the open `.lineage` file or the
+    /// GEDCOM the tree was imported from.
+    fn privacy_export_to(&mut self, dialog: &PrivacyExportDialog, path: &Path) -> bool {
+        let fail = |app: &mut Self, why: &str| {
+            app.status = format!("Export failed: {}", display_file(path));
+            app.error = Some(format!("Could not export {}:\n{why}", path.display()));
+            false
+        };
+        if self.path.as_deref().is_some_and(|cur| same_file(path, cur)) {
+            return fail(
+                self,
+                "that is the open tree's .lineage file. Choose a different file name for the copy.",
+            );
+        }
+        if self
+            .import_source
+            .as_deref()
+            .is_some_and(|src| same_file(path, src))
+        {
+            return fail(
+                self,
+                "that is the GEDCOM file this tree was imported from. Choose a different file \
+                 name for the copy.",
+            );
+        }
+        let export = match dialog.export(&self.doc, self.card_features()) {
+            Ok(export) => export,
+            Err(e) => return fail(self, &e.to_string()),
+        };
+        if let Err(e) = lineage_core::write_atomic(path, &export.bytes) {
+            return fail(self, &e.to_string());
+        }
+        self.status = format!(
+            "Exported private copy {} ({}; {})",
+            display_file(path),
+            dialog.choice.label(),
+            mode_effect(&export.report)
+        );
+        if !export.notes.is_empty() {
+            self.status.push_str(&format!(
+                "; {} value(s) only round-trip exactly in Lineage",
+                export.notes.len()
+            ));
+        }
+        self.export_notes = export.notes;
+        true
     }
 
     /// The Modules… dialog: every optional module with its version,
@@ -5796,6 +5967,7 @@ impl LineageApp {
         self.about_dialog(ctx);
         self.modules_dialog(ctx);
         self.packs_dialog(ctx);
+        self.privacy_export_dialog(ctx);
         self.add_choice_dialog(ctx);
         if let Some(id) = self.confirm_delete {
             let name = self
@@ -6124,6 +6296,7 @@ fn ribbon_item_icon(item: RibbonItem, theme: Theme) -> RibbonIcon {
             MenuAction::ValidateTree => RibbonIcon::ValidateTree,
             MenuAction::ImportGedcom => RibbonIcon::ImportGedcom,
             MenuAction::ExportGedcom => RibbonIcon::ExportGedcom,
+            MenuAction::ExportPrivate => RibbonIcon::PrivateCopy,
             MenuAction::ToggleMinimap => RibbonIcon::Minimap,
             MenuAction::Modules => RibbonIcon::Modules,
             MenuAction::DataPacks => RibbonIcon::DataPacks,
@@ -6413,6 +6586,7 @@ fn ribbon_item_label(item: RibbonItem, theme: Theme, zoom: f32) -> String {
             MenuAction::ValidateTree => "Validate Tree…".into(),
             MenuAction::ImportGedcom => "Import GEDCOM…".into(),
             MenuAction::ExportGedcom => "Export GEDCOM…".into(),
+            MenuAction::ExportPrivate => "Private Copy…".into(),
             MenuAction::ToggleMinimap => "Minimap".into(),
             MenuAction::Modules => "Modules…".into(),
             MenuAction::DataPacks => "Data Packs…".into(),
@@ -6505,6 +6679,11 @@ fn ribbon_action_hint(action: MenuAction, theme: Theme) -> String {
         }
         MenuAction::ImportGedcom => "Replace this tree with a GEDCOM 5.5.1 / 7.0 file".into(),
         MenuAction::ExportGedcom => "Save a copy as GEDCOM 5.5.1 (.ged)".into(),
+        MenuAction::ExportPrivate => {
+            "Export a copy with living people redacted, left out or anonymized, as GEDCOM, SVG, \
+             PNG or PDF. Your .lineage file is not changed"
+                .into()
+        }
         MenuAction::ToggleMinimap => {
             "Show or hide the overview map in the canvas corner; click or drag it to move \
              the view"
@@ -10702,7 +10881,7 @@ mod tests {
             Some(release) => assert_eq!(lineage_core::APP_VERSION, release),
             None => {
                 assert_eq!(lineage_core::APP_VERSION, env!("CARGO_PKG_VERSION"));
-                assert_eq!(lineage_core::APP_VERSION, "0.4.9-alpha");
+                assert_eq!(lineage_core::APP_VERSION, "0.4.10-alpha");
             }
         }
         let mut app = LineageApp::new(None);
@@ -10848,7 +11027,7 @@ mod tests {
                 RibbonTab::Data,
                 &[
                     ("GEDCOM", &["Import GEDCOM…", "Export GEDCOM…"]),
-                    ("Export", &["Export Image / PDF…"]),
+                    ("Export", &["Export Image / PDF…", "Private Copy…"]),
                     ("Quality", &["Validate Tree…"]),
                 ],
             ),
@@ -13278,6 +13457,90 @@ mod tests {
         let done = app.packs_layout.done.unwrap();
         narrow_click(&mut app, &ctx, done.center());
         assert!(!app.show_packs, "Done closes it");
+    }
+
+    #[test]
+    fn private_copy_is_reachable_and_fits_at_the_minimum_width() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        app.ribbon.tab = RibbonTab::Data;
+        narrow_frame(&mut app, &ctx, vec![]);
+        narrow_frame(&mut app, &ctx, vec![]);
+        let window = Rect::from_min_size(Pos2::ZERO, NARROW);
+        let r = scroll_ribbon_to(&mut app, &ctx, "Private Copy…");
+        assert!(window.contains_rect(r), "Private Copy… reachable at 640px");
+        narrow_click(&mut app, &ctx, r.center());
+        assert!(app.privacy_export.is_some(), "the ribbon opens the dialog");
+        assert!(app.modal_open(), "the dialog is modal");
+    }
+
+    #[test]
+    fn private_copy_opens_from_the_menu_and_blocks_other_commands() {
+        let mut app = LineageApp::new(None);
+        let ctx = egui::Context::default();
+        dispatch_frame(&mut app, &ctx, MenuAction::ExportPrivate);
+        assert!(app.privacy_export.is_some());
+        run_frame(&mut app, &ctx, vec![]);
+        run_frame(&mut app, &ctx, vec![]);
+        let snap = app
+            .privacy_export
+            .as_ref()
+            .and_then(|d| d.snapshot.as_ref())
+            .expect("the preview is built while the dialog is open");
+        assert_eq!(snap.report.people, 0, "an empty tree has nobody to hide");
+        app.dispatch(&ctx, MenuAction::Modules);
+        assert!(!app.show_modules, "other commands wait for the dialog");
+    }
+
+    #[test]
+    fn private_copy_writes_a_copy_and_leaves_the_tree_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = lineage_core::TreeDocument::new();
+        let ada = doc
+            .add_person(lineage_core::PersonData {
+                birth: "1990".into(),
+                ..lineage_core::PersonData::named("Ada Lovelace")
+            })
+            .unwrap();
+        let grandpa = doc
+            .add_person(lineage_core::PersonData {
+                birth: "1850".into(),
+                death: "1920".into(),
+                ..lineage_core::PersonData::named("Grandpa Deceased")
+            })
+            .unwrap();
+        doc.link_parent(grandpa, ada).unwrap();
+        let open = dir.path().join(format!("family.{FILE_EXTENSION}"));
+        lineage_core::save(&doc, &open).unwrap();
+        let before = std::fs::read(&open).unwrap();
+
+        let mut app = LineageApp::new(None);
+        app.open_path(&open);
+        assert_eq!(app.doc, doc, "loaded as stored");
+
+        let dialog = crate::privacy_export::PrivacyExportDialog::new();
+        let copy = dir.path().join("family-private.ged");
+        assert!(app.privacy_export_to(&dialog, &copy));
+        let text = std::fs::read_to_string(&copy).unwrap();
+        assert!(
+            !text.contains("Ada Lovelace"),
+            "the living name is left out"
+        );
+        // GEDCOM writes the surname between slashes: `Grandpa /Deceased/`.
+        assert!(text.contains("Grandpa"), "the deceased stay");
+        assert_eq!(
+            std::fs::read(&open).unwrap(),
+            before,
+            "the .lineage file is untouched"
+        );
+        assert_eq!(app.doc, doc, "the open tree is untouched");
+
+        // The open .lineage file is refused whatever the format.
+        let mut svg = crate::privacy_export::PrivacyExportDialog::new();
+        svg.choice = crate::privacy_export::ExportChoice::Svg;
+        assert!(!app.privacy_export_to(&svg, &open));
+        assert!(app.error.is_some(), "the refusal is explained");
+        assert_eq!(std::fs::read(&open).unwrap(), before);
     }
 
     #[test]

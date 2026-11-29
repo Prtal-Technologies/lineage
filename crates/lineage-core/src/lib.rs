@@ -33,6 +33,7 @@ pub mod modules;
 pub mod names;
 pub mod packs;
 pub mod places;
+pub mod privacy;
 pub mod relationships;
 pub mod render_export;
 pub mod synthetic;
@@ -84,6 +85,12 @@ pub use packs::{
 pub use places::{
     gazetteer, normalize_place, suggest_places, suggest_places_with, Coordinates, PackPlace,
     PlaceIndex, PlaceRecord, PlaceSource, PlaceSuggestion,
+};
+pub use privacy::{
+    effective_living_status, export_private, living_entries, living_status,
+    preview as preview_privacy, sanitize as sanitize_privacy, LivingEntry, LivingOverride,
+    LivingOverrides, LivingStatus, PrivacyMode, PrivacyOptions, PrivacyReport, PrivateExport,
+    PrivateFormat, SanitizedTree,
 };
 pub use relationships::{
     find_relationships, BloodLine, PathKind, RelationshipPath, RelationshipStep,

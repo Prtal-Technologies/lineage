@@ -461,7 +461,7 @@ fn fuzzy_query_ok(query: &str) -> bool {
 /// queries must start with the right letter. Words under four letters
 /// and queries over [`fuzzy::MAX_FUZZY_LEN`] letters never match.
 fn part_typos(part: &str, query: &[char], budget: usize) -> Option<(usize, FuzzyHit)> {
-    let first = *query.first()?;
+    query.first()?;
     if query.len() > fuzzy::MAX_FUZZY_LEN {
         return None;
     }
@@ -479,11 +479,12 @@ fn part_typos(part: &str, query: &[char], budget: usize) -> Option<(usize, Fuzzy
             }
         }
     };
+    let filter = TypoFilter::new(query, budget);
     for (word, how) in words {
-        let chars: Vec<char> = word.chars().collect();
-        if chars.len() < fuzzy::MIN_FUZZY_LEN || (!long && chars.first() != Some(&first)) {
+        if !filter.word_may_match(word) {
             continue;
         }
+        let chars: Vec<char> = word.chars().collect();
         consider(fuzzy::distance_within(query, &chars, budget), how);
         if long {
             for len in query.len()..=query.len() + 1 {
@@ -497,6 +498,80 @@ fn part_typos(part: &str, query: &[char], budget: usize) -> Option<(usize, Fuzzy
         }
     }
     best
+}
+
+/// Cheap necessary conditions for [`part_typos`], checked before it
+/// allocates anything.
+struct TypoFilter {
+    len: usize,
+    first: Option<char>,
+    long: bool,
+    /// How often each letter (bucketed by [`char_bit`]) is in the query.
+    counts: [u8; 64],
+    budget: usize,
+}
+
+/// Letter and digit counts of `chars`, bucketed by [`char_bit`].
+fn letter_counts(chars: impl Iterator<Item = char>) -> [u8; 64] {
+    let mut counts = [0u8; 64];
+    for c in chars.filter(|c| c.is_alphanumeric()) {
+        let n = &mut counts[char_bit(c) as usize];
+        *n = n.saturating_add(1);
+    }
+    counts
+}
+
+impl TypoFilter {
+    fn new(query: &[char], budget: usize) -> Self {
+        TypoFilter {
+            len: query.len(),
+            first: query.first().copied(),
+            long: query.len() >= fuzzy::FIRST_LETTER_TYPO_LEN,
+            counts: letter_counts(query.iter().copied()),
+            budget,
+        }
+    }
+
+    /// Query letters (with repeats) that `chars` lacks. Each edit loses at
+    /// most one of them, so more than `budget` rules a match out.
+    fn missing(&self, chars: impl Iterator<Item = char>) -> usize {
+        let have = letter_counts(chars);
+        self.counts
+            .iter()
+            .zip(have)
+            .map(|(&want, have)| usize::from(want.saturating_sub(have)))
+            .sum()
+    }
+
+    /// False when `word` (a candidate part or one of its words) certainly
+    /// is not within the budget of the query, whole or (for long queries)
+    /// by its start: its length differs too much, its first letter is
+    /// wrong for a short query, or it lacks more of the query's letters
+    /// than there are edits.
+    fn word_may_match(&self, word: &str) -> bool {
+        let len = word.chars().count();
+        if len < fuzzy::MIN_FUZZY_LEN || (!self.long && word.chars().next() != self.first) {
+            return false;
+        }
+        let whole =
+            len.abs_diff(self.len) <= self.budget && self.missing(word.chars()) <= self.budget;
+        // part_typos compares starts of `len` and `len + 1` characters.
+        whole
+            || (self.long
+                && len > self.len
+                && self.missing(word.chars().take(self.len + 1)) <= self.budget)
+    }
+
+    /// False when no part of `candidate` can match the query part, exactly
+    /// (by its start) or with typos ([`part_typos`]).
+    fn key_may_match(&self, candidate: &str, query: &str) -> bool {
+        candidate.split(", ").any(|part| {
+            part.starts_with(query)
+                || (self.budget > 0
+                    && (self.word_may_match(part)
+                        || part.split([' ', '-']).any(|w| self.word_may_match(w))))
+        })
+    }
 }
 
 /// Up to `limit` suggestions for a place field containing `query`, from
@@ -943,8 +1018,13 @@ impl PlaceIndex {
         }
         let strong = best.values().filter(|h| h.0 < MatchKind::Substring).count();
         if strong < needed {
-            for k in 0..self.keys.len() {
-                self.consider_exact(k, query, seen, &mut best);
+            // Only matches inside a word are left to find. A key without
+            // the query in it can match only part by part, and every such
+            // match was found through the word index above.
+            for (k, key) in self.keys.iter().enumerate() {
+                if key.key.contains(query) {
+                    self.consider_exact(k, query, seen, &mut best);
+                }
             }
         }
         best
@@ -961,17 +1041,27 @@ impl PlaceIndex {
         // Each typo leaves at most one of the query's letters out of the
         // candidate; abbreviations match their expansion, so their own
         // letters prove nothing.
+        // The same holds part by part: every query part must match some
+        // part of the candidate ([`TypoFilter`]). This filter matters
+        // because every key shares words such as "united states".
         let (mut mask, mut budget) = (0u64, 0usize);
+        let mut part_filters = Vec::new();
         for q in query.split(", ") {
-            budget += fuzzy::max_typos(q.chars().count());
+            let chars: Vec<char> = q.chars().collect();
+            let part_budget = fuzzy::max_typos(chars.len());
+            budget += part_budget;
             if expand_abbreviation(q).is_none() {
                 mask |= letter_mask(q);
+                part_filters.push((q, TypoFilter::new(&chars, part_budget)));
             }
         }
         let mut best: HashMap<usize, Hit<'_, FuzzyRank>> = HashMap::new();
         for (k, key) in self.keys.iter().enumerate() {
             let entry = key.entry as usize;
             if (mask & !key.mask).count_ones() as usize > budget
+                || !part_filters
+                    .iter()
+                    .all(|(q, f)| f.key_may_match(&key.key, q))
                 || exact.contains_key(&entry)
                 || seen.contains(&self.entries[entry].key)
             {
@@ -1699,6 +1789,21 @@ mod tests {
             "münchen",
             "zürich",
             "turkey",
+            // Typos in a word, at a part's start, in a later part, with
+            // repeated letters, and inside a word (TASK-0125 filters).
+            "springfiel",
+            "sprngfield, illinois",
+            "chicago, ilinois",
+            "manchster",
+            "anchester",
+            "aabama",
+            "alabma, united states",
+            "nwe york",
+            "yrok",
+            "kent, englnd",
+            "ingfield",
+            "ancouver",
+            "cook county, illinois",
         ];
         for q in queries {
             let q = match_key(q);
@@ -1716,6 +1821,17 @@ mod tests {
             }
             let full = index.exact_matches(&q, &seen, usize::MAX);
             assert_eq!(top(&index.exact_matches(&q, &seen, 8)), top(&full), "{q}");
+            // The substring scan's filter never drops a match.
+            let brute: HashSet<usize> = index
+                .keys
+                .iter()
+                .filter(|k| {
+                    !seen.contains(&index.entries[k.entry as usize].key)
+                        && match_kind(&k.key, &q).is_some()
+                })
+                .map(|k| k.entry as usize)
+                .collect();
+            assert_eq!(full.keys().copied().collect::<HashSet<_>>(), brute, "{q}");
             // The letter pre-filter never drops a typo match.
             let fuzzy = index.fuzzy_matches(&q, &seen, &full);
             let brute: HashSet<usize> = index

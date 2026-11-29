@@ -9772,7 +9772,7 @@ mod tests {
             Some(release) => assert_eq!(lineage_core::APP_VERSION, release),
             None => {
                 assert_eq!(lineage_core::APP_VERSION, env!("CARGO_PKG_VERSION"));
-                assert_eq!(lineage_core::APP_VERSION, "0.4.4-alpha");
+                assert_eq!(lineage_core::APP_VERSION, "0.4.5-alpha");
             }
         }
         let mut app = LineageApp::new(None);

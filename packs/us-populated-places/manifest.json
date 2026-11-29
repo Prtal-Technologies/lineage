@@ -1,0 +1,24 @@
+{
+  "pack_format_version": 1,
+  "id": "us-populated-places",
+  "name": "US Populated Places (Census 2024)",
+  "version": "1.0.0",
+  "category": "gazetteer",
+  "description": "All 32,333 US incorporated places and census-designated places (states, DC and Puerto Rico) with coordinates.",
+  "author": "Lineage",
+  "license": "Public domain (US Government work, 17 U.S.C. 105)",
+  "attribution": "Source: US Census Bureau, 2024 Gazetteer Files (https://www.census.gov/geographies/reference-files/time-series/geo/gazetteer-files.html). Public domain; not endorsed by the Census Bureau.",
+  "min_app_version": "0.4.5-alpha",
+  "files": [
+    {
+      "path": "README.md",
+      "sha256": "a70de14cbf643b44ba9d77fc705485d6d80eb5f2f15528f048f22ea89513a073",
+      "size": 1012
+    },
+    {
+      "path": "places.json",
+      "sha256": "3719035da327b59abfefc9dd2023d17b0502817fbfb5c86907337b063ea5d42e",
+      "size": 4004663
+    }
+  ]
+}

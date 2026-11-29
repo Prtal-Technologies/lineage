@@ -18,6 +18,9 @@ pub enum MenuAction {
     ExportPng,
     ExportSvg,
     ExportPdf,
+    /// Open the Export Privacy dialog: a copy with living people redacted,
+    /// excluded or anonymized, written in any export format.
+    ExportPrivate,
     Undo,
     Redo,
     FindDuplicates,
@@ -40,7 +43,7 @@ pub enum MenuAction {
 // the toolbar calls the same actions directly.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl MenuAction {
-    pub const ALL: [MenuAction; 24] = [
+    pub const ALL: [MenuAction; 25] = [
         MenuAction::About,
         MenuAction::Quit,
         MenuAction::New,
@@ -52,6 +55,7 @@ impl MenuAction {
         MenuAction::ExportPng,
         MenuAction::ExportSvg,
         MenuAction::ExportPdf,
+        MenuAction::ExportPrivate,
         MenuAction::Undo,
         MenuAction::Redo,
         MenuAction::FindDuplicates,
@@ -81,6 +85,7 @@ impl MenuAction {
             MenuAction::ExportPng => "file.export_png",
             MenuAction::ExportSvg => "file.export_svg",
             MenuAction::ExportPdf => "file.export_pdf",
+            MenuAction::ExportPrivate => "file.export_private",
             MenuAction::Undo => "edit.undo",
             MenuAction::Redo => "edit.redo",
             MenuAction::FindDuplicates => "edit.find_duplicates",
@@ -115,6 +120,7 @@ impl MenuAction {
             MenuAction::ExportPng => "Export PNG…",
             MenuAction::ExportSvg => "Export SVG…",
             MenuAction::ExportPdf => "Export PDF…",
+            MenuAction::ExportPrivate => "Export Private Copy…",
             MenuAction::Undo => "Undo",
             MenuAction::Redo => "Redo",
             MenuAction::FindDuplicates => "Find Duplicates…",
@@ -170,6 +176,8 @@ impl MenuAction {
                     Some(A::ExportPng),
                     Some(A::ExportSvg),
                     Some(A::ExportPdf),
+                    None,
+                    Some(A::ExportPrivate),
                 ],
             ),
             (
@@ -475,6 +483,22 @@ mod tests {
                 Some(MenuAction::DataPacks),
             ]
         );
+    }
+
+    #[test]
+    fn export_private_is_in_the_file_menu_after_the_image_exports() {
+        let a = MenuAction::ExportPrivate;
+        assert!(MenuAction::ALL.contains(&a));
+        assert_eq!(a.id(), "file.export_private");
+        assert_eq!(MenuAction::from_id("file.export_private"), Some(a));
+        assert_eq!(a.title(), "Export Private Copy…");
+        assert_eq!(a.accelerator(), None);
+        let (_, file) = MenuAction::layout()
+            .into_iter()
+            .find(|(t, _)| *t == "File")
+            .unwrap();
+        assert_eq!(file.last(), Some(&Some(a)));
+        assert_eq!(file[file.len() - 3], Some(MenuAction::ExportPdf));
     }
 
     #[test]

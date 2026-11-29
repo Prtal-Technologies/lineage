@@ -57,12 +57,14 @@ pub enum RibbonIcon {
     Modules,
     /// Data packs: a parcel with an accent lid and tape.
     DataPacks,
+    /// Export Private Copy: a page with a padlock.
+    PrivateCopy,
 }
 
 impl RibbonIcon {
     /// Every icon, for tests and previews.
     #[cfg(test)]
-    pub const ALL: [RibbonIcon; 30] = [
+    pub const ALL: [RibbonIcon; 31] = [
         RibbonIcon::New,
         RibbonIcon::Open,
         RibbonIcon::Save,
@@ -93,6 +95,7 @@ impl RibbonIcon {
         RibbonIcon::HouseFilter,
         RibbonIcon::Modules,
         RibbonIcon::DataPacks,
+        RibbonIcon::PrivateCopy,
     ];
 }
 
@@ -541,6 +544,35 @@ pub fn paint(painter: &Painter, rect: Rect, icon: RibbonIcon, colors: IconColors
             );
             line(&[(12.0, 4.5), (12.0, 9.5)], accent);
             line(&[(8.0, 13.5), (16.0, 13.5)], ink);
+        }
+        RibbonIcon::PrivateCopy => {
+            // A page of text with a padlock over its corner: the copy has
+            // its living people hidden.
+            painter.rect_stroke(
+                g.rect(4.5, 2.5, 16.5, 21.5),
+                g.len(1.5),
+                ink,
+                egui::StrokeKind::Middle,
+            );
+            line(&[(8.0, 7.5), (13.0, 7.5)], ink);
+            line(&[(8.0, 11.0), (13.0, 11.0)], ink);
+            painter.rect(
+                g.rect(12.0, 13.5, 20.5, 21.0),
+                g.len(1.0),
+                soft(colors.accent).gamma_multiply(2.5),
+                accent,
+                egui::StrokeKind::Middle,
+            );
+            line(
+                &[
+                    (14.0, 13.5),
+                    (14.0, 10.5),
+                    (16.25, 8.5),
+                    (18.5, 10.5),
+                    (18.5, 13.5),
+                ],
+                accent,
+            );
         }
     }
 }

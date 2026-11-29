@@ -8,6 +8,7 @@ mod app;
 mod camera;
 mod icon;
 mod menu;
+mod privacy_export;
 mod ribbon_icons;
 mod theme;
 

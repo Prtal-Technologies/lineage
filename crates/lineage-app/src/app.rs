@@ -29,7 +29,7 @@ use lineage_core::{
 
 use crate::camera::Camera;
 use crate::menu::MenuAction;
-use crate::portraits::{card_regions, fit_image, ThumbnailCache};
+use crate::portraits::{card_regions, fit_image, paint_placeholder, ThumbnailCache};
 use crate::privacy_export::{
     copy_summary, mode_effect, mode_hint, tree_summary, with_choice_extension, ExportChoice,
     PrivacyExportDialog, DISCLOSURE, OFFERED_MODES,
@@ -4183,15 +4183,22 @@ impl LineageApp {
     }
 
     fn inspector_portrait(&mut self, ui: &mut egui::Ui, id: PersonId) {
-        let reference = self.doc.person(id).and_then(|p| p.portrait.as_deref());
+        let Some(person) = self.doc.person(id) else {
+            return;
+        };
+        let reference = person.portrait.as_deref();
         let thumbnail =
             reference.and_then(|path| self.thumbnails.get(ui.ctx(), &self.portrait_store, path));
-        if let Some((texture, size)) = thumbnail {
-            let (slot, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
-            ui.painter()
-                .image(texture, fit_image(slot, size), PORTRAIT_UV, Color32::WHITE);
-        } else if reference.is_some() {
+        if reference.is_some() && thumbnail.is_none() {
             ui.label("Portrait missing or unreadable");
+        } else {
+            let (slot, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
+            if let Some((texture, size)) = thumbnail {
+                ui.painter()
+                    .image(texture, fit_image(slot, size), PORTRAIT_UV, Color32::WHITE);
+            } else {
+                paint_placeholder(ui.painter(), slot, person.data.sex, self.theme);
+            }
         }
         let attach_label = if reference.is_some() && thumbnail.is_none() {
             "Re-link Portrait…"
@@ -4898,31 +4905,31 @@ impl LineageApp {
                 } else {
                     pal.text
                 };
-                let mut text_area = r;
-                let mut has_portrait = false;
-                if let Some((texture, size)) = person
-                    .portrait
-                    .as_deref()
-                    .filter(|_| self.show_portraits)
-                    .and_then(|path| self.thumbnails.get(ui.ctx(), &self.portrait_store, path))
-                {
-                    let (slot, text) = card_regions(r, z);
-                    let image = fit_image(slot, size);
-                    painter.image(texture, image, PORTRAIT_UV, Color32::WHITE);
-                    text_area = text;
-                    has_portrait = true;
-                    #[cfg(test)]
-                    self.canvas_layout.portraits.push((person.id, image));
-                }
-                // Same vertical offsets as image exports; only thumbnails
-                // on the canvas narrow the space available for text.
+                let text_area =
+                    if self.show_portraits {
+                        let (slot, text) = card_regions(r, z);
+                        if let Some((texture, size)) = person.portrait.as_deref().and_then(|path| {
+                            self.thumbnails.get(ui.ctx(), &self.portrait_store, path)
+                        }) {
+                            let image = fit_image(slot, size);
+                            painter.image(texture, image, PORTRAIT_UV, Color32::WHITE);
+                            #[cfg(test)]
+                            self.canvas_layout.portraits.push((person.id, image));
+                        } else {
+                            paint_placeholder(&painter, slot, person.data.sex, self.theme);
+                        }
+                        text
+                    } else {
+                        r
+                    };
+                // A portrait slot always shifts text past the home star.
                 let text = card_text(
                     ui.ctx(),
                     person,
                     text_area.width() / z,
                     z,
                     CardFeatures {
-                        home: is_home && !has_portrait,
+                        home: is_home && !self.show_portraits,
                         ..features
                     },
                 );
@@ -4934,7 +4941,7 @@ impl LineageApp {
                     text_color,
                 );
                 #[cfg(test)]
-                if has_portrait {
+                if self.show_portraits {
                     self.canvas_layout
                         .portrait_card_text
                         .push((person.id, _name_rect));
@@ -4961,7 +4968,7 @@ impl LineageApp {
                         pal.weak_text,
                     );
                     #[cfg(test)]
-                    if has_portrait {
+                    if self.show_portraits {
                         self.canvas_layout
                             .portrait_card_text
                             .push((person.id, _date_rect));
@@ -8688,6 +8695,184 @@ mod tests {
         assert!(app.portrait_store.thumbnail(&second).is_some());
     }
 
+    fn outlined_slot(
+        output: &egui::FullOutput,
+        matches: impl Fn(Rect) -> bool,
+    ) -> Option<&egui::epaint::RectShape> {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(frame) if frame.stroke.width > 0.0 && matches(frame.rect) => {
+                    Some(frame)
+                }
+                _ => None,
+            })
+    }
+
+    fn inspector_portrait_frame(app: &mut LineageApp, id: PersonId) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        app.theme.apply(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.inspector_portrait(ui, id);
+        });
+        out.textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn inspector_portrait_placeholders_distinguish_each_sex_in_both_themes() {
+        use lineage_core::Sex;
+
+        let (mut app, id) = app_with_person();
+        let mut light_accents = Vec::new();
+        for theme in [Theme::Light, Theme::Dark] {
+            app.set_theme(theme);
+            let mut accents = Vec::new();
+            let mut glyphs = Vec::new();
+            for sex in [
+                Sex::Female,
+                Sex::Male,
+                Sex::Other,
+                Sex::Unknown,
+                Sex::Unspecified,
+            ] {
+                app.doc.person_data_mut(id).unwrap().sex = sex;
+                let output = inspector_portrait_frame(&mut app, id);
+                let frame = outlined_slot(&output, |rect| rect.size() == vec2(56.0, 56.0))
+                    .unwrap_or_else(|| panic!("{theme:?}/{sex:?}: no preview frame"));
+                let glyph: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .map(|s| s.shape.visual_bounding_rect())
+                    .filter(|bounds| {
+                        bounds.is_positive() && frame.rect.shrink(2.0).contains_rect(*bounds)
+                    })
+                    .map(|bounds| bounds.translate(-frame.rect.min.to_vec2()))
+                    .collect();
+                assert!(!glyph.is_empty(), "{theme:?}/{sex:?}: no vector glyph");
+                if sex == Sex::Unspecified {
+                    assert_eq!(accents.last(), Some(&frame.stroke.color));
+                    assert_eq!(glyphs.last(), Some(&glyph));
+                } else {
+                    assert!(
+                        !accents.contains(&frame.stroke.color),
+                        "{theme:?}/{sex:?}: reused accent"
+                    );
+                    assert!(
+                        !glyphs.contains(&glyph),
+                        "{theme:?}/{sex:?}: reused geometry"
+                    );
+                    accents.push(frame.stroke.color);
+                    glyphs.push(glyph);
+                }
+            }
+            if theme == Theme::Light {
+                light_accents = accents;
+            } else {
+                assert!(accents
+                    .iter()
+                    .zip(&light_accents)
+                    .all(|(dark, light)| dark != light));
+            }
+        }
+    }
+
+    #[test]
+    fn inspector_portrait_warning_remains_distinct_from_the_placeholder() {
+        let (mut app, id) = app_with_person();
+        let missing_warning = |output: &egui::FullOutput| {
+            output.shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Text(text) if
+                    text.galley.job.text == "Portrait missing or unreadable")
+            })
+        };
+        let preview = |rect: Rect| rect.size() == vec2(56.0, 56.0);
+
+        let unattached = inspector_portrait_frame(&mut app, id);
+        assert!(outlined_slot(&unattached, preview).is_some());
+        assert!(!missing_warning(&unattached));
+
+        app.doc
+            .set_portrait(id, Some("Family.portraits/missing.png".into()))
+            .unwrap();
+        let missing = inspector_portrait_frame(&mut app, id);
+        assert!(missing_warning(&missing));
+        assert!(outlined_slot(&missing, preview).is_none());
+    }
+
+    #[test]
+    fn card_portrait_placeholder_respects_visibility_and_text_insets() {
+        let (mut app, id) = app_with_person();
+        app.set_module_enabled(dynasty::ID, true);
+        let data = app.doc.person_data_mut(id).unwrap();
+        data.name = "Catherine Alexandra Mary Anne Charlotte de Normandy".into();
+        data.birth = "15 February 1800".into();
+        data.death = "27 November 1900".into();
+        data.title = "Queen".into();
+        data.house = "Normandy".into();
+        data.is_ruler = true;
+        data.sex = lineage_core::Sex::Other;
+        app.set_home_person(Some(id));
+        let ctx = egui::Context::default();
+        run_frame(&mut app, &ctx, vec![]);
+
+        for reference in [None, Some("Family.portraits/missing.png".into())] {
+            app.doc.set_portrait(id, reference).unwrap();
+            for show in [true, false] {
+                app.set_show_portraits(show);
+                let output = run_frame(&mut app, &ctx, vec![]);
+                let cl = &app.canvas_layout;
+                let zoom = app.camera.zoom;
+                let card = app
+                    .camera
+                    .rect_to_screen(cl.canvas.unwrap(), app.layout.rect(id).unwrap());
+                let (slot, _) = card_regions(card, zoom);
+                let frame = outlined_slot(&output, |rect| rect == slot);
+                assert_eq!(frame.is_some(), show, "placeholder frame visibility");
+                assert!(cl.portraits.is_empty(), "no real thumbnail is available");
+                if show {
+                    assert!(
+                        output.shapes.iter().any(|clipped| {
+                            let bounds = clipped.shape.visual_bounding_rect();
+                            bounds.is_positive() && slot.shrink(2.0).contains_rect(bounds)
+                        }),
+                        "placeholder glyph is painted"
+                    );
+                    assert_card_portrait_clearance(&app, id, slot);
+                } else {
+                    assert!(cl.portrait_card_text.is_empty(), "no portrait text inset");
+                }
+            }
+        }
+    }
+
+    fn assert_card_portrait_clearance(app: &LineageApp, id: PersonId, slot: Rect) {
+        let cl = &app.canvas_layout;
+        let z = app.camera.zoom;
+        let card = app
+            .camera
+            .rect_to_screen(cl.canvas.unwrap(), app.layout.rect(id).unwrap());
+        assert!(card.contains_rect(slot));
+        assert_eq!(cl.house_bars.len(), 1);
+        assert!(!slot.intersects(cl.house_bars[0].1));
+        let star = card.min + vec2(card::HOME_STAR_CENTRE.0, card::HOME_STAR_CENTRE.1) * z;
+        let star_rect =
+            Rect::from_center_size(star, egui::Vec2::splat(2.0 * card::HOME_STAR_RADIUS * z));
+        assert_eq!(cl.home_stars, vec![id]);
+        assert!(!slot.intersects(star_rect));
+        assert_eq!(cl.crowns.len(), 1);
+        assert!(!slot.intersects(cl.crowns[0].1));
+        assert!(!slot.intersects(cl.subtitles[0].2));
+        assert_eq!(cl.portrait_card_text.len(), 3, "name and two date lines");
+        for (_, text) in &cl.portrait_card_text {
+            assert!(card.contains_rect(*text));
+            assert!(!slot.intersects(*text));
+            assert!(!star_rect.intersects(*text));
+            assert!(!cl.crowns[0].1.intersects(*text));
+        }
+    }
+
     #[test]
     fn visible_portrait_keeps_card_text_and_badges_clear_and_uses_cached_texture() {
         let (mut app, id) = app_with_person();
@@ -8714,26 +8899,7 @@ mod tests {
             panic!("one portrait expected")
         };
         assert_eq!(*drawn, id);
-        let z = app.camera.zoom;
-        let r = app
-            .camera
-            .rect_to_screen(cl.canvas.unwrap(), app.layout.rect(id).unwrap());
-        assert!(r.contains_rect(*photo));
-        let star = r.min + vec2(card::HOME_STAR_CENTRE.0, card::HOME_STAR_CENTRE.1) * z;
-        let star_rect =
-            Rect::from_center_size(star, egui::Vec2::splat(2.0 * card::HOME_STAR_RADIUS * z));
-        assert_eq!(cl.home_stars, vec![id]);
-        assert!(!photo.intersects(star_rect));
-        assert_eq!(cl.crowns.len(), 1);
-        assert!(!photo.intersects(cl.crowns[0].1));
-        assert!(!photo.intersects(cl.subtitles[0].2));
-        assert_eq!(cl.portrait_card_text.len(), 3, "name and two date lines");
-        for (_, text) in &cl.portrait_card_text {
-            assert!(r.contains_rect(*text));
-            assert!(!photo.intersects(*text));
-            assert!(!star_rect.intersects(*text));
-            assert!(!cl.crowns[0].1.intersects(*text));
-        }
+        assert_card_portrait_clearance(&app, id, *photo);
         let texture = app
             .thumbnails
             .get(&ctx, &app.portrait_store, &reference)
@@ -8752,7 +8918,7 @@ mod tests {
         assert!(app.canvas_layout.portraits.is_empty());
         assert_eq!(app.history.undo_len(), undo_steps);
         assert!(!app.is_modified());
-        // Reopening clears textures; the missing file now falls back to the plain card.
+        // Reopening clears textures; the missing file falls back to a placeholder.
         app.open_path(&tree);
         app.selected = Some(id);
         app.set_show_portraits(true);
@@ -10107,7 +10273,11 @@ mod tests {
         assert_eq!(go(Some(left), Nav::Up), None, "no row above");
     }
 
-    fn run_frame(app: &mut LineageApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+    fn run_frame(
+        app: &mut LineageApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
             events,
@@ -10115,6 +10285,7 @@ mod tests {
         };
         let mut out = ctx.run_ui(input, |ui| app.frame_ui(ui));
         out.textures_delta.clear();
+        out
     }
 
     /// Clicks empty canvas space so the canvas takes keyboard focus.
@@ -14018,6 +14189,8 @@ mod tests {
     #[test]
     fn cards_draw_house_bars_crowns_and_subtitles() {
         let (mut app, d) = dynasty_app();
+        // This test expects the full subtitle in the compact card layout.
+        app.set_show_portraits(false);
         let ctx = egui::Context::default();
         run_frame(&mut app, &ctx, vec![]);
         run_frame(&mut app, &ctx, vec![]);

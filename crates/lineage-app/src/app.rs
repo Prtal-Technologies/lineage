@@ -7528,11 +7528,6 @@ fn house_field(ui: &mut egui::Ui, text: &mut String, houses: &[String]) -> egui:
     response
 }
 
-/// A single-line date field with a hint popup below it: the standard
-/// form of the date typed so far, both readings of an ambiguous numeric
-/// date (US month/day and day/month), and qualifier templates (`Abt`,
-/// `Bef`, `Aft`, `Bet … and …`). Keys and acceptance work as in
-/// [`place_field`].
 /// Hover text for a date field: what the typed date states and how certain it
 /// is, in plain words. A blank field lists the forms that are understood.
 fn date_hover_text(text: &str) -> String {
@@ -7547,6 +7542,11 @@ fn date_hover_text(text: &str) -> String {
     }
 }
 
+/// A single-line date field with a hint popup below it: the standard
+/// form of the date typed so far, both readings of an ambiguous numeric
+/// date (US month/day and day/month), and qualifier templates (`Abt`,
+/// `Bef`, `Aft`, `Bet … and …`). Keys and acceptance work as in
+/// [`place_field`].
 fn date_field(ui: &mut egui::Ui, text: &mut String, field: TextField) -> egui::Response {
     let hover = date_hover_text(text.as_str());
     let output = egui::CompletionPopup::new(field.widget_id())
@@ -7820,10 +7820,11 @@ fn date_summary(date: &lineage_core::DateAnalysis) -> String {
     }
 }
 
-/// Paints one person's lifespan in its chart area: a thin line between the
-/// birth and death years (out to the axis where one is missing), a solid bar
-/// for the years certainly lived, hatched caps for uncertain birth or death,
-/// a diamond for each of birth and death and a dot for each marriage.
+/// Paints one person's lifespan in its chart area: a solid line between known
+/// birth and death years, a dashed stub towards the axis edge for a side with
+/// no plottable year, a solid bar for the years certainly lived, hatched caps
+/// for uncertain birth or death, a diamond for each of birth and death, and a
+/// dot for each marriage with a range cap when the marriage date is uncertain.
 fn paint_row(
     painter: &egui::Painter,
     rect: Rect,
@@ -7845,13 +7846,21 @@ fn paint_row(
     let start = timeline_view::point_year(row.band.start.as_ref());
     let end = timeline_view::point_year(row.band.end.as_ref());
     let line = Stroke::new(1.5, pal.weak_text.gamma_multiply(0.8));
-    painter.line_segment(
-        [
-            pos2(x(start.unwrap_or(axis.0 as f32)), y),
-            pos2(x(end.unwrap_or(axis.1 as f32)), y),
-        ],
-        line,
-    );
+    match (start, end) {
+        (Some(s), Some(e)) => {
+            painter.line_segment([pos2(x(s), y), pos2(x(e), y)], line);
+        }
+        // A side with no plottable year is dashed out to the axis edge, so it
+        // reads as unknown rather than as a known start or end.
+        (Some(s), None) => dashed(&painter, pos2(x(s), y), pos2(x(axis.1 as f32), y), line),
+        (None, Some(e)) => dashed(&painter, pos2(x(axis.0 as f32), y), pos2(x(e), y), line),
+        (None, None) => dashed(
+            &painter,
+            pos2(x(axis.0 as f32), y),
+            pos2(x(axis.1 as f32), y),
+            line,
+        ),
+    }
 
     let bar = |from: f32, to: f32| {
         let (a, b) = (x(from.min(to)), x(from.max(to)).max(x(from.min(to)) + 2.0));
@@ -7881,9 +7890,43 @@ fn paint_row(
         diamond(&painter, pos2(x(year), y), 5.0, pal.text, false);
     }
     for m in &row.marriages {
-        if let Some(year) = timeline_view::point_year(m.year.as_ref()) {
-            painter.circle_filled(pos2(x(year), y - TIMELINE_BAR_HEIGHT), 3.5, pal.warning);
+        let marker_y = y - TIMELINE_BAR_HEIGHT;
+        if let Some((from, to)) = timeline_view::uncertain_window(m.year.as_ref(), axis) {
+            // An uncertain marriage gets a thin range cap, with end ticks, so
+            // its uncertainty shows on the chart and not only in the tooltip.
+            let cap = Stroke::new(1.0, pal.warning.gamma_multiply(0.7));
+            painter.line_segment([pos2(x(from), marker_y), pos2(x(to), marker_y)], cap);
+            for end in [from, to] {
+                painter.line_segment(
+                    [pos2(x(end), marker_y - 2.5), pos2(x(end), marker_y + 2.5)],
+                    cap,
+                );
+            }
         }
+        if let Some(year) = timeline_view::point_year(m.year.as_ref()) {
+            painter.circle_filled(pos2(x(year), marker_y), 3.5, pal.warning);
+        }
+    }
+}
+
+/// A dashed horizontal line from `from` to `to`, for a side whose year is
+/// not known.
+fn dashed(painter: &egui::Painter, from: Pos2, to: Pos2, stroke: Stroke) {
+    const DASH: f32 = 4.0;
+    const GAP: f32 = 3.0;
+    let len = (to.x - from.x).abs();
+    let dir = if to.x >= from.x { 1.0 } else { -1.0 };
+    let mut t = 0.0;
+    while t < len {
+        let end = (t + DASH).min(len);
+        painter.line_segment(
+            [
+                pos2(from.x + dir * t, from.y),
+                pos2(from.x + dir * end, from.y),
+            ],
+            stroke,
+        );
+        t += DASH + GAP;
     }
 }
 
@@ -15319,6 +15362,47 @@ mod tests {
         narrow_click(&mut app, &ctx, r.center());
         assert!(app.timeline.is_some(), "opens once scrolled to");
         assert_eq!(app.timeline.as_ref().unwrap().anchor, Some(father));
+    }
+
+    #[test]
+    fn timeline_scope_buttons_switch_scope_and_closing_drops_the_window() {
+        use TimelineScope as S;
+        let (mut app, [gp, father, mother, kid, _, stranger], ctx) = timeline_app();
+        app.selected = Some(father);
+        dispatch_frame(&mut app, &ctx, MenuAction::Timeline);
+        run_frame(&mut app, &ctx, vec![]);
+        let steps = [
+            (S::Ancestors, vec![gp, father]),
+            (S::Descendants, vec![father, kid]),
+            (S::WholeTree, vec![stranger, gp, father, mother, kid]),
+            (S::SelectedFamily, vec![gp, father, mother, kid]),
+        ];
+        for (scope, rows) in steps {
+            let at = timeline_scope_rect(&app, scope).center();
+            click_at(&mut app, &ctx, at);
+            run_frame(&mut app, &ctx, vec![]);
+            assert_eq!(app.timeline.as_ref().unwrap().scope, scope, "{scope:?}");
+            assert_eq!(timeline_rows(&app), rows, "{scope:?} rows");
+            assert_eq!(
+                app.timeline.as_ref().unwrap().anchor,
+                Some(father),
+                "scope changes keep the anchor"
+            );
+        }
+        // Closing the window removes it and its state; the next open starts
+        // again from the selection (the window's X button uses the same path).
+        app.close_timeline();
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(app.timeline.is_none(), "window gone after close");
+        dispatch_frame(&mut app, &ctx, MenuAction::Timeline);
+        run_frame(&mut app, &ctx, vec![]);
+        let panel = app.timeline.as_ref().unwrap();
+        assert_eq!(
+            panel.scope,
+            S::SelectedFamily,
+            "reopened on the default scope"
+        );
+        assert_eq!(panel.anchor, Some(father));
     }
 
     #[test]

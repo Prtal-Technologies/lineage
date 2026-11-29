@@ -972,3 +972,26 @@ fn shipped_packs_are_not_compiled_into_the_app() {
         assert!(!texts(&found).contains(&text), "{:?}", texts(&found));
     }
 }
+
+/// The Census places pack has no counties, so "Tyler, Texas, United
+/// States" would repeat the base gazetteer's "Tyler, Smith County, Texas,
+/// United States". It is listed once, as the fuller name with the pack's
+/// details.
+#[test]
+fn shipped_county_less_places_do_not_repeat_base_places() {
+    let (_tmp, manager) = shipped_env();
+    let load = lineage_core::load_gazetteer_packs(&manager);
+    let index = &load.index;
+    let tylers: Vec<String> = suggest_places_with("Tyler", &[], index, 20)
+        .into_iter()
+        .map(|s| s.text)
+        .filter(|t| t.starts_with("Tyler, ") && t.contains("Texas"))
+        .collect();
+    assert_eq!(tylers, ["Tyler, Smith County, Texas, United States"]);
+    let pack = index
+        .pack_place("Tyler, Smith County, Texas, United States")
+        .expect("pack details kept");
+    assert_eq!(&*pack.pack_id, PLACES);
+    assert_eq!(pack.kind.as_deref(), Some("city"));
+    assert!(pack.coordinates.is_some());
+}

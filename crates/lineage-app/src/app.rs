@@ -230,7 +230,9 @@ impl PlaceCompleter {
 }
 
 /// Popup description of a place suggestion: tree count, or for a
-/// gazetteer pack place the alias it matched, its kind and the pack.
+/// gazetteer pack place the alias it matched and its (abbreviated) kind.
+/// Kept short so it never crowds out the place name; the full pack name
+/// is in the Data Packs dialog.
 fn place_suggestion_description(s: &PlaceSuggestion) -> Option<String> {
     match s.source {
         PlaceSource::Tree { count } => Some(format!("{count}× in tree")),
@@ -242,12 +244,39 @@ fn place_suggestion_description(s: &PlaceSuggestion) -> Option<String> {
                 .as_ref()
                 .map(|a| format!("as “{a}”"))
                 .into_iter()
-                .chain(pack.kind.clone())
-                .chain(std::iter::once(pack.pack_name.to_string()))
+                .chain(pack.kind.as_deref().map(short_place_kind))
                 .collect();
-            Some(parts.join(" · "))
+            (!parts.is_empty()).then(|| parts.join(" · "))
         }
     }
+}
+
+/// A gazetteer place kind as shown in the suggestion popup: the long
+/// Census "census-designated place" as "CDP", others as they are.
+fn short_place_kind(kind: &str) -> String {
+    match kind {
+        "census-designated place" => "CDP".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// The popup row of a place suggestion: the place name on one line, then
+/// its weak description at the far right.
+///
+/// `CompletionPopup` sizes its popup to the field, and by default the
+/// first text of a row wraps to fit, which in the narrow Inspector
+/// squeezed a name into a column of single letters. Here the empty spacer
+/// between name and description is the one atom that shrinks, so neither
+/// text wraps and the popup grows to the widest row instead.
+fn place_suggestion_row(s: PlaceSuggestion) -> egui::Suggestion {
+    use egui::AtomExt as _;
+    let description = place_suggestion_description(&s);
+    let mut content = egui::Atoms::new(s.text.clone());
+    content.push_right(egui::Atom::grow().atom_shrink(true));
+    if let Some(d) = description {
+        content.push_right(egui::WidgetText::from(d).weak());
+    }
+    egui::Suggestion::new(s.text).content(content)
 }
 
 /// Widget id of the ribbon search field.
@@ -6133,14 +6162,7 @@ fn place_field(
                 places
                     .suggest(query.text)
                     .into_iter()
-                    .map(|s| {
-                        let description = place_suggestion_description(&s);
-                        let suggestion = egui::Suggestion::new(s.text);
-                        match description {
-                            Some(d) => suggestion.description(d),
-                            None => suggestion,
-                        }
-                    })
+                    .map(place_suggestion_row)
                     .collect()
             },
         );
@@ -12449,6 +12471,94 @@ mod tests {
             .collect()
     }
 
+    /// Place suggestion descriptions stay short: abbreviated kind, no pack
+    /// name on every row.
+    #[test]
+    fn pack_place_descriptions_are_concise() {
+        assert_eq!(short_place_kind("census-designated place"), "CDP");
+        assert_eq!(short_place_kind("city"), "city");
+        assert_eq!(short_place_kind("county"), "county");
+        assert_eq!(short_place_kind("parish"), "parish");
+    }
+
+    /// With the shipped US packs enabled, typing "Crockett" into the narrow
+    /// Inspector's Birth place shows the California and Texas places and
+    /// the counties as one-line rows inside the popup, instead of the first
+    /// name wrapped letter by letter and filling the whole popup.
+    #[test]
+    fn shipped_pack_suggestions_render_on_one_line_each() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, a) = app_with_person();
+        app.set_default_pack_dir(Some(tmp.path().join("store")));
+        let packs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs");
+        for id in ["us-counties", "us-populated-places"] {
+            app.install_pack_from(&packs.join(id));
+            assert!(app.packs.get(id).unwrap().status.is_usable(), "{id}");
+            app.set_pack_enabled(id, true);
+        }
+        let s = app.place_completer().suggest("Crockett");
+        let ca = s
+            .iter()
+            .find(|s| s.text.starts_with("Crockett, California"))
+            .expect("Crockett, California suggested");
+        assert_eq!(place_suggestion_description(ca).as_deref(), Some("CDP"));
+        let tx = s
+            .iter()
+            .find(|s| s.text.starts_with("Crockett, Texas"))
+            .expect("Crockett, Texas suggested");
+        assert_eq!(place_suggestion_description(tx).as_deref(), Some("city"));
+
+        let ctx = egui::Context::default();
+        app.selected = Some(a);
+        typed_place(&mut app, &ctx, TextField::BirthPlace, "Crockett");
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| app.frame_ui(ui));
+        let popup = popup_rect(&ctx, TextField::BirthPlace).expect("popup open");
+        let field = ctx
+            .read_response(TextField::BirthPlace.widget_id())
+            .expect("field shown")
+            .rect;
+        assert!(
+            field.width() < 300.0,
+            "the Inspector field is narrow: {field:?}"
+        );
+        // Every suggestion label painted in the popup, with its row count
+        // and its visible (clipped) rect.
+        let labels: Vec<(String, usize, Rect)> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => {
+                    let rect = t.visual_bounding_rect().intersect(c.clip_rect);
+                    popup
+                        .contains_rect(rect)
+                        .then(|| (t.galley.text().to_owned(), t.galley.rows.len(), rect))
+                }
+                _ => None,
+            })
+            .collect();
+        let row_height = ctx.fonts_mut(|f| f.row_height(&egui::FontId::proportional(14.0)));
+        for want in [
+            "Crockett, California",
+            "Crockett, Texas",
+            "Crockett County, Tennessee",
+            "Crockett County, Texas",
+        ] {
+            let (text, rows, rect) = labels
+                .iter()
+                .find(|(t, _, _)| t.starts_with(want))
+                .unwrap_or_else(|| panic!("{want} visible in the popup: {labels:#?}"));
+            assert_eq!(*rows, 1, "{text} on one line");
+            assert!(rect.height() <= 2.0 * row_height, "{text}: {rect:?}");
+            assert!(rect.width() > 100.0, "{text} not squeezed: {rect:?}");
+        }
+        assert!(popup.width() > field.width(), "popup grew past the field");
+        assert!(popup.right() <= 1200.0, "popup stays on screen: {popup:?}");
+    }
+
     #[test]
     fn enabled_gazetteer_packs_feed_place_autocomplete() {
         let tmp = tempfile::tempdir().unwrap();
@@ -12471,7 +12581,7 @@ mod tests {
         assert_eq!(s[0].text, "Istanbul, Turkey");
         assert_eq!(
             place_suggestion_description(&s[0]).as_deref(),
-            Some("as “Constantinople” · city · Historical Place Names (sample)")
+            Some("as “Constantinople” · city")
         );
 
         // End to end through the place field: type an old name, Tab accepts

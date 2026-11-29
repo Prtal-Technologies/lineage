@@ -802,6 +802,46 @@ fn char_bit(c: char) -> u32 {
     }
 }
 
+/// `text` with its comma-separated parts trimmed, inner spacing collapsed
+/// and empty parts dropped.
+fn tidy_place(text: &str) -> String {
+    text.split(',')
+        .map(collapse_whitespace)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// For every place of four or more parts, the match key it has without its
+/// second part (`"tyler, texas, united states"` for `"Tyler, Smith County,
+/// Texas, United States"`), mapped to that fuller text, or to `None` when
+/// several different places share the key.
+fn qualified_places<'a>(texts: impl Iterator<Item = &'a str>) -> HashMap<String, Option<String>> {
+    let mut qualified: HashMap<String, Option<String>> = HashMap::new();
+    for text in texts {
+        let parts: Vec<&str> = text.split(", ").collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let shorter = std::iter::once(parts[0])
+            .chain(parts[2..].iter().copied())
+            .collect::<Vec<_>>()
+            .join(", ");
+        qualified
+            .entry(match_key(&shorter))
+            .and_modify(|fuller| {
+                if fuller
+                    .as_ref()
+                    .is_some_and(|f| match_key(f) != match_key(text))
+                {
+                    *fuller = None;
+                }
+            })
+            .or_insert_with(|| Some(text.to_owned()));
+    }
+    qualified
+}
+
 static BASE_TEXTS: LazyLock<Vec<String>> =
     LazyLock::new(|| parse_gazetteer(GAZETTEER_DATA).expect("embedded gazetteer is well-formed"));
 
@@ -817,6 +857,13 @@ impl PlaceIndex {
     /// Indexes `records` in order. Records whose text is empty or equal
     /// (ignoring case and spacing) to an earlier one are dropped, as are
     /// aliases equal to the place itself or repeated.
+    ///
+    /// A pack place of three or more parts that another record names with
+    /// one more level right after the place's own name (the Census places
+    /// pack's `"Tyler, Texas, United States"` and the base gazetteer's
+    /// `"Tyler, Smith County, Texas, United States"`) takes that fuller
+    /// text, keeping its pack details and aliases, so the place is listed
+    /// once. It is left as it is when several records qualify it that way.
     pub fn new(records: impl IntoIterator<Item = PlaceRecord>) -> Self {
         let mut index = PlaceIndex {
             entries: Vec::new(),
@@ -824,15 +871,20 @@ impl PlaceIndex {
             words: Vec::new(),
             pack_entries: 0,
         };
+        let mut records: Vec<(String, PlaceRecord)> = records
+            .into_iter()
+            .map(|r| (tidy_place(&r.text), r))
+            .collect();
+        let qualified = qualified_places(records.iter().map(|(text, _)| text.as_str()));
+        for (text, record) in &mut records {
+            if record.pack.is_some() && text.matches(", ").count() >= 2 {
+                if let Some(Some(fuller)) = qualified.get(&match_key(text)) {
+                    *text = fuller.clone();
+                }
+            }
+        }
         let mut primary = HashSet::new();
-        for record in records {
-            let text = record
-                .text
-                .split(',')
-                .map(collapse_whitespace)
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(", ");
+        for (text, record) in records {
             let key = match_key(&text);
             if key.is_empty() || !primary.insert(key.clone()) {
                 continue;
@@ -1845,5 +1897,95 @@ mod tests {
                 .collect();
             assert_eq!(fuzzy.keys().copied().collect::<HashSet<_>>(), brute, "{q}");
         }
+    }
+
+    fn pack_record(text: &str, kind: &str, aliases: &[&str]) -> PlaceRecord {
+        PlaceRecord {
+            text: text.to_owned(),
+            aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
+            pack: Some(Arc::new(PackPlace {
+                pack_id: "places".into(),
+                pack_name: "Places".into(),
+                kind: Some(kind.to_owned()),
+                coordinates: None,
+                aliases: Vec::new(),
+                note: None,
+            })),
+        }
+    }
+
+    #[test]
+    fn county_less_pack_place_merges_into_county_qualified_place() {
+        // The base gazetteer has "Tyler, Smith County, Texas, United States".
+        let index = PlaceIndex::with_base([
+            pack_record("Tyler, Texas, United States", "city", &["Tylerton"]),
+            pack_record("Tyler, Minnesota, United States", "city", &[]),
+        ]);
+        let texts: Vec<&str> = index.texts().collect();
+        let tylers: Vec<&str> = texts
+            .iter()
+            .copied()
+            .filter(|t| t.starts_with("Tyler,") && t.contains("Texas"))
+            .collect();
+        assert_eq!(
+            tylers,
+            ["Tyler, Smith County, Texas, United States"],
+            "listed once"
+        );
+        // The merged place keeps the pack details and aliases.
+        let pack = index
+            .pack_place("Tyler, Smith County, Texas, United States")
+            .expect("pack details kept");
+        assert_eq!(pack.kind.as_deref(), Some("city"));
+        assert_eq!(index.pack_len(), 2);
+        let s = suggest_places_with("tylerton", &[], &index, 5);
+        assert_eq!(s[0].text, "Tyler, Smith County, Texas, United States");
+        assert_eq!(s[0].matched_alias.as_deref(), Some("Tylerton"));
+        let s = suggest_places_with("tyler, tx", &[], &index, 8);
+        assert_eq!(
+            s.iter().filter(|s| s.text.contains("Texas")).count(),
+            1,
+            "{s:?}"
+        );
+        // No county-qualified counterpart: kept as the pack wrote it.
+        assert!(texts.contains(&"Tyler, Minnesota, United States"));
+    }
+
+    #[test]
+    fn ambiguous_county_qualification_keeps_the_pack_place() {
+        let index = PlaceIndex::new([
+            pack_record("Springfield, Ohio, United States", "city", &[]),
+            PlaceRecord {
+                text: "Springfield, Clark County, Ohio, United States".to_owned(),
+                aliases: Vec::new(),
+                pack: None,
+            },
+            PlaceRecord {
+                text: "Springfield, Summit County, Ohio, United States".to_owned(),
+                aliases: Vec::new(),
+                pack: None,
+            },
+            // Only pack places are merged, and only 3+ part ones.
+            PlaceRecord {
+                text: "Dayton, Ohio, United States".to_owned(),
+                aliases: Vec::new(),
+                pack: None,
+            },
+            PlaceRecord {
+                text: "Dayton, Montgomery County, Ohio, United States".to_owned(),
+                aliases: Vec::new(),
+                pack: None,
+            },
+        ]);
+        assert_eq!(
+            index.texts().collect::<Vec<_>>(),
+            [
+                "Springfield, Ohio, United States",
+                "Springfield, Clark County, Ohio, United States",
+                "Springfield, Summit County, Ohio, United States",
+                "Dayton, Ohio, United States",
+                "Dayton, Montgomery County, Ohio, United States",
+            ]
+        );
     }
 }

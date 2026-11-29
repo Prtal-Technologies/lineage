@@ -99,12 +99,10 @@ fn large_tree_baseline() {
     println!("| people | operation | median ms |");
     println!("|---:|---|---:|");
     for n in [1_000, 5_000, 10_000] {
-        let start = Instant::now();
-        let doc = generate(n, SEED);
-        let gen = start.elapsed();
+        let runs = if n >= 10_000 { 3 } else { 5 };
+        let (gen, doc) = time(runs, || generate(n, SEED));
         assert_eq!(doc.len(), n);
         println!("| {n} | synthetic::generate | {} |", ms(gen));
-        let runs = if n >= 10_000 { 3 } else { 5 };
         for (op, d) in measure(&doc, runs) {
             println!("| {n} | {op} | {} |", ms(d));
         }

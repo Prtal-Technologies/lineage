@@ -45,7 +45,7 @@ baseline is `#[ignore]`d so CI timing noise cannot fail a build.
 | OS | macOS 27.2.1 (build 26B131), aarch64 |
 | Toolchain | rustc 1.100.1 (2026-11-25) |
 | Release profile | workspace `[profile.release]`: `lto = "thin"`, `codegen-units = 1` |
-| Date | 2026-11-28 (power and background load not controlled) |
+| Date | 2026-11-29 (power and background load not controlled) |
 
 Only this one machine was measured. Windows and Linux have **not** been timed; run the command
 above on them and append a table here.
@@ -56,29 +56,29 @@ All times in milliseconds.
 
 | Operation | 1,000 | 5,000 | 10,000 |
 |---|---:|---:|---:|
-| `synthetic::generate` | 3.30 | 9.42 | 20.22 |
-| `TreeView::compute` | 0.44 | 1.53 | 3.10 |
-| `TreeLayoutEngine::layout` | 2.30 | 8.80 | 18.85 |
-| `TreeDocument::search_people` | 0.27 | 1.08 | 2.18 |
-| `validation::validate` | 2.64 | 11.79 | 24.23 |
-| `duplicates::scan_duplicates` | 10.78 | 141.59 | 514.56 |
-| `file::to_json` | 0.48 | 2.52 | 4.96 |
-| `file::from_json` | 3.46 | 19.88 | 44.25 |
+| `synthetic::generate` | 1.89 | 9.58 | 22.40 |
+| `TreeView::compute` | 0.27 | 1.62 | 3.17 |
+| `TreeLayoutEngine::layout` | 1.64 | 8.94 | 19.08 |
+| `TreeDocument::search_people` | 0.24 | 1.10 | 2.42 |
+| `validation::validate` | 2.39 | 12.40 | 26.08 |
+| `duplicates::scan_duplicates` | 10.81 | 147.92 | 523.62 |
+| `file::to_json` | 0.48 | 2.68 | 5.04 |
+| `file::from_json` | 3.51 | 19.79 | 44.30 |
 
 ## Measured: debug build (after the fixes)
 
 | Operation | 1,000 | 5,000 | 10,000 |
 |---|---:|---:|---:|
-| `synthetic::generate` | 33.83 | 109.01 | 247.64 |
-| `TreeView::compute` | 3.21 | 15.17 | 32.14 |
-| `TreeLayoutEngine::layout` | 16.02 | 97.15 | 212.14 |
-| `TreeDocument::search_people` | 1.70 | 8.42 | 16.75 |
-| `validation::validate` | 21.35 | 117.28 | 253.42 |
-| `duplicates::scan_duplicates` | 86.47 | 1,023.12 | 3,591.62 |
-| `file::to_json` | 11.88 | 59.73 | 119.92 |
-| `file::from_json` | 40.44 | 237.77 | 545.15 |
+| `synthetic::generate` | 18.24 | 111.53 | 256.71 |
+| `TreeView::compute` | 2.54 | 15.09 | 32.22 |
+| `TreeLayoutEngine::layout` | 16.20 | 98.04 | 224.19 |
+| `TreeDocument::search_people` | 1.74 | 8.48 | 16.77 |
+| `validation::validate` | 21.60 | 117.70 | 260.04 |
+| `duplicates::scan_duplicates` | 86.60 | 1,017.40 | 3,626.79 |
+| `file::to_json` | 12.06 | 64.25 | 123.51 |
+| `file::from_json` | 41.05 | 256.68 | 542.34 |
 
-Debug builds are 7–25× slower and are for development only; shipped binaries are release builds.
+Debug builds are about 7–25× slower and are for development only; shipped binaries are release builds.
 
 ## Bottlenecks found and fixed
 
@@ -87,10 +87,13 @@ doubling 5,000 → 10,000 people multiplied layout and load times by about 4.
 
 | Operation (release, 10,000 people) | Before | After | Speed-up |
 |---|---:|---:|---:|
-| `TreeLayoutEngine::layout` | 615.78 ms | 18.85 ms | 33× |
-| `file::from_json` | 1,073.61 ms | 44.25 ms | 24× |
-| `synthetic::generate` (uses `link_parent`) | 1,851.37 ms | 20.22 ms | 92× |
-| `duplicates::scan_duplicates` | 676.09 ms | 514.56 ms | 1.3× |
+| `TreeLayoutEngine::layout` | 615.78 ms | 19.08 ms | 32× |
+| `file::from_json` | 1,073.61 ms | 44.30 ms | 24× |
+| `synthetic::generate` (uses `link_parent`) | 1,851.37 ms¹ | 22.40 ms | 83× |
+| `duplicates::scan_duplicates` | 676.09 ms | 523.62 ms | 1.3× |
+
+¹ The old harness timed `synthetic::generate` once without a warm-up; every other "Before"
+figure, and every "After" figure, is a median after a warm-up.
 
 1. **`TreeDocument::parents_of` / `partners_of` scanned every link** (O(L) per call). Layout,
    ancestor walks, `can_link_parent` and loading call them once per person or link, so whole-tree
@@ -136,15 +139,15 @@ These are goals, not measurements. On the reference machine above (release build
 
 | Operation | Target at 10,000 people | Measured | Status |
 |---|---|---:|---|
-| Layout (refresh after an edit) | ≤ 50 ms | 18.85 ms | meets |
-| View computation | ≤ 10 ms | 3.10 ms | meets |
-| Search keystroke | ≤ 16 ms (one frame) | 2.18 ms | meets |
-| Validate Tree (live refresh) | ≤ 100 ms | 24.23 ms | meets |
-| Open (`from_json`) | ≤ 250 ms | 44.25 ms | meets |
-| Save (`to_json`) | ≤ 100 ms | 4.96 ms | meets |
-| Find Duplicates (background) | ≤ 2 s, cancellable | 514.56 ms | meets |
+| Layout (refresh after an edit) | ≤ 50 ms | 19.08 ms | meets |
+| View computation | ≤ 10 ms | 3.17 ms | meets |
+| Search keystroke | ≤ 16 ms (one frame) | 2.42 ms | meets |
+| Validate Tree (live refresh) | ≤ 100 ms | 26.08 ms | meets |
+| Open (`from_json`) | ≤ 250 ms | 44.30 ms | meets |
+| Save (`to_json`) | ≤ 100 ms | 5.04 ms | meets |
+| Find Duplicates (background) | ≤ 2 s, cancellable | 523.62 ms | meets |
 | Canvas frame, zoomed in | painting proportional to visible cards | culled (tested) | meets (not timed) |
-| Every operation, 5,000 → 10,000 people | grows ≤ ~2.5× | 1.97–2.23× except duplicates (3.63×) | duplicates by design |
+| Every operation, 5,000 → 10,000 people | grows ≤ ~2.5× | 1.88–2.34× except duplicates (3.54×) | duplicates by design |
 
 Any change that makes a measured number miss its target should either be fixed or update this
 page with the reason.

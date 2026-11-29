@@ -503,6 +503,9 @@ fn build(doc: &TreeDocument, plan: &MergePlan) -> Result<(TreeDocument, MergePre
         for (key, value) in absorbed.extensions {
             kept.extensions.entry(key).or_insert(value);
         }
+        if kept.portrait.is_some() {
+            kept.extensions.remove("portrait");
+        }
     }
 
     // Parent/child links. Links not touching the absorbed person are

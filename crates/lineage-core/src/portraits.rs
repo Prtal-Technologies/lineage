@@ -1,7 +1,7 @@
 //! Portable, local-only portrait attachments. Tree JSON stores references;
 //! a per-document session stages new images and resolves historical assets.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::file::{save_with_assets, write_atomic_new, FileError, SaveReport};
+use crate::history::History;
 use crate::model::{PersonId, TreeDocument, TreeError};
 
 pub const MAX_PORTRAIT_EDGE: u32 = 256;
@@ -94,6 +95,35 @@ impl PortraitStore {
             return decode_thumbnail(bytes);
         }
         read_thumbnail(&self.location(reference)?).map(|(_, image)| image)
+    }
+
+    /// Releases staged bytes that are no longer needed by the current tree or
+    /// any undo/redo snapshot. Returns their keys so the UI can evict textures.
+    pub fn prune_staged(&mut self, doc: &TreeDocument, history: &History) -> Vec<String> {
+        if self.staged.is_empty() {
+            return Vec::new();
+        }
+        let mut reachable = HashSet::new();
+        'snapshots: for snapshot in std::iter::once(doc).chain(history.snapshots()) {
+            for reference in snapshot.people().filter_map(|p| p.portrait.as_deref()) {
+                if self.staged.contains_key(reference) {
+                    reachable.insert(reference);
+                    if reachable.len() == self.staged.len() {
+                        break 'snapshots;
+                    }
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        self.staged.retain(|reference, _| {
+            if reachable.contains(reference.as_str()) {
+                true
+            } else {
+                removed.push(reference.clone());
+                false
+            }
+        });
+        removed
     }
 
     fn location(&self, reference: &str) -> Option<PathBuf> {

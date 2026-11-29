@@ -2517,6 +2517,15 @@ impl LineageApp {
         if self.text_edit.take().is_some() {
             self.history.drop_last_if_unchanged(&self.doc);
         }
+        self.finish_history_step();
+    }
+
+    fn finish_history_step(&mut self) {
+        if self.history.finish_step() {
+            for reference in self.portrait_store.prune_staged(&self.doc, &self.history) {
+                self.thumbnails.remove(&reference);
+            }
+        }
     }
 
     fn undo(&mut self) {
@@ -6810,6 +6819,11 @@ impl LineageApp {
         }
 
         self.dialogs(&ctx);
+        // A typing step may still restore the redo branch if it turns out
+        // to be a no-op. All other steps can drop discarded assets now.
+        if self.text_edit.is_none() {
+            self.finish_history_step();
+        }
         self.update_title(&ctx);
         self.sync_menu(&ctx);
     }
@@ -8619,6 +8633,59 @@ mod tests {
         assert!(app.save_to(&second));
         assert!(reference(&app).unwrap().starts_with("Second.portraits/"));
         assert_eq!(lineage_core::load(&second).unwrap(), app.doc);
+    }
+
+    #[test]
+    fn staged_portraits_survive_undo_and_redo_but_drop_when_history_loses_them() {
+        let (mut app, id) = app_with_person();
+        app.history = History::new(2);
+        let dir = tempfile::tempdir().unwrap();
+        let input = portrait_input(dir.path());
+        let ctx = egui::Context::default();
+        let reference = |app: &LineageApp| app.doc.person(id).unwrap().portrait.clone().unwrap();
+
+        app.attach_portrait(id, &input);
+        let first = reference(&app);
+        app.clear_portrait(id);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.portrait_store.thumbnail(&first).is_some(),
+            "undo keeps cleared assets"
+        );
+        app.attach_portrait(id, &input);
+        let second = reference(&app);
+        app.attach_portrait(id, &input);
+        let third = reference(&app);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.portrait_store.thumbnail(&first).is_none(),
+            "evicted undo releases the image"
+        );
+        assert!(app
+            .thumbnails
+            .get(&ctx, &app.portrait_store, &third)
+            .is_some());
+
+        app.undo();
+        assert_eq!(reference(&app), second);
+        app.begin_text_edit(id, TextField::Name);
+        app.end_text_edit();
+        assert!(app.history.can_redo(), "a no-op text edit restores redo");
+        assert!(app.portrait_store.thumbnail(&third).is_some());
+        app.attach_portrait(id, &input);
+        run_frame(&mut app, &ctx, vec![]);
+        assert!(!app.history.can_redo());
+        assert!(
+            app.portrait_store.thumbnail(&third).is_none(),
+            "divergent edit releases redo assets"
+        );
+        assert!(
+            app.thumbnails
+                .get(&ctx, &app.portrait_store, &third)
+                .is_none(),
+            "orphaned texture also released"
+        );
+        assert!(app.portrait_store.thumbnail(&second).is_some());
     }
 
     #[test]

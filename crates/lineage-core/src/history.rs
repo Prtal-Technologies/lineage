@@ -135,6 +135,26 @@ impl History {
         }
     }
 
+    /// Finalizes a step that can no longer be withdrawn as a no-op.
+    /// Returns whether history lost snapshots that could still own assets.
+    pub fn finish_step(&mut self) -> bool {
+        self.last_discarded
+            .take()
+            .is_some_and(|d| d.evicted.is_some() || !d.redo.is_empty())
+    }
+
+    pub(crate) fn snapshots(&self) -> impl Iterator<Item = &TreeDocument> {
+        self.undo
+            .iter()
+            .chain(&self.redo)
+            .chain(
+                self.last_discarded
+                    .iter()
+                    .flat_map(|d| d.redo.iter().chain(&d.evicted)),
+            )
+            .map(|entry| &entry.doc)
+    }
+
     fn fresh_generation(&mut self) -> u64 {
         let g = self.next_generation;
         self.next_generation += 1;

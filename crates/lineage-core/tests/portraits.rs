@@ -38,6 +38,45 @@ fn portraitless_files_save_byte_identically_without_a_sidecar() {
 }
 
 #[test]
+fn legacy_non_string_portraits_including_null_round_trip_as_extensions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Legacy.lineage");
+    let mut tree = TreeDocument::new();
+    let id = tree.add_person(PersonData::named("A")).unwrap();
+    let baseline = lineage_core::file::to_json(&tree);
+    for value in ["null", "true", "42", "[]", "{}"] {
+        let input = baseline.replace(
+            "\"notes\": \"\"",
+            &format!("\"notes\": \"\",\n      \"portrait\": {value}"),
+        );
+        fs::write(&path, format!("{input}\n")).unwrap();
+        let mut doc = load(&path).unwrap();
+        let person = doc.person(id).unwrap();
+        assert!(person.portrait.is_none());
+        assert_eq!(
+            person.extensions()["portrait"],
+            serde_json::from_str::<serde_json::Value>(value).unwrap()
+        );
+        let old = fs::read(&path).unwrap();
+        PortraitStore::new(Some(&path))
+            .save(&mut doc, &path)
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), old);
+        doc.set_portrait(id, Some("Legacy.portraits/new.png".into()))
+            .unwrap();
+        assert!(!doc
+            .person(id)
+            .unwrap()
+            .extensions()
+            .contains_key("portrait"));
+        assert_eq!(
+            lineage_core::file::from_json(&lineage_core::file::to_json(&doc)).unwrap(),
+            doc
+        );
+    }
+}
+
+#[test]
 fn jpeg_is_staged_and_reencoded_as_a_bounded_png() {
     let dir = tempfile::tempdir().unwrap();
     let photo = dir.path().join("original.jpg");

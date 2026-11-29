@@ -27,6 +27,10 @@ impl ThumbnailCache {
         slot.as_ref().map(|t| (t.id(), t.size_vec2()))
     }
 
+    pub fn remove(&mut self, reference: &str) {
+        self.0.remove(reference);
+    }
+
     pub fn clear(&mut self) {
         self.0.clear();
     }

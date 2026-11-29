@@ -37,13 +37,17 @@ pub enum MenuAction {
     Modules,
     /// Open the Data Packs… dialog of installed declarative data packs.
     DataPacks,
+    /// Open the fictional sample tree as an unsaved buffer (never a file).
+    ExploreSample,
+    /// Select the Home Person and bring them into view.
+    GoToHome,
 }
 
 // Only the native macOS menu (and tests) read the menu metadata; elsewhere
 // the toolbar calls the same actions directly.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl MenuAction {
-    pub const ALL: [MenuAction; 25] = [
+    pub const ALL: [MenuAction; 27] = [
         MenuAction::About,
         MenuAction::Quit,
         MenuAction::New,
@@ -69,6 +73,8 @@ impl MenuAction {
         MenuAction::ToggleAutoFormatPlaces,
         MenuAction::Modules,
         MenuAction::DataPacks,
+        MenuAction::ExploreSample,
+        MenuAction::GoToHome,
     ];
 
     /// Stable menu item id.
@@ -99,6 +105,8 @@ impl MenuAction {
             MenuAction::ToggleAutoFormatPlaces => "view.auto_format_places",
             MenuAction::Modules => "view.modules",
             MenuAction::DataPacks => "view.data_packs",
+            MenuAction::ExploreSample => "file.explore_sample",
+            MenuAction::GoToHome => "view.go_home",
         }
     }
 
@@ -134,6 +142,8 @@ impl MenuAction {
             MenuAction::ToggleAutoFormatPlaces => "Auto-format Places and Dates",
             MenuAction::Modules => "Modules…",
             MenuAction::DataPacks => "Data Packs…",
+            MenuAction::ExploreSample => "Explore Sample Tree",
+            MenuAction::GoToHome => "Go to Home Person",
         }
     }
 
@@ -166,6 +176,7 @@ impl MenuAction {
                 &[
                     Some(A::New),
                     Some(A::Open),
+                    Some(A::ExploreSample),
                     None,
                     Some(A::Save),
                     Some(A::SaveAs),
@@ -195,6 +206,7 @@ impl MenuAction {
                 "View",
                 &[
                     Some(A::FitAll),
+                    Some(A::GoToHome),
                     Some(A::ZoomIn),
                     Some(A::ZoomOut),
                     Some(A::ToggleMinimap),
@@ -472,6 +484,7 @@ mod tests {
             view,
             &[
                 Some(MenuAction::FitAll),
+                Some(MenuAction::GoToHome),
                 Some(MenuAction::ZoomIn),
                 Some(MenuAction::ZoomOut),
                 Some(MenuAction::ToggleMinimap),

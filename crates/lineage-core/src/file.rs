@@ -269,6 +269,10 @@ struct FileRepr {
     parent_child: Vec<ParentLink>,
     #[serde(default)]
     partners: Vec<PartnerLink>,
+    /// The Home Person anchor. Omitted when unset, so a tree without one
+    /// is written exactly as before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home_person: Option<PersonId>,
     #[serde(flatten)]
     extensions: Extensions,
 }
@@ -320,8 +324,14 @@ impl FileRepr {
             };
             partners.push((l.a, l.b, marriage));
         }
-        let mut doc = TreeDocument::from_parts(self.next_id, self.people, parent_child, partners)
-            .map_err(FileError::Invalid)?;
+        let mut doc = TreeDocument::from_parts(
+            self.next_id,
+            self.people,
+            parent_child,
+            partners,
+            self.home_person,
+        )
+        .map_err(FileError::Invalid)?;
         doc.set_extensions(ext);
         Ok(doc)
     }
@@ -336,6 +346,7 @@ pub fn to_json(doc: &TreeDocument) -> String {
         version: FORMAT_VERSION,
         next_id: doc.next_id(),
         people: doc.people().cloned().collect(),
+        home_person: doc.home_person(),
         parent_child: doc
             .parent_child_links()
             .map(|(parent, child)| ParentLink {

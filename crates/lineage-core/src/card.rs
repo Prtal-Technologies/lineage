@@ -35,6 +35,14 @@ pub const CROWN_INSET: (f32, f32) = (13.0, 11.0);
 /// so it never runs under the crown (kept symmetric so the name stays
 /// centred).
 pub const RULER_NAME_INSET: f32 = 8.0;
+/// Radius of the Home Person star drawn in a card's top-left corner.
+pub const HOME_STAR_RADIUS: f32 = 6.0;
+/// Centre of the Home Person star from the card's top-left corner.
+pub const HOME_STAR_CENTRE: (f32, f32) = (7.0, 7.0);
+/// Extra room the name line keeps free on each side of the Home Person's
+/// card. The star sits in the top-left corner, so the name keeps clear of
+/// its right tip even when it runs the full width of the card.
+pub const HOME_NAME_INSET: f32 = 4.0;
 /// House accent colours (`0xRRGGBB`) for light backgrounds, indexed by
 /// [`crate::model::house_color_index`]. Used by the image exports and the
 /// light canvas theme; each keeps at least 3:1 contrast against a white
@@ -61,18 +69,29 @@ pub struct CardFeatures {
     /// and the ruler crown (with the name kept clear of it). Off, a card
     /// shows only the name and dates; the stored fields are untouched.
     pub dynasty: bool,
+    /// The card is the Home Person's, so the star is drawn in its corner
+    /// and the name keeps clear of it. Set per card on the canvas; the
+    /// exports draw no star and leave it off.
+    pub home: bool,
 }
 
 impl CardFeatures {
-    /// Every decoration on.
-    pub const ALL: CardFeatures = CardFeatures { dynasty: true };
+    /// Every decoration on (the Home Person star is per card, see `home`).
+    pub const ALL: CardFeatures = CardFeatures {
+        dynasty: true,
+        home: false,
+    };
     /// Only name and dates.
-    pub const PLAIN: CardFeatures = CardFeatures { dynasty: false };
+    pub const PLAIN: CardFeatures = CardFeatures {
+        dynasty: false,
+        home: false,
+    };
 
     /// The decorations the enabled `modules` provide.
     pub fn from_modules(modules: &crate::modules::ModuleSet) -> Self {
         CardFeatures {
             dynasty: modules.has(crate::modules::dynasty::CARD_VISUALS),
+            home: false,
         }
     }
 }
@@ -109,11 +128,16 @@ impl CardText {
         features: CardFeatures,
     ) -> Self {
         let room = text_room(card_w);
-        let name_room = if features.dynasty && person.data.is_ruler {
-            (room - 2.0 * RULER_NAME_INSET).max(0.0)
-        } else {
-            room
-        };
+        // Both decorations inset the name symmetrically, by the larger of
+        // the two, so the name stays centred.
+        let mut inset = 0.0_f32;
+        if features.dynasty && person.data.is_ruler {
+            inset = inset.max(RULER_NAME_INSET);
+        }
+        if features.home {
+            inset = inset.max(HOME_NAME_INSET);
+        }
+        let name_room = (room - 2.0 * inset).max(0.0);
         let name = fit(person.display_name(), NAME_SIZE, name_room, measure);
         let dates = date_lines(&person.data.birth, &person.data.death, card_w, measure);
         let subtitle = subtitle_line(person)
@@ -409,6 +433,25 @@ mod tests {
         let half = fake(&ruler.name, NAME_SIZE) / 2.0;
         let crown_left = W - CROWN_INSET.0 - CROWN_SIZE / 2.0;
         assert!(W / 2.0 + half <= crown_left, "{half}");
+    }
+
+    #[test]
+    fn home_names_keep_clear_of_the_star() {
+        let long = crate::model::Person::new(
+            crate::model::PersonId(1),
+            crate::model::PersonData::named("W".repeat(60)),
+        );
+        let home = CardFeatures {
+            home: true,
+            ..CardFeatures::PLAIN
+        };
+        let plain = CardText::with_features(&long, W, &mut fake, CardFeatures::PLAIN);
+        let starred = CardText::with_features(&long, W, &mut fake, home);
+        assert!(starred.name.chars().count() < plain.name.chars().count());
+        assert!(fake(&starred.name, NAME_SIZE) <= text_room(W) - 2.0 * HOME_NAME_INSET);
+        // The name's left end stays right of the star's right tip.
+        let half = fake(&starred.name, NAME_SIZE) / 2.0;
+        assert!(W / 2.0 - half >= HOME_STAR_CENTRE.0 + HOME_STAR_RADIUS);
     }
 
     #[test]

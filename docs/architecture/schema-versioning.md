@@ -24,7 +24,7 @@ the release number. Many releases share one schema version.
 | Version | Written by | Content |
 |---|---|---|
 | 1 | Lineage up to 0.4.0-alpha | `format`, `version`, `next_id`, `people`, `parent_child`, `partners`. Optional fields added over time (places, marriage details, name parts, house, title, ruler) are omitted when empty. Readers dropped unknown fields. |
-| 2 | Lineage 0.4.1-alpha and later | Same records as v1. New contract: readers **must preserve unknown fields** at the document, person, parent-link and partner-link level. |
+| 2 | Lineage 0.4.1-alpha and later | Same records as v1. New contract: readers **must preserve unknown fields** at the document, person, parent-link and partner-link level. From 0.4.11-alpha, an optional document-level `home_person` (a person id) is written only when a Home Person is set; no schema bump, since it is optional and older builds keep it as an unknown field. A dangling `home_person` is a load error. |
 
 ## Backward compatibility (older files, newer Lineage)
 

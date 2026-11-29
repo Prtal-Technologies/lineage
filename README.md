@@ -125,6 +125,19 @@ built in memory and only it is written: the open tree, its `.lineage` file and i
 never changed, and the open file cannot be chosen as the target. Notes and other text of deceased
 people are copied as they are, so check the copy before sharing it
 (`lineage_core::privacy`, `lineage_core::export_private`).
+**Home Person** (v0.4.11-alpha; Inspector → *Set as Home Person*, ★ on the card, Home ribbon →
+Navigate → *Go to Home*, or View → *Go to Home Person*) names one person per tree as the anchor
+that relationships are measured from. The Inspector shows “Relationship to <Home>: …” under the
+selected person, *Go to Home* selects and centres them (widening any focus that hides them), and
+the Relationship Finder opens with Person A set to the Home Person. The anchor is written to the
+`.lineage` file only when it is set, so a tree without one is saved byte-for-byte as before. It is
+cleared when that person is deleted or left out of a private copy, and it moves to the kept
+person when the Home Person is merged away. Undo and redo cover it
+(`lineage_core::TreeDocument::set_home_person`).
+**Explore Sample Tree** (File menu, or the welcome card on an empty canvas) opens a fictional
+four-generation family of sixteen people as an unsaved buffer titled *Sample Tree (unsaved)*. It
+has no file behind it, so Save asks where to write and never overwrites a file of yours
+(`lineage_core::sample_tree`).
 A collapsible **Name parts** section breaks the name into prefix, given, surname prefix,
 surname and suffix (GEDCOM `NPFX`/`GIVN`/`SPFX`/`SURN`/`NSFX`), parsed automatically from the
 name — natural order or comma-inverted (`van der Berg, Dr. Jan, Jr.`). Editing a part stores the

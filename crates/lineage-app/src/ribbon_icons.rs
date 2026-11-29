@@ -27,6 +27,8 @@ pub enum RibbonIcon {
     ZoomIn,
     FindRelationship,
     FindDuplicates,
+    /// Validate Tree: a clipboard with a check mark.
+    ValidateTree,
     ImportGedcom,
     ExportGedcom,
     ExportImage,
@@ -60,7 +62,7 @@ pub enum RibbonIcon {
 impl RibbonIcon {
     /// Every icon, for tests and previews.
     #[cfg(test)]
-    pub const ALL: [RibbonIcon; 29] = [
+    pub const ALL: [RibbonIcon; 30] = [
         RibbonIcon::New,
         RibbonIcon::Open,
         RibbonIcon::Save,
@@ -74,6 +76,7 @@ impl RibbonIcon {
         RibbonIcon::ZoomIn,
         RibbonIcon::FindRelationship,
         RibbonIcon::FindDuplicates,
+        RibbonIcon::ValidateTree,
         RibbonIcon::ImportGedcom,
         RibbonIcon::ExportGedcom,
         RibbonIcon::ExportImage,
@@ -314,6 +317,19 @@ pub fn paint(painter: &Painter, rect: Rect, icon: RibbonIcon, colors: IconColors
             );
             line(&[(12.0, 13.5), (18.0, 13.5)], accent);
             line(&[(12.0, 16.5), (18.0, 16.5)], accent);
+        }
+        RibbonIcon::ValidateTree => {
+            let board = g.rect(4.0, 4.0, 20.0, 22.0);
+            painter.rect_stroke(board, g.len(2.0), ink, egui::StrokeKind::Middle);
+            let clip = g.rect(8.5, 2.0, 15.5, 6.0);
+            painter.rect(
+                clip,
+                g.len(1.0),
+                soft(colors.ink),
+                ink,
+                egui::StrokeKind::Middle,
+            );
+            line(&[(7.5, 13.5), (11.0, 17.0), (17.0, 10.0)], accent_bold);
         }
         RibbonIcon::ImportGedcom | RibbonIcon::ExportGedcom => {
             line(&[(3.0, 14.0), (3.0, 21.0), (21.0, 21.0), (21.0, 14.0)], ink);

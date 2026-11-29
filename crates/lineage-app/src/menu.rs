@@ -22,6 +22,8 @@ pub enum MenuAction {
     Redo,
     FindDuplicates,
     FindRelationship,
+    /// Open the non-modal Validate Tree… diagnostics window.
+    ValidateTree,
     FitAll,
     ZoomIn,
     ZoomOut,
@@ -38,7 +40,7 @@ pub enum MenuAction {
 // the toolbar calls the same actions directly.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl MenuAction {
-    pub const ALL: [MenuAction; 23] = [
+    pub const ALL: [MenuAction; 24] = [
         MenuAction::About,
         MenuAction::Quit,
         MenuAction::New,
@@ -54,6 +56,7 @@ impl MenuAction {
         MenuAction::Redo,
         MenuAction::FindDuplicates,
         MenuAction::FindRelationship,
+        MenuAction::ValidateTree,
         MenuAction::FitAll,
         MenuAction::ZoomIn,
         MenuAction::ZoomOut,
@@ -82,6 +85,7 @@ impl MenuAction {
             MenuAction::Redo => "edit.redo",
             MenuAction::FindDuplicates => "edit.find_duplicates",
             MenuAction::FindRelationship => "edit.find_relationship",
+            MenuAction::ValidateTree => "edit.validate_tree",
             MenuAction::FitAll => "view.fit_all",
             MenuAction::ZoomIn => "view.zoom_in",
             MenuAction::ZoomOut => "view.zoom_out",
@@ -115,6 +119,7 @@ impl MenuAction {
             MenuAction::Redo => "Redo",
             MenuAction::FindDuplicates => "Find Duplicates…",
             MenuAction::FindRelationship => "Find Relationship…",
+            MenuAction::ValidateTree => "Validate Tree…",
             MenuAction::FitAll => "Fit All",
             MenuAction::ZoomIn => "Zoom In",
             MenuAction::ZoomOut => "Zoom Out",
@@ -175,6 +180,7 @@ impl MenuAction {
                     None,
                     Some(A::FindDuplicates),
                     Some(A::FindRelationship),
+                    Some(A::ValidateTree),
                 ],
             ),
             (
@@ -403,6 +409,7 @@ mod tests {
                 None,
                 Some(MenuAction::FindDuplicates),
                 Some(MenuAction::FindRelationship),
+                Some(MenuAction::ValidateTree),
             ]
         );
     }
@@ -419,7 +426,26 @@ mod tests {
             .into_iter()
             .find(|(t, _)| *t == "Edit")
             .unwrap();
-        assert_eq!(edit.last(), Some(&Some(a)), "listed after Find Duplicates");
+        assert_eq!(
+            edit[edit.len() - 2],
+            Some(a),
+            "listed after Find Duplicates"
+        );
+    }
+
+    #[test]
+    fn validate_tree_is_last_in_the_edit_menu() {
+        let a = MenuAction::ValidateTree;
+        assert!(MenuAction::ALL.contains(&a));
+        assert_eq!(a.id(), "edit.validate_tree");
+        assert_eq!(MenuAction::from_id("edit.validate_tree"), Some(a));
+        assert_eq!(a.title(), "Validate Tree…");
+        assert_eq!(a.accelerator(), None);
+        let (_, edit) = MenuAction::layout()
+            .into_iter()
+            .find(|(t, _)| *t == "Edit")
+            .unwrap();
+        assert_eq!(edit.last(), Some(&Some(a)));
     }
 
     #[test]

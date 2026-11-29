@@ -3,3 +3,6 @@
 # including Windows checkouts with core.autocrlf.
 *.lineage text eol=lf
 crates/lineage-core/tests/fixtures/gazetteer_packs/** text eol=lf
+# Shipped data packs: manifest.json checksums are of the LF bytes.
+packs/**/*.json text eol=lf
+packs/**/*.md text eol=lf

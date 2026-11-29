@@ -461,7 +461,7 @@ fn fuzzy_query_ok(query: &str) -> bool {
 /// queries must start with the right letter. Words under four letters
 /// and queries over [`fuzzy::MAX_FUZZY_LEN`] letters never match.
 fn part_typos(part: &str, query: &[char], budget: usize) -> Option<(usize, FuzzyHit)> {
-    let first = *query.first()?;
+    query.first()?;
     if query.len() > fuzzy::MAX_FUZZY_LEN {
         return None;
     }
@@ -479,11 +479,12 @@ fn part_typos(part: &str, query: &[char], budget: usize) -> Option<(usize, Fuzzy
             }
         }
     };
+    let filter = TypoFilter::new(query, budget);
     for (word, how) in words {
-        let chars: Vec<char> = word.chars().collect();
-        if chars.len() < fuzzy::MIN_FUZZY_LEN || (!long && chars.first() != Some(&first)) {
+        if !filter.word_may_match(word) {
             continue;
         }
+        let chars: Vec<char> = word.chars().collect();
         consider(fuzzy::distance_within(query, &chars, budget), how);
         if long {
             for len in query.len()..=query.len() + 1 {
@@ -497,6 +498,80 @@ fn part_typos(part: &str, query: &[char], budget: usize) -> Option<(usize, Fuzzy
         }
     }
     best
+}
+
+/// Cheap necessary conditions for [`part_typos`], checked before it
+/// allocates anything.
+struct TypoFilter {
+    len: usize,
+    first: Option<char>,
+    long: bool,
+    /// How often each letter (bucketed by [`char_bit`]) is in the query.
+    counts: [u8; 64],
+    budget: usize,
+}
+
+/// Letter and digit counts of `chars`, bucketed by [`char_bit`].
+fn letter_counts(chars: impl Iterator<Item = char>) -> [u8; 64] {
+    let mut counts = [0u8; 64];
+    for c in chars.filter(|c| c.is_alphanumeric()) {
+        let n = &mut counts[char_bit(c) as usize];
+        *n = n.saturating_add(1);
+    }
+    counts
+}
+
+impl TypoFilter {
+    fn new(query: &[char], budget: usize) -> Self {
+        TypoFilter {
+            len: query.len(),
+            first: query.first().copied(),
+            long: query.len() >= fuzzy::FIRST_LETTER_TYPO_LEN,
+            counts: letter_counts(query.iter().copied()),
+            budget,
+        }
+    }
+
+    /// Query letters (with repeats) that `chars` lacks. Each edit loses at
+    /// most one of them, so more than `budget` rules a match out.
+    fn missing(&self, chars: impl Iterator<Item = char>) -> usize {
+        let have = letter_counts(chars);
+        self.counts
+            .iter()
+            .zip(have)
+            .map(|(&want, have)| usize::from(want.saturating_sub(have)))
+            .sum()
+    }
+
+    /// False when `word` (a candidate part or one of its words) certainly
+    /// is not within the budget of the query, whole or (for long queries)
+    /// by its start: its length differs too much, its first letter is
+    /// wrong for a short query, or it lacks more of the query's letters
+    /// than there are edits.
+    fn word_may_match(&self, word: &str) -> bool {
+        let len = word.chars().count();
+        if len < fuzzy::MIN_FUZZY_LEN || (!self.long && word.chars().next() != self.first) {
+            return false;
+        }
+        let whole =
+            len.abs_diff(self.len) <= self.budget && self.missing(word.chars()) <= self.budget;
+        // part_typos compares starts of `len` and `len + 1` characters.
+        whole
+            || (self.long
+                && len > self.len
+                && self.missing(word.chars().take(self.len + 1)) <= self.budget)
+    }
+
+    /// False when no part of `candidate` can match the query part, exactly
+    /// (by its start) or with typos ([`part_typos`]).
+    fn key_may_match(&self, candidate: &str, query: &str) -> bool {
+        candidate.split(", ").any(|part| {
+            part.starts_with(query)
+                || (self.budget > 0
+                    && (self.word_may_match(part)
+                        || part.split([' ', '-']).any(|w| self.word_may_match(w))))
+        })
+    }
 }
 
 /// Up to `limit` suggestions for a place field containing `query`, from
@@ -727,6 +802,46 @@ fn char_bit(c: char) -> u32 {
     }
 }
 
+/// `text` with its comma-separated parts trimmed, inner spacing collapsed
+/// and empty parts dropped.
+fn tidy_place(text: &str) -> String {
+    text.split(',')
+        .map(collapse_whitespace)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// For every place of four or more parts, the match key it has without its
+/// second part (`"tyler, texas, united states"` for `"Tyler, Smith County,
+/// Texas, United States"`), mapped to that fuller text, or to `None` when
+/// several different places share the key.
+fn qualified_places<'a>(texts: impl Iterator<Item = &'a str>) -> HashMap<String, Option<String>> {
+    let mut qualified: HashMap<String, Option<String>> = HashMap::new();
+    for text in texts {
+        let parts: Vec<&str> = text.split(", ").collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let shorter = std::iter::once(parts[0])
+            .chain(parts[2..].iter().copied())
+            .collect::<Vec<_>>()
+            .join(", ");
+        qualified
+            .entry(match_key(&shorter))
+            .and_modify(|fuller| {
+                if fuller
+                    .as_ref()
+                    .is_some_and(|f| match_key(f) != match_key(text))
+                {
+                    *fuller = None;
+                }
+            })
+            .or_insert_with(|| Some(text.to_owned()));
+    }
+    qualified
+}
+
 static BASE_TEXTS: LazyLock<Vec<String>> =
     LazyLock::new(|| parse_gazetteer(GAZETTEER_DATA).expect("embedded gazetteer is well-formed"));
 
@@ -739,9 +854,18 @@ static BASE_INDEX: LazyLock<Arc<PlaceIndex>> = LazyLock::new(|| {
 });
 
 impl PlaceIndex {
-    /// Indexes `records` in order. Records whose text is empty or equal
-    /// (ignoring case and spacing) to an earlier one are dropped, as are
-    /// aliases equal to the place itself or repeated.
+    /// Indexes `records` in order. Records whose text is empty are dropped;
+    /// one equal (ignoring case and spacing) to an earlier record merges
+    /// into it: the earlier text and position stay, the first record with
+    /// pack details gives them, and the aliases of both are kept. Aliases
+    /// equal to the place itself or repeated are dropped.
+    ///
+    /// A pack place of three or more parts that another record names with
+    /// one more level right after the place's own name (the Census places
+    /// pack's `"Tyler, Texas, United States"` and the base gazetteer's
+    /// `"Tyler, Smith County, Texas, United States"`) takes that fuller
+    /// text and so merges with it as above, whichever comes first, and the
+    /// place is listed once with the pack details and every alias. It is left as it is when several records qualify it that way.
     pub fn new(records: impl IntoIterator<Item = PlaceRecord>) -> Self {
         let mut index = PlaceIndex {
             entries: Vec::new(),
@@ -749,19 +873,39 @@ impl PlaceIndex {
             words: Vec::new(),
             pack_entries: 0,
         };
-        let mut primary = HashSet::new();
-        for record in records {
-            let text = record
-                .text
-                .split(',')
-                .map(collapse_whitespace)
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(", ");
+        let mut records: Vec<(String, PlaceRecord)> = records
+            .into_iter()
+            .map(|r| (tidy_place(&r.text), r))
+            .collect();
+        let qualified = qualified_places(records.iter().map(|(text, _)| text.as_str()));
+        for (text, record) in &mut records {
+            if record.pack.is_some() && text.matches(", ").count() >= 2 {
+                if let Some(Some(fuller)) = qualified.get(&match_key(text)) {
+                    *text = fuller.clone();
+                }
+            }
+        }
+        // Records naming the same place merge into the first, whatever
+        // their order: the first pack details win and aliases are united.
+        let mut slots: HashMap<String, usize> = HashMap::new();
+        let mut merged: Vec<(String, String, PlaceRecord)> = Vec::new();
+        for (text, record) in records {
             let key = match_key(&text);
-            if key.is_empty() || !primary.insert(key.clone()) {
+            if key.is_empty() {
                 continue;
             }
+            if let Some(&i) = slots.get(&key) {
+                let first = &mut merged[i].2;
+                first.aliases.extend(record.aliases);
+                if first.pack.is_none() {
+                    first.pack = record.pack;
+                }
+            } else {
+                slots.insert(key.clone(), merged.len());
+                merged.push((text, key, record));
+            }
+        }
+        for (text, key, record) in merged {
             let Ok(entry) = u32::try_from(index.entries.len()) else {
                 break;
             };
@@ -943,8 +1087,13 @@ impl PlaceIndex {
         }
         let strong = best.values().filter(|h| h.0 < MatchKind::Substring).count();
         if strong < needed {
-            for k in 0..self.keys.len() {
-                self.consider_exact(k, query, seen, &mut best);
+            // Only matches inside a word are left to find. A key without
+            // the query in it can match only part by part, and every such
+            // match was found through the word index above.
+            for (k, key) in self.keys.iter().enumerate() {
+                if key.key.contains(query) {
+                    self.consider_exact(k, query, seen, &mut best);
+                }
             }
         }
         best
@@ -961,17 +1110,27 @@ impl PlaceIndex {
         // Each typo leaves at most one of the query's letters out of the
         // candidate; abbreviations match their expansion, so their own
         // letters prove nothing.
+        // The same holds part by part: every query part must match some
+        // part of the candidate ([`TypoFilter`]). This filter matters
+        // because every key shares words such as "united states".
         let (mut mask, mut budget) = (0u64, 0usize);
+        let mut part_filters = Vec::new();
         for q in query.split(", ") {
-            budget += fuzzy::max_typos(q.chars().count());
+            let chars: Vec<char> = q.chars().collect();
+            let part_budget = fuzzy::max_typos(chars.len());
+            budget += part_budget;
             if expand_abbreviation(q).is_none() {
                 mask |= letter_mask(q);
+                part_filters.push((q, TypoFilter::new(&chars, part_budget)));
             }
         }
         let mut best: HashMap<usize, Hit<'_, FuzzyRank>> = HashMap::new();
         for (k, key) in self.keys.iter().enumerate() {
             let entry = key.entry as usize;
             if (mask & !key.mask).count_ones() as usize > budget
+                || !part_filters
+                    .iter()
+                    .all(|(q, f)| f.key_may_match(&key.key, q))
                 || exact.contains_key(&entry)
                 || seen.contains(&self.entries[entry].key)
             {
@@ -1699,6 +1858,21 @@ mod tests {
             "münchen",
             "zürich",
             "turkey",
+            // Typos in a word, at a part's start, in a later part, with
+            // repeated letters, and inside a word (TASK-0125 filters).
+            "springfiel",
+            "sprngfield, illinois",
+            "chicago, ilinois",
+            "manchster",
+            "anchester",
+            "aabama",
+            "alabma, united states",
+            "nwe york",
+            "yrok",
+            "kent, englnd",
+            "ingfield",
+            "ancouver",
+            "cook county, illinois",
         ];
         for q in queries {
             let q = match_key(q);
@@ -1716,6 +1890,17 @@ mod tests {
             }
             let full = index.exact_matches(&q, &seen, usize::MAX);
             assert_eq!(top(&index.exact_matches(&q, &seen, 8)), top(&full), "{q}");
+            // The substring scan's filter never drops a match.
+            let brute: HashSet<usize> = index
+                .keys
+                .iter()
+                .filter(|k| {
+                    !seen.contains(&index.entries[k.entry as usize].key)
+                        && match_kind(&k.key, &q).is_some()
+                })
+                .map(|k| k.entry as usize)
+                .collect();
+            assert_eq!(full.keys().copied().collect::<HashSet<_>>(), brute, "{q}");
             // The letter pre-filter never drops a typo match.
             let fuzzy = index.fuzzy_matches(&q, &seen, &full);
             let brute: HashSet<usize> = index
@@ -1729,5 +1914,151 @@ mod tests {
                 .collect();
             assert_eq!(fuzzy.keys().copied().collect::<HashSet<_>>(), brute, "{q}");
         }
+    }
+
+    fn pack_record(text: &str, kind: &str, aliases: &[&str]) -> PlaceRecord {
+        PlaceRecord {
+            text: text.to_owned(),
+            aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
+            pack: Some(Arc::new(PackPlace {
+                pack_id: "places".into(),
+                pack_name: "Places".into(),
+                kind: Some(kind.to_owned()),
+                coordinates: None,
+                aliases: Vec::new(),
+                note: None,
+            })),
+        }
+    }
+
+    #[test]
+    fn county_less_pack_place_merges_into_county_qualified_place() {
+        // The base gazetteer has "Tyler, Smith County, Texas, United States".
+        let index = PlaceIndex::with_base([
+            pack_record("Tyler, Texas, United States", "city", &["Tylerton"]),
+            pack_record("Tyler, Minnesota, United States", "city", &[]),
+        ]);
+        let texts: Vec<&str> = index.texts().collect();
+        let tylers: Vec<&str> = texts
+            .iter()
+            .copied()
+            .filter(|t| t.starts_with("Tyler,") && t.contains("Texas"))
+            .collect();
+        assert_eq!(
+            tylers,
+            ["Tyler, Smith County, Texas, United States"],
+            "listed once"
+        );
+        // The merged place keeps the pack details and aliases.
+        let pack = index
+            .pack_place("Tyler, Smith County, Texas, United States")
+            .expect("pack details kept");
+        assert_eq!(pack.kind.as_deref(), Some("city"));
+        assert_eq!(index.pack_len(), 2);
+        let s = suggest_places_with("tylerton", &[], &index, 5);
+        assert_eq!(s[0].text, "Tyler, Smith County, Texas, United States");
+        assert_eq!(s[0].matched_alias.as_deref(), Some("Tylerton"));
+        let s = suggest_places_with("tyler, tx", &[], &index, 8);
+        assert_eq!(
+            s.iter().filter(|s| s.text.contains("Texas")).count(),
+            1,
+            "{s:?}"
+        );
+        // No county-qualified counterpart: kept as the pack wrote it.
+        assert!(texts.contains(&"Tyler, Minnesota, United States"));
+    }
+
+    fn plain_record(text: &str, aliases: &[&str]) -> PlaceRecord {
+        PlaceRecord {
+            text: text.to_owned(),
+            aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
+            pack: None,
+        }
+    }
+
+    /// The folded pack place and the fuller plain place keep each other's
+    /// metadata whichever is indexed first.
+    #[test]
+    fn folded_pack_place_merges_metadata_in_either_order() {
+        let fuller = "Tyler, Smith County, Texas, United States";
+        let pack = || pack_record("Tyler, Texas, United States", "city", &["Tylerton"]);
+        let plain = || plain_record(fuller, &["Rose City", "Tylerton"]);
+        for (name, records) in [
+            ("fuller plain place first", vec![plain(), pack()]),
+            ("pack place first", vec![pack(), plain()]),
+        ] {
+            let index = PlaceIndex::new(records);
+            assert_eq!(index.texts().collect::<Vec<_>>(), [fuller], "{name}");
+            assert_eq!(index.pack_len(), 1, "{name}");
+            let details = index.pack_place(fuller).expect(name);
+            assert_eq!(details.kind.as_deref(), Some("city"), "{name}");
+            assert_eq!(&*details.pack_id, "places", "{name}");
+            for (query, alias) in [("tylerton", "Tylerton"), ("rose city", "Rose City")] {
+                let s = suggest_places_with(query, &[], &index, 5);
+                assert_eq!(s.len(), 1, "{name}: {query} once: {s:?}");
+                assert_eq!(s[0].text, fuller, "{name}: {query}");
+                assert_eq!(s[0].matched_alias.as_deref(), Some(alias), "{name}");
+                assert_eq!(s[0].source, PlaceSource::Pack, "{name}: {query}");
+            }
+        }
+    }
+
+    /// Equal places merge the same way: the first pack details win and
+    /// aliases are united.
+    #[test]
+    fn equal_places_merge_aliases_and_first_pack_details() {
+        let index = PlaceIndex::new([
+            plain_record("Bytown, Canada", &["Old Bytown"]),
+            pack_record("bytown,  canada", "town", &["Ottawa Village"]),
+            pack_record("Bytown, Canada", "city", &[]),
+        ]);
+        assert_eq!(index.texts().collect::<Vec<_>>(), ["Bytown, Canada"]);
+        assert_eq!(
+            index.pack_place("Bytown, Canada").unwrap().kind.as_deref(),
+            Some("town")
+        );
+        for query in ["old bytown", "ottawa village"] {
+            let s = suggest_places_with(query, &[], &index, 5);
+            assert_eq!(s.len(), 1, "{query}: {s:?}");
+            assert_eq!(s[0].text, "Bytown, Canada");
+        }
+    }
+
+    #[test]
+    fn ambiguous_county_qualification_keeps_the_pack_place() {
+        let index = PlaceIndex::new([
+            pack_record("Springfield, Ohio, United States", "city", &[]),
+            PlaceRecord {
+                text: "Springfield, Clark County, Ohio, United States".to_owned(),
+                aliases: Vec::new(),
+                pack: None,
+            },
+            PlaceRecord {
+                text: "Springfield, Summit County, Ohio, United States".to_owned(),
+                aliases: Vec::new(),
+                pack: None,
+            },
+            // Only pack places are merged, and only 3+ part ones.
+            PlaceRecord {
+                text: "Dayton, Ohio, United States".to_owned(),
+                aliases: Vec::new(),
+                pack: None,
+            },
+            PlaceRecord {
+                text: "Dayton, Montgomery County, Ohio, United States".to_owned(),
+                aliases: Vec::new(),
+                pack: None,
+            },
+        ]);
+        assert_eq!(
+            index.texts().collect::<Vec<_>>(),
+            [
+                "Springfield, Ohio, United States",
+                "Springfield, Clark County, Ohio, United States",
+                "Springfield, Summit County, Ohio, United States",
+                "Dayton, Ohio, United States",
+                "Dayton, Montgomery County, Ohio, United States",
+            ]
+        );
     }
 }

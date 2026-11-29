@@ -1,6 +1,7 @@
 # Offline gazetteer packs
 
-Status: adopted in v0.4.4-alpha (TASK-0124, ROADMAP 7.4).
+Status: adopted in v0.4.4-alpha (TASK-0124, ROADMAP 7.4). The complete US Census packs in
+`packs/` were added in v0.4.5-alpha (TASK-0125).
 Code: `crates/lineage-core/src/gazetteer_packs.rs` (data format, loader, cache),
 `crates/lineage-core/src/places.rs` (`PlaceIndex`, `suggest_places_with`),
 `crates/lineage-app/src/app.rs` (`place_completer`, Data Packs… status line).
@@ -157,6 +158,62 @@ the same details for a place text.
 Gazetteer packs come only from local folders the user installs. Loading reads only the pack
 folder, and nothing here opens a network connection.
 
+## Shipped US packs (`packs/`)
+
+The repository ships two complete gazetteer packs. They are ready for **Data Packs… → Install
+from Folder…** and for release packaging:
+
+| Pack | Places | Data file | Contents |
+|---|---|---|---|
+| `packs/us-counties` (id `us-counties`) | 3,222 | `counties.json`, about 0.4 MB | Every county and county equivalent: counties, Louisiana parishes, Alaska boroughs, census areas and cities and boroughs, independent cities (`Alexandria, Virginia`, `Baltimore, Maryland`), Puerto Rico municipios, Connecticut planning regions (with a note on the historical counties) and `District of Columbia, United States`. |
+| `packs/us-populated-places` (id `us-populated-places`) | 32,333 | `places.json`, about 4 MB | Every incorporated place (city, town, village, borough) and census-designated place, plus Puerto Rico comunidades and zonas urbanas. |
+
+**Install and use.** In Lineage, open **View → Data Packs… → Install from Folder…**, pick
+`packs/us-counties` and/or `packs/us-populated-places`, then **Enable** each one. Place fields
+then suggest, for example, `Autauga County, Alabama, United States` (kind `county`),
+`Orleans Parish, Louisiana, United States`, `San Juan, Puerto Rico, United States` or
+`Abbeville, South Carolina, United States` (kind `city`). Part-by-part queries such as
+`abbeville, sc` work as usual. Every place has the Census internal point as coordinates. The
+packs are plain files that the app never embeds (`include_bytes!` covers only the base gazetteer
+and the icon), so they do not affect the binary's size.
+
+**Generation.** `scripts/build_us_gazetteer_packs.py --census-dir <dir>` reads
+`2024_Gaz_counties_national.txt` and `2024_Gaz_place_national.txt` (standard library only; run
+it with `python3 -I`). It produces the same bytes on every run: entries in GEOID order, compact
+JSON with one entry per line, LF endings, and `manifest.json` with each file's exact SHA-256 and
+`size`. `--check` fails if the committed packs differ from a fresh build. Mapping rules:
+
+- Census pads every column with whitespace, which is stripped. USPS codes become full
+  state or territory names, including DC, PR, VI, GU, AS and MP. The country is always
+  `United States`.
+- Counties keep their full name (`Autauga County`), and the suffix gives the kind. Independent
+  cities drop Census's lower-case `city` (`Alexandria city` → `Alexandria`, with the Census
+  name as an alias).
+- Places lose their LSAD suffix, which becomes the kind: `CDP` → `census-designated place`,
+  `city`, `town`, `village`, `borough`, `comunidad`, `zona urbana`, `city and borough`, and so
+  on. `(balance)` parts of consolidated cities get a note. A parenthesised name becomes an alias
+  (`San Buenaventura (Ventura)`). A consolidated city also gets its city name as an alias
+  (`Nashville-Davidson` is found as `Nashville`). Commas, which names may not contain, end the
+  name (`Islamorada, Village of Islands` → `Islamorada`, alias `Village of Islands`).
+- Census places carry no county, so a place's text is `name, state, United States`. The index
+  drops repeated texts, so collisions inside a state are resolved without losing places. A sole
+  incorporated place keeps the plain name (`Salem, Arkansas` the city, next to `Salem CDP`).
+  Otherwise each place keeps its Census name (`Midway town`, `Midway CDP`). Where the Census
+  itself repeats a name in one state (places in different counties), the internal point is
+  appended, `Mount Olive CDP (33.08°N 86.13°W)`, instead of guessing a county. The plain name
+  stays an alias in every case. Each pack's places are unique, which the tests check.
+
+**Performance.** Loading both packs plus the base gazetteer (about 38,500 places) builds the
+index in about 0.1 s in a release build. A query takes at most about 10 ms. Two exact pre-filters
+(in v0.4.5-alpha) keep queries fast at this size. The inside-a-word scan only looks at keys that
+contain the query. The typo pass checks, part by part and word by word, the length and
+letter-count bounds that edit distance implies (each edit loses at most one of the query's
+letters) before running the edit-distance check. Unit tests check that both filters return
+exactly what a brute-force scan returns.
+`tests/gazetteer_packs.rs` installs both packs straight from `packs/`, checks their checksums,
+entry counts and uniqueness, runs sample queries across states and territories, and bounds
+indexing and query time.
+
 ## Fixtures and line endings
 
 `tests/fixtures/gazetteer_packs/us-counties-sample` contains US counties and populated places
@@ -164,4 +221,6 @@ with coordinates, Springfields in several states, and county and town aliases.
 `regional-historical-sample` contains cities with historical names, comma aliases and a
 country with alternative names. Their manifests carry SHA-256s of the LF bytes.
 `.gitattributes` forces LF on checkout (`eol=lf`), and the tests also normalise `\r\n` when
-copying fixtures, so Windows runners using `core.autocrlf` still verify them.
+copying fixtures, so Windows runners using `core.autocrlf` still verify them. The shipped packs
+are covered the same way (`packs/**/*.json` and `packs/**/*.md` use `eol=lf`). Their test
+installs them unmodified and asserts that they contain no CR bytes.

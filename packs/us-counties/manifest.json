@@ -1,0 +1,24 @@
+{
+  "pack_format_version": 1,
+  "id": "us-counties",
+  "name": "US Counties (Census 2024)",
+  "version": "1.0.0",
+  "category": "gazetteer",
+  "description": "All 3,222 US counties and county equivalents (states, DC and Puerto Rico) with coordinates.",
+  "author": "Lineage",
+  "license": "Public domain (US Government work, 17 U.S.C. 105)",
+  "attribution": "Source: US Census Bureau, 2024 Gazetteer Files (https://www.census.gov/geographies/reference-files/time-series/geo/gazetteer-files.html). Public domain; not endorsed by the Census Bureau.",
+  "min_app_version": "0.4.5-alpha",
+  "files": [
+    {
+      "path": "README.md",
+      "sha256": "70b82b0193dacd50ed962c4ff76dc43cd269e3c6fc063582a9515a0b71a729ea",
+      "size": 880
+    },
+    {
+      "path": "counties.json",
+      "sha256": "7aac90cd8912cdffea37ff077b4cc324983b9b681bb84afef35232e623fa630d",
+      "size": 397849
+    }
+  ]
+}

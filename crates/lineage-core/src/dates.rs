@@ -667,6 +667,45 @@ pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// The proleptic Gregorian `(year, month, day)` of a day number (the
+/// inverse of [`days_from_civil`]).
+pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// How an anniversary of 29 February lands in a year without one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeapDay {
+    /// On 28 February (the earlier reading).
+    Feb28,
+    /// On 1 March (the later reading).
+    Mar1,
+}
+
+/// The day `n` calendar years after `day`: the same month and day, with
+/// 29 February moved as `leap` says when the target year has none.
+pub(crate) fn add_years(day: i64, n: i64, leap: LeapDay) -> i64 {
+    let (y, m, d) = civil_from_days(day);
+    let target = y + n;
+    let is_leap = (target % 4 == 0 && target % 100 != 0) || target % 400 == 0;
+    if (m, d) == (2, 29) && !is_leap {
+        return match leap {
+            LeapDay::Feb28 => days_from_civil(target, 2, 28),
+            LeapDay::Mar1 => days_from_civil(target, 3, 1),
+        };
+    }
+    days_from_civil(target, m, d)
+}
+
 impl Date {
     /// First and last day this (possibly partial) date covers.
     fn bounds(self) -> (i64, i64) {
@@ -801,6 +840,40 @@ fn gedcom_simple_date(words: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calendar_years_respect_leap_days() {
+        let day = days_from_civil;
+        for n in [-800_000, -1, 0, 1, 59, 11_016, 2_932_896] {
+            let (y, m, d) = civil_from_days(n);
+            assert_eq!(day(y, m, d), n);
+        }
+        assert_eq!(
+            add_years(day(2020, 1, 1), 1, LeapDay::Mar1),
+            day(2021, 1, 1),
+            "a leap year is still one year"
+        );
+        assert_eq!(
+            add_years(day(2019, 3, 1), 1, LeapDay::Feb28),
+            day(2020, 3, 1)
+        );
+        assert_eq!(
+            add_years(day(2000, 2, 29), 1, LeapDay::Feb28),
+            day(2001, 2, 28)
+        );
+        assert_eq!(
+            add_years(day(2000, 2, 29), 1, LeapDay::Mar1),
+            day(2001, 3, 1)
+        );
+        assert_eq!(
+            add_years(day(2000, 2, 29), 4, LeapDay::Mar1),
+            day(2004, 2, 29)
+        );
+        assert_eq!(
+            add_years(day(1900, 6, 15), 120, LeapDay::Mar1),
+            day(2020, 6, 15)
+        );
+    }
 
     #[test]
     fn date_spans_are_read_conservatively() {

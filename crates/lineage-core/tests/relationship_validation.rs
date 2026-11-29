@@ -540,9 +540,150 @@ fn disconnected_people_and_branches_are_informational() {
 
 #[test]
 fn ties_pick_the_lowest_ids_as_the_main_tree() {
+    let (doc, ids) = doc_of(
+        &[
+            ("A", "", "", U),
+            ("B", "", "", U),
+            ("C", "", "", U),
+            ("D", "", "", U),
+        ],
+        &[],
+        &[(0, 1, ""), (2, 3, "")],
+    );
+    let r = validate_with(&doc, &opts());
+    assert_eq!(kinds(&r), vec![IssueKind::DisconnectedBranch]);
+    assert_eq!(r.issues[0].people, vec![ids[2], ids[3]]);
+}
+
+#[test]
+fn every_person_is_reported_when_no_one_is_related() {
+    // Regression: the first singleton used to be taken as the "main tree"
+    // and silently skipped.
     let (doc, ids) = doc_of(&[("A", "", "", U), ("B", "", "", U)], &[], &[]);
     let r = validate_with(&doc, &opts());
-    assert_eq!(only(&r, IssueKind::IsolatedPerson), vec![vec![ids[1]]]);
+    assert_eq!(
+        only(&r, IssueKind::IsolatedPerson),
+        vec![vec![ids[0]], vec![ids[1]]]
+    );
+    assert!(r.issues[0].message.contains("no one in this tree"));
+    let (doc, ids) = doc_of(
+        &[("A", "", "", U), ("B", "", "", U), ("C", "", "", U)],
+        &[],
+        &[],
+    );
+    assert_eq!(
+        only(&validate_with(&doc, &opts()), IssueKind::IsolatedPerson),
+        vec![vec![ids[0]], vec![ids[1]], vec![ids[2]]]
+    );
+    // A single person alone is not "disconnected".
+    let (doc, _) = doc_of(&[("A", "", "", U)], &[], &[]);
+    assert!(validate_with(&doc, &opts()).issues.is_empty());
+}
+
+#[test]
+fn open_ended_birth_dates_still_prove_parental_warnings() {
+    // Regression: the checks used to require all four birth bounds.
+    let check = |parent: &str, child: &str| {
+        let (doc, _) = doc_of(&[("P", parent, "", U), ("C", child, "", U)], &[(0, 1)], &[]);
+        kinds(&validate_with(&doc, &opts()))
+    };
+    assert_eq!(
+        check("Aft 2000", "Bef 1900"),
+        vec![IssueKind::ParentBornAfterChild]
+    );
+    assert_eq!(
+        check("Aft 1900", "Bef 1905"),
+        vec![IssueKind::ParentTooYoung]
+    );
+    assert_eq!(check("Bef 1800", "Aft 1900"), vec![IssueKind::ParentTooOld]);
+    let (doc, _) = doc_of(
+        &[("M", "Bef 1800", "", Sex::Female), ("C", "Aft 1860", "", U)],
+        &[(0, 1)],
+        &[],
+    );
+    assert_eq!(
+        kinds(&validate_with(&doc, &opts())),
+        vec![IssueKind::MotherTooOld]
+    );
+    // The open side proves nothing.
+    assert!(check("Aft 1900", "Aft 1905").is_empty());
+    assert!(check("Bef 1900", "Bef 1950").is_empty());
+}
+
+#[test]
+fn year_thresholds_follow_the_calendar_across_leap_years() {
+    // Regression: 2020 has 366 days, so 1 Jan 2021 is exactly one year
+    // after 1 Jan 2020, not "more than one year".
+    let (doc, _) = doc_of(
+        &[
+            ("Dad", "1980", "1 Jan 2020", Sex::Male),
+            ("Kid", "1 Jan 2021", "", U),
+        ],
+        &[(0, 1)],
+        &[],
+    );
+    assert!(validate_with(&doc, &opts()).is_clean());
+    let (doc, ids) = doc_of(
+        &[
+            ("Dad", "1980", "1 Jan 2020", Sex::Male),
+            ("Kid", "2 Jan 2021", "", U),
+        ],
+        &[(0, 1)],
+        &[],
+    );
+    assert_eq!(
+        only(
+            &validate_with(&doc, &opts()),
+            IssueKind::BornAfterParentDeath
+        ),
+        vec![vec![ids[0], ids[1]]]
+    );
+    // A leap-day birth: 120 years after 29 Feb 1896 is 29 Feb 2016 (a
+    // leap year); 121 years lands in 2017, which has no 29 Feb, so the
+    // anniversary is read as 1 Mar and 1 Mar is not yet "more than".
+    let lifespan = |birth: &str, death: &str| {
+        let (doc, _) = doc_of(&[("X", birth, death, U)], &[], &[]);
+        kinds(&validate_with(&doc, &opts()))
+    };
+    assert!(lifespan("29 Feb 1896", "29 Feb 2016").is_empty());
+    assert_eq!(
+        lifespan("29 Feb 1896", "1 Mar 2016"),
+        vec![IssueKind::ImplausibleLifespan]
+    );
+    let long = ValidationOptions {
+        max_lifespan_years: 121,
+        ..opts()
+    };
+    let (doc, _) = doc_of(&[("X", "29 Feb 1896", "1 Mar 2017", U)], &[], &[]);
+    assert!(validate_with(&doc, &long).is_clean());
+    let (doc, _) = doc_of(&[("X", "29 Feb 1896", "2 Mar 2017", U)], &[], &[]);
+    assert_eq!(
+        kinds(&validate_with(&doc, &long)),
+        vec![IssueKind::ImplausibleLifespan]
+    );
+    // Parental age: exactly 12 years is not "younger than 12"; one day
+    // short is. 29 Feb 1888 + 12 years lands in 1900 (no leap day), read
+    // as 28 Feb so the check never fires early.
+    let parent = |p: &str, c: &str| {
+        let (doc, _) = doc_of(&[("P", p, "", U), ("C", c, "", U)], &[(0, 1)], &[]);
+        kinds(&validate_with(&doc, &opts()))
+    };
+    assert!(parent("29 Feb 1904", "29 Feb 1916").is_empty());
+    assert_eq!(
+        parent("29 Feb 1904", "28 Feb 1916"),
+        vec![IssueKind::ParentTooYoung]
+    );
+    assert!(parent("29 Feb 1888", "28 Feb 1900").is_empty());
+    assert_eq!(
+        parent("29 Feb 1888", "27 Feb 1900"),
+        vec![IssueKind::ParentTooYoung]
+    );
+    // Too old: exactly 85 years is not "older than 85".
+    assert!(parent("1 Jan 1800", "1 Jan 1885").is_empty());
+    assert_eq!(
+        parent("1 Jan 1800", "2 Jan 1885"),
+        vec![IssueKind::ParentTooOld]
+    );
 }
 
 // ----- report shape & non-destructiveness ------------------------------------

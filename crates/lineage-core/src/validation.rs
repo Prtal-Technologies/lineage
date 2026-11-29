@@ -31,7 +31,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::dates::{date_span, days_from_civil, DateSpan};
+use crate::dates::{add_years, date_span, days_from_civil, DateSpan, LeapDay};
 use crate::model::{
     partner_key, MarriageData, Person, PersonData, PersonId, Sex, TreeDocument, MAX_PARENTS,
 };
@@ -704,9 +704,17 @@ fn cycles(
 
 // ----- date checks -------------------------------------------------------------
 
-/// Days in `years` years, rounded down.
-fn years(years: i64) -> i64 {
-    years * 365 + years / 4 - years / 100 + years / 400
+/// True when `later` is certainly more than `n` calendar years after
+/// `earlier` (a 29 February anniversary counts from 1 March, so the check
+/// never fires early).
+fn more_than_years_after(later: i64, earlier: i64, n: i64) -> bool {
+    later > add_years(earlier, n, LeapDay::Mar1)
+}
+
+/// True when `later` is certainly less than `n` calendar years after
+/// `earlier` (a 29 February anniversary counts from 28 February).
+fn less_than_years_after(later: i64, earlier: i64, n: i64) -> bool {
+    later < add_years(earlier, n, LeapDay::Feb28)
 }
 
 /// A person's readable life dates.
@@ -802,7 +810,7 @@ fn check_dates(view: &View<'_>, opt: &ValidationOptions, issues: &mut Vec<Valida
             }
         }
         if let (Some(d), Some(b)) = (life.death.earliest(), life.birth.latest()) {
-            if d - b > years(opt.max_lifespan_years) {
+            if more_than_years_after(d, b, opt.max_lifespan_years) {
                 issues.push(ValidationIssue::new(
                     IssueKind::ImplausibleLifespan,
                     vec![id],
@@ -828,53 +836,58 @@ fn check_dates(view: &View<'_>, opt: &ValidationOptions, issues: &mut Vec<Valida
         let push = |issues: &mut Vec<ValidationIssue>, kind, message| {
             issues.push(ValidationIssue::new(kind, people.clone(), message));
         };
-        if let (Some(pe), Some(pl), Some(ce), Some(cl)) = (
-            parent.birth.earliest(),
-            parent.birth.latest(),
-            child.birth.earliest(),
-            child.birth.latest(),
-        ) {
-            let pb = pdata.birth.trim();
-            if pe > cl {
-                push(
-                    issues,
-                    IssueKind::ParentBornAfterChild,
-                    format!("{pn} (born {pb}) was born after their child {cn} (born {born})"),
-                );
-            } else if cl < pe + years(opt.min_parent_age) {
-                push(
-                    issues,
-                    IssueKind::ParentTooYoung,
-                    format!(
-                        "{pn} (born {pb}) was younger than {} when their child {cn} was \
+        // Each rule compares only the two bounds it needs, so open-ended
+        // dates (`Aft 1900`, `Bef 1900`) still prove what they can.
+        let (pe, pl) = (parent.birth.earliest(), parent.birth.latest());
+        let (ce, cl) = (child.birth.earliest(), child.birth.latest());
+        let pb = pdata.birth.trim();
+        // The parent's youngest and oldest possible ages are bounded by
+        // (child earliest − parent latest) and (child latest − parent
+        // earliest).
+        let born_after = matches!((pe, cl), (Some(pe), Some(cl)) if pe > cl);
+        let too_young = matches!((pe, cl), (Some(pe), Some(cl))
+            if less_than_years_after(cl, pe, opt.min_parent_age));
+        let older_than =
+            |age| matches!((pl, ce), (Some(pl), Some(ce)) if more_than_years_after(ce, pl, age));
+        if born_after {
+            push(
+                issues,
+                IssueKind::ParentBornAfterChild,
+                format!("{pn} (born {pb}) was born after their child {cn} (born {born})"),
+            );
+        } else if too_young {
+            push(
+                issues,
+                IssueKind::ParentTooYoung,
+                format!(
+                    "{pn} (born {pb}) was younger than {} when their child {cn} was \
                          born ({born})",
-                        opt.min_parent_age
-                    ),
-                );
-            } else if ce > pl + years(opt.max_parent_age) {
-                push(
-                    issues,
-                    IssueKind::ParentTooOld,
-                    format!(
-                        "{pn} (born {pb}) was older than {} when their child {cn} was \
+                    opt.min_parent_age
+                ),
+            );
+        } else if older_than(opt.max_parent_age) {
+            push(
+                issues,
+                IssueKind::ParentTooOld,
+                format!(
+                    "{pn} (born {pb}) was older than {} when their child {cn} was \
                          born ({born})",
-                        opt.max_parent_age
-                    ),
-                );
-            } else if pdata.sex == Sex::Female && ce > pl + years(opt.max_mother_age) {
-                push(
-                    issues,
-                    IssueKind::MotherTooOld,
-                    format!(
-                        "{pn} (born {pb}) was older than {} when she gave birth to {cn} \
+                    opt.max_parent_age
+                ),
+            );
+        } else if pdata.sex == Sex::Female && older_than(opt.max_mother_age) {
+            push(
+                issues,
+                IssueKind::MotherTooOld,
+                format!(
+                    "{pn} (born {pb}) was older than {} when she gave birth to {cn} \
                          ({born})",
-                        opt.max_mother_age
-                    ),
-                );
-            }
+                    opt.max_mother_age
+                ),
+            );
         }
         if let (Some(ce), Some(pd)) = (child.birth.earliest(), parent.death.latest()) {
-            if ce > pd + years(opt.max_posthumous_birth_years) {
+            if more_than_years_after(ce, pd, opt.max_posthumous_birth_years) {
                 push(
                     issues,
                     IssueKind::BornAfterParentDeath,
@@ -977,19 +990,30 @@ fn check_connectivity(view: &View<'_>, issues: &mut Vec<ValidationIssue>) {
         .map_or(0, |(i, _)| i);
     let main_size = components[main].len();
     for (i, component) in components.into_iter().enumerate() {
-        if i == main {
+        // Every isolated person is reported, even when no one in the tree
+        // has a relationship (then there is no main tree to exempt).
+        if i == main && main_size > 1 {
             continue;
         }
         if component.len() == 1 {
             let id = component[0];
-            issues.push(ValidationIssue::new(
-                IssueKind::IsolatedPerson,
-                component,
+            let message = if main_size > 1 {
                 format!(
                     "{} has no recorded relationships and is not connected to the main \
                      tree ({main_size} people)",
                     view.name(id)
-                ),
+                )
+            } else {
+                format!(
+                    "{} has no recorded relationships; no one in this tree is connected \
+                     to anyone else",
+                    view.name(id)
+                )
+            };
+            issues.push(ValidationIssue::new(
+                IssueKind::IsolatedPerson,
+                component,
+                message,
             ));
         } else {
             const SHOWN: usize = 3;
@@ -1034,10 +1058,12 @@ mod tests {
     }
 
     #[test]
-    fn year_lengths_round_down() {
-        assert_eq!(years(1), 365);
-        assert_eq!(years(4), 1461);
-        assert_eq!(years(100), 36_524);
+    fn year_thresholds_use_calendar_years() {
+        let d = days_from_civil;
+        assert!(!more_than_years_after(d(2021, 1, 1), d(2020, 1, 1), 1));
+        assert!(more_than_years_after(d(2021, 1, 2), d(2020, 1, 1), 1));
+        assert!(less_than_years_after(d(1912, 12, 31), d(1901, 1, 1), 12));
+        assert!(!less_than_years_after(d(1913, 1, 1), d(1901, 1, 1), 12));
     }
 
     #[test]

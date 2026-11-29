@@ -2771,7 +2771,7 @@ impl LineageApp {
         let pal = self.palette();
         let mut open = true;
         let mut jump = None;
-        let mut links = Vec::new();
+        let mut layout = ValidationLayout::default();
         egui::Window::new("Validate Tree")
             .id(egui::Id::unique("validate_tree"))
             .open(&mut open)
@@ -2848,7 +2848,7 @@ impl LineageApp {
                                     for issue in report.issues.iter().filter(|x| x.severity == sev)
                                     {
                                         if let Some(id) =
-                                            self.validation_row(ui, pal, issue, &mut links)
+                                            self.validation_row(ui, pal, issue, &mut layout)
                                         {
                                             jump = Some(id);
                                         }
@@ -2862,10 +2862,10 @@ impl LineageApp {
             });
         #[cfg(test)]
         {
-            panel.links = links;
+            panel.layout = layout;
         }
         #[cfg(not(test))]
-        drop(links);
+        drop(layout);
         self.validation = Some(panel);
         if !open {
             self.close_validation();
@@ -2884,27 +2884,20 @@ impl LineageApp {
         ui: &mut egui::Ui,
         pal: &Palette,
         issue: &ValidationIssue,
-        links: &mut Vec<(PersonId, Rect)>,
+        layout: &mut ValidationLayout,
     ) -> Option<PersonId> {
+        /// People linked inline; the rest sit behind "Show all N people".
         const SHOWN: usize = 6;
         let mut jump = None;
-        ui.group(|ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                egui::RichText::new(issue.kind.label())
-                    .color(severity_color(pal, issue.severity))
-                    .strong(),
-            )
-            .on_hover_text(issue.kind.code());
-            ui.label(&issue.message);
+        let mut person_links = |ui: &mut egui::Ui, people: &[PersonId]| {
             ui.horizontal_wrapped(|ui| {
-                for &id in issue.people.iter().take(SHOWN) {
+                for &id in people {
                     match self.doc.person(id) {
                         Some(p) => {
                             let r = ui
                                 .small_button(format!("→ {}", p.display_name()))
                                 .on_hover_text("Select this person and show them on the canvas");
-                            links.push((id, r.rect));
+                            layout.links.push((id, r.rect));
                             if r.clicked() {
                                 jump = Some(id);
                             }
@@ -2917,10 +2910,30 @@ impl LineageApp {
                         }
                     }
                 }
-                if issue.people.len() > SHOWN {
-                    ui.weak(format!("+{} more", issue.people.len() - SHOWN));
-                }
             });
+        };
+        ui.group(|ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new(issue.kind.label())
+                    .color(severity_color(pal, issue.severity))
+                    .strong(),
+            )
+            .on_hover_text(issue.kind.code());
+            ui.label(&issue.message);
+            let (first, rest) = issue.people.split_at(issue.people.len().min(SHOWN));
+            person_links(ui, first);
+            if !rest.is_empty() {
+                let header = egui::CollapsingHeader::new(format!(
+                    "Show all {} people (+{} more)",
+                    issue.people.len(),
+                    rest.len()
+                ))
+                .id_salt(("validation_people", issue.kind, issue.people[0]))
+                .default_open(false)
+                .show(ui, |ui| person_links(ui, rest));
+                layout.expanders.push(header.header_response.rect);
+            }
         });
         jump
     }
@@ -6867,9 +6880,9 @@ struct ValidationPanel {
     shown: [bool; 3],
     /// The report for the document revision it was computed at.
     report: Option<(u64, ValidationReport)>,
-    /// Person links drawn in the last frame (tests only).
+    /// Person links and expanders drawn in the last frame (tests only).
     #[cfg(test)]
-    links: Vec<(PersonId, Rect)>,
+    layout: ValidationLayout,
     /// Severity filter checkboxes drawn in the last frame (tests only).
     #[cfg(test)]
     filters: [Option<Rect>; 3],
@@ -6881,11 +6894,19 @@ impl Default for ValidationPanel {
             shown: [true; 3],
             report: None,
             #[cfg(test)]
-            links: Vec::new(),
+            layout: ValidationLayout::default(),
             #[cfg(test)]
             filters: [None; 3],
         }
     }
+}
+
+/// Where the "Validate Tree" window drew its person links and
+/// "Show all N people" expanders.
+#[derive(Debug, Clone, Default)]
+struct ValidationLayout {
+    links: Vec<(PersonId, Rect)>,
+    expanders: Vec<Rect>,
 }
 
 /// "1 error", "3 warnings", "2 notes".
@@ -13674,6 +13695,7 @@ mod tests {
             .validation
             .as_ref()
             .unwrap()
+            .layout
             .links
             .iter()
             .map(|(id, _)| *id)
@@ -13709,6 +13731,7 @@ mod tests {
             .validation
             .as_ref()
             .unwrap()
+            .layout
             .links
             .iter()
             .find(|(id, _)| *id == kid)
@@ -13728,7 +13751,7 @@ mod tests {
         run_frame(&mut app, &ctx, vec![]);
         let links = |app: &LineageApp| -> Vec<PersonId> {
             let panel = app.validation.as_ref().unwrap();
-            panel.links.iter().map(|(id, _)| *id).collect()
+            panel.layout.links.iter().map(|(id, _)| *id).collect()
         };
         assert_eq!(links(&app), [kid, loner]);
         let warnings = app.validation.as_ref().unwrap().filters[1].expect("drawn");
@@ -13784,10 +13807,56 @@ mod tests {
         narrow_click(&mut app, &ctx, r.center());
         assert!(app.validation.is_some(), "opens once scrolled to");
         narrow_frame(&mut app, &ctx, vec![]);
-        let links = app.validation.as_ref().unwrap().links.clone();
+        let links = app.validation.as_ref().unwrap().layout.links.clone();
         assert!(!links.is_empty());
         for (_, r) in links {
             assert!(window.contains_rect(r), "issue links inside 640px: {r:?}");
         }
+    }
+
+    #[test]
+    fn every_person_of_a_large_finding_is_reachable() {
+        use lineage_core::IssueKind as K;
+        // A main family of 9 and a disconnected branch of 8.
+        let mut d = TreeDocument::new();
+        let root = d.add_person(PersonData::named("Root")).unwrap();
+        for i in 0..8 {
+            d.add_child(root, PersonData::named(format!("Main {i}")))
+                .unwrap();
+        }
+        let head = d.add_person(PersonData::named("Branch 0")).unwrap();
+        let mut branch = vec![head];
+        for i in 1..8 {
+            branch.push(
+                d.add_child(head, PersonData::named(format!("Branch {i}")))
+                    .unwrap(),
+            );
+        }
+        let mut app = LineageApp::new(None);
+        app.replace_document(d, None);
+        let ctx = egui::Context::default();
+        dispatch_frame(&mut app, &ctx, MenuAction::ValidateTree);
+        run_frame(&mut app, &ctx, vec![]);
+        let report = app.validation_report().unwrap();
+        assert_eq!(report.issues.len(), 1);
+        assert_eq!(report.issues[0].kind, K::DisconnectedBranch);
+        assert_eq!(report.issues[0].people, branch);
+        let layout = |app: &LineageApp| app.validation.as_ref().unwrap().layout.clone();
+        let linked = |app: &LineageApp| -> Vec<PersonId> {
+            layout(app).links.iter().map(|(id, _)| *id).collect()
+        };
+        assert_eq!(linked(&app), branch[..6], "the first six inline");
+        let expander = *layout(&app).expanders.first().expect("Show all drawn");
+        click_at(&mut app, &ctx, expander.center());
+        run_frame(&mut app, &ctx, vec![]);
+        assert_eq!(linked(&app), branch, "every person gets a link");
+        let last = *branch.last().unwrap();
+        let (_, r) = *layout(&app)
+            .links
+            .iter()
+            .find(|(id, _)| *id == last)
+            .unwrap();
+        click_at(&mut app, &ctx, r.center());
+        assert_eq!(app.selected, Some(last), "the 8th person is reachable");
     }
 }

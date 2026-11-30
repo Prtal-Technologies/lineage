@@ -452,8 +452,10 @@ fn select_fallback(
         .map(|f| f.id)
 }
 
-/// Catch-all fonts (macOS ".LastResort") map every code point to a
-/// placeholder box, so they do not count as covering a character.
+/// Catch-all / hex-box fonts (macOS ".LastResort", GNU "Unifont" and its
+/// "Unifont Sample" / regional variants, SIL "Unicode BMP Fallback", and
+/// "Adobe Blank") map unassigned code points to placeholder boxes or blank
+/// glyphs, so they do not count as covering a character.
 fn is_placeholder_font(face: &usvg::fontdb::FaceInfo) -> bool {
     face.families
         .iter()
@@ -461,8 +463,16 @@ fn is_placeholder_font(face: &usvg::fontdb::FaceInfo) -> bool {
 }
 
 fn is_placeholder_family(name: &str) -> bool {
-    let n: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
-    n.eq_ignore_ascii_case("LastResort")
+    let n: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    n == "lastresort"
+        || n.starts_with("unifont")
+        || n == "unicodebmpfallback"
+        || n == "unicodebmpfallbacksil"
+        || n == "adobeblank"
 }
 
 /// The name and date lines of every card.
@@ -1214,10 +1224,31 @@ mod tests {
         assert_eq!(select_fallback(&db, c, &[base, real], &skip_first), None);
         assert_eq!(select_fallback(&db, '\u{378}', &[base], &skip_first), None);
 
-        // The production filter recognises the macOS catch-all by name.
-        assert!(is_placeholder_family(".LastResort"));
-        assert!(is_placeholder_family("Last Resort"));
-        assert!(!is_placeholder_family("Hack"));
+        // The production filter recognises macOS and Linux catch-all / hex-box
+        // placeholder families without matching ordinary font names.
+        for placeholder in [
+            ".LastResort",
+            "Last Resort",
+            "Unifont",
+            "Unifont-JP",
+            "Unifont Sample",
+            "Unifont Upper",
+            "Unifont CSUR",
+            "Unicode BMP Fallback",
+            "Unicode BMP Fallback SIL",
+            "Adobe Blank",
+        ] {
+            assert!(is_placeholder_family(placeholder), "{placeholder}");
+        }
+        for real_family in [
+            "Hack",
+            "Ubuntu",
+            "Noto Sans",
+            "Uniform",
+            "WenQuanYi Zen Hei",
+        ] {
+            assert!(!is_placeholder_family(real_family), "{real_family}");
+        }
     }
 
     #[test]
